@@ -378,7 +378,7 @@ several lines:
 | `role.agent` | Step-level agent settings, or `{ tier: <name> }` (a tier of `defaults/main.yaml`) with fields that override it. |
 | `gate.question` | Required: the message shown on the gate. |
 | `gate.decider` | Who decides the gate besides a human in the panel: `{ by: human \| manager \| role, role: <id> }` (default `{ by: human }`). See "Who decides a gate". |
-| `gate.choices` | The buttons, in order. Each key is an outcome, with `label`, `comment: none \| optional \| required` and `color: primary \| neutral \| success \| warning \| danger` (theme colours; default primary for the first, neutral for the others). Without `choices`, the default Reject is `danger`. |
+| `gate.choices` | The buttons, in order. Each key is an outcome, with `label`, `comment: none \| optional \| required` and `color: primary \| neutral \| success \| warning \| danger` (theme colours; default primary for the first, neutral for the others). A `label` may use the same templates as `gate.question` (`{{ playbook.inputs.<name> }}`, `{{ steps.<id>.outputs.<name> }}`), rendered when the gate opens; if a reference is unset or empty the declared text is kept. Without `choices`, the default Reject is `danger`. |
 | `script.run` | Required: an executable of `scripts/` (see "Script steps"). |
 | `script.poll` | Rerun the script this often (`30s`, `1m`) while it exits with 75. |
 | `script.interpreter` | Windows only: the program that runs the script, given its path (`bash`, `python`). Default by extension: `.sh` and extensionless files through Git for Windows' bash, `.ps1` PowerShell, `.cmd`/`.bat` cmd.exe, `.exe` directly. Ignored elsewhere. |

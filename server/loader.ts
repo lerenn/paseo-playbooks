@@ -3301,7 +3301,10 @@ function expandBlocks(
       );
       const inputs = Object.fromEntries(Object.entries(step.inputs).map(([name, wired]) => [name, { ...wired, source: outer(wired.source) }]));
       const when = step.when?.map((condition) => ({ ...condition, source: outer(condition.source) }));
-      const texts = { ...(step.gate !== undefined ? { gate: outer(step.gate) } : {}) };
+      const texts = {
+        ...(step.gate !== undefined ? { gate: outer(step.gate) } : {}),
+        ...(step.choices.length > 0 ? { choices: step.choices.map((choice) => ({ ...choice, label: outer(choice.label) })) } : {}),
+      };
       for (const transition of Object.values(on)) if (transition.kind === "ask") transition.ask = outer(transition.ask);
       const branch = step.branch && { cases: step.branch.cases.map((candidate) => ({ ...candidate, ...(candidate.when ? { when: candidate.when.map((condition) => ({ ...condition, source: outer(condition.source) })) } : {}) })) };
       result.push({ ...step, needs: mapNeeds(step.needs), inputs, on, ...texts, ...(when ? { when } : {}), ...(branch ? { branch } : {}) });
@@ -3314,7 +3317,10 @@ function expandBlocks(
           return [outcome, mapped.kind === "ask" ? { ...mapped, ask: inner(step.id, sub, mapped.ask) } : mapped];
         }),
       );
-      const gate = innerStep.gate !== undefined ? { gate: inner(step.id, sub, innerStep.gate) } : {};
+      const gate = {
+        ...(innerStep.gate !== undefined ? { gate: inner(step.id, sub, innerStep.gate) } : {}),
+        ...(innerStep.choices.length > 0 ? { choices: innerStep.choices.map((choice) => ({ ...choice, label: inner(step.id, sub, choice.label) })) } : {}),
+      };
       const inputs = Object.fromEntries(
         Object.entries(innerStep.inputs).map(([name, wired]) => {
           const source = inner(step.id, sub, wired.source);
@@ -3453,6 +3459,7 @@ function checkStepRefs(step: Step, steps: Step[], ancestors: Set<string>, blockI
 function checkTextRefs(step: Step, ancestors: Set<string>, steps: Step[], inputs: Record<string, VarDef>, err: (message: string) => void): void {
   const texts: Array<{ at: string; text: string; ask: boolean }> = [
     ...(step.gate ? [{ at: "gate.question", text: step.gate, ask: false }] : []),
+    ...(step.kind === "gate" ? step.choices.map((choice) => ({ at: `gate.choices.${choice.id}.label`, text: choice.label, ask: false })) : []),
     ...Object.entries(step.on).flatMap(([outcome, transition]) => (transition.kind === "ask" ? [{ at: `on.${outcome}.ask`, text: transition.ask, ask: true }] : [])),
   ];
   const byId = new Map(steps.map((candidate) => [candidate.id, candidate]));

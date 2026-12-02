@@ -83,7 +83,10 @@ export function choicesOfGate(gate: Gate, step: Pick<Step, "on" | "choices"> | u
     const transition = askTransitionOf(gate, step);
     return transition ? askChoices(transition) : ASK_CHOICES;
   }
-  return step ? gateChoices(step) : [];
+  if (!step) return [];
+  const choices = gateChoices(step);
+  const labels = gate.choiceLabels;
+  return labels ? choices.map((choice) => (labels[choice.id] ? { ...choice, label: labels[choice.id]! } : choice)) : choices;
 }
 
 /**

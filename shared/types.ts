@@ -1048,6 +1048,8 @@ export const GateSchema = z.object({
   question: z.object({ text: z.string(), options: z.array(z.object({ label: z.string(), description: z.string().default("") })).default([]), answerable: z.boolean().default(true) }).nullable().optional(),
   /** A run with no manager: the step agent the plugin asked to put this gate's question to the human in its own conversation. */
   chatAgentId: z.string().nullable().optional(),
+  /** A `gate` step whose choice labels are templates: the labels rendered when the gate opened, by choice id. */
+  choiceLabels: z.record(z.string(), z.string()).optional(),
   /** Set once the gate is closed and that conversation was told (its open question dismissed when the panel decided). */
   chatClosed: z.boolean().optional(),
   /** Deferred to Waiting (or back from it: `returnedAt`); null on a gate never deferred. */

@@ -1452,6 +1452,22 @@ function askChoiceOutputs(run: Run, step: Step, choice: AskChoice, comment: stri
 }
 
 /** Opens the human gate of a ready gate step. */
+/**
+ * The labels of a gate step's choices that contain a template, rendered like the gate text. A label whose
+ * references are unset or empty, or that renders to nothing, keeps its declared text (the buttons never go blank).
+ */
+function renderChoiceLabels(step: Step, context: Record<string, unknown>): Record<string, string> | undefined {
+  const labels: Record<string, string> = {};
+  for (const choice of step.choices) {
+    const refs = templateRefs(choice.label);
+    if (refs.length === 0) continue;
+    if (refs.some((ref) => ["", undefined, null].includes(lookup(context, ref) as string | undefined | null))) continue;
+    const rendered = renderTemplate(choice.label, context).trim();
+    if (rendered) labels[choice.id] = rendered;
+  }
+  return Object.keys(labels).length > 0 ? labels : undefined;
+}
+
 export function requestGate(run: Run, stepId: string, summary: string, now: string, details = ""): Gate {
   assertLive(run, stepId);
   const step = stepDef(run, stepId);
@@ -1460,6 +1476,7 @@ export function requestGate(run: Run, stepId: string, summary: string, now: stri
   if (state.status !== "ready") throw new EngineError(`gate "${stepId}" is ${state.status}, not ready`);
   // The question may read the run's inputs and the outputs of earlier steps ({{ steps.<id>.outputs.<name> }}).
   const question = step.gate ? renderTemplate(step.gate, templateContext(run)) : step.gate;
+  const choiceLabels = renderChoiceLabels(step, templateContext(run));
   const gate: Gate = {
     id: `${stepId}-${state.attempts.length + run.gates.filter((g) => g.stepId === stepId).length + 1}`,
     kind: "gate",
@@ -1476,6 +1493,7 @@ export function requestGate(run: Run, stepId: string, summary: string, now: stri
     decidedBy: null,
     decidedVia: null,
     decidedAt: null,
+    ...(choiceLabels ? { choiceLabels } : {}),
     ...openDecider(step.decider),
   };
   run.gates.push(gate);
