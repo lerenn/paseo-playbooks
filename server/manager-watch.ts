@@ -10,6 +10,8 @@ import { gateHolder } from "./overseer";
 
 /** How often the watchdog looks at the runs (the manager's state costs one API read each). */
 export const MANAGER_WATCH_CHECK_MS = 30_000;
+/** A scan older than this is abandoned and a new one starts: a daemon call of it never returned (see `watchEvents`). */
+export const SCAN_STALE_MS = 5 * 60_000;
 /** Prompts without progress after which `step.waiting_manager_stuck` is emitted. */
 export const STUCK_AFTER_NUDGES = 2;
 

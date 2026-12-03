@@ -1,7 +1,7 @@
 import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_MANAGER_NUDGE, GateSchema, type Gate } from "../shared/types";
 import { newRun, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
@@ -124,6 +124,50 @@ describe("the manager watchdog", () => {
     await runtime.onManagerTurnEnded("m");
     await runtime.watchEvents(Date.now() + 240 * MIN);
     expect(await events("step.waiting_manager_stuck")).toHaveLength(2);
+  });
+
+  it("drops a busy mark that never ended a turn, and delivers the wake-up the mark kept waiting", async () => {
+    const { store, runtime, reportedAt, sent } = await setup();
+    // A send whose turn never ends: a `/compact` that produced no turn (a failed one), or a restart between the send and
+    // its turn end. The manager is idle, but stays marked busy, which used to stop every wake-up for good.
+    runtime.onTurnStarted("m");
+    await store.mutate("run_x", (run) => void run.inbox.push('[playbooks] run_x · step "release" (attempt 1) reported "failure": CI is red'));
+    await runtime.watchEvents(reportedAt + 4 * MIN);
+    expect(sent).toHaveLength(0); // idle once: not trusted yet
+    expect(store.get("run_x")!.inbox).toHaveLength(1);
+    await runtime.watchEvents(reportedAt + 4 * MIN + 31_000);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.text).toMatch(/reported "failure": CI is red/);
+    expect(store.get("run_x")!.inbox).toHaveLength(0);
+  });
+
+  it("abandons a stale scan and keeps its replacement locked when the old scan returns", async () => {
+    const { runtime, reportedAt, nudges } = await setup();
+    let finishOld!: () => void;
+    let finishReplacement!: () => void;
+    const oldCall = new Promise<void>((resolve) => { finishOld = resolve; });
+    const replacementCall = new Promise<void>((resolve) => { finishReplacement = resolve; });
+    const scanner = runtime as unknown as { deferralPass: (now: number) => Promise<void> };
+    const deferral = vi.spyOn(scanner, "deferralPass")
+      .mockReturnValueOnce(oldCall)
+      .mockReturnValueOnce(replacementCall);
+    const start = reportedAt + 3 * MIN;
+    const oldScan = runtime.watchEvents(start);
+    const replacement = runtime.watchEvents(start + 5 * MIN);
+    try {
+      expect(deferral).toHaveBeenCalledTimes(2);
+      finishOld();
+      await oldScan;
+      expect(nudges()).toHaveLength(0);
+      await runtime.watchEvents(start + 5 * MIN + 1);
+      expect(deferral).toHaveBeenCalledTimes(2);
+    } finally {
+      finishOld();
+      finishReplacement();
+      await Promise.all([oldScan, replacement]);
+      deferral.mockRestore();
+    }
+    expect(nudges()).toHaveLength(1);
   });
 
   it("does not nudge while the manager is running a turn", async () => {

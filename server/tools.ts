@@ -14,6 +14,7 @@ import { resolveForNewRun } from "./fresh";
 import { hasPlaybooks, loadPlaybooks } from "./loader";
 import { conversationText } from "./conversation";
 import { attentionText } from "./overseer";
+import { SIDEKICK_LABEL, SIDEKICK_PROJECT_LABEL } from "./sidekick";
 import { MANAGER_PROTOCOL, managerAddedText, worktreePreamble } from "./prompts";
 import { UserError, canonicalJson, type ModelChoice, type RefreshResult, type Runtime } from "./runtime";
 
@@ -816,6 +817,37 @@ export function defaultRunToCancel(runs: Run[], agentId: string, workspaceId: st
       ? "no run is active"
       : `no run is active in your workspace: pass runId (active runs: ${active.map((run) => `${run.id} (${run.playbook.id}, ${run.branch ?? run.workspaceDir})`).join(", ")})`,
   );
+}
+
+/** Find an existing Sidekick through the destination daemon's agent directory. */
+export function getSidekickTool(): AgentToolDefinition {
+  return defineAgentTool({
+    name: "get_sidekick",
+    description: "Find a project's existing Playbooks Sidekick. Pass projectId from the destination host's project list and serverId from list_hosts; omit serverId for this daemon. Returns the full agent ID and its status, or not_found. This lookup creates nothing.",
+    input: z.object({ projectId: z.string().trim().min(1), serverId: z.string().trim().min(1).optional() }),
+    execute: ({ projectId, serverId }, { paseo }) => guard(async () => {
+      const { self } = await paseo.hosts.list();
+      const destination = serverId ?? self.serverId;
+      const remote = destination === self.serverId ? null : await paseo.hosts.client(destination);
+      try {
+        const { entries, pageInfo } = await (remote ?? paseo).agents.list({
+          includeBackground: true,
+          filter: { includeArchived: false, labels: { [SIDEKICK_LABEL]: "true", [SIDEKICK_PROJECT_LABEL]: projectId } },
+          page: { limit: 2 },
+        });
+        if (entries.length > 1 || pageInfo.hasMore) {
+          throw new UserError(`Multiple Sidekicks match project "${projectId}" on host "${destination}".`);
+        }
+        const agent = entries[0]?.agent;
+        const result = agent
+          ? { projectId, serverId: destination, agentId: agent.id, status: agent.status }
+          : { projectId, serverId: destination, agentId: null, status: "not_found" };
+        return ok(JSON.stringify(result), result);
+      } finally {
+        await remote?.dispose();
+      }
+    }),
+  });
 }
 
 /** Tools for every agent except step agents: find runs, cancel, archive and restart them, e.g. when the human asks in any chat. */

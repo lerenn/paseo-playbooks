@@ -117,6 +117,8 @@ could be automated, and sends subagents to change the playbooks in pull requests
 forbids it to edit files or run commands itself. A project without the folder shows a short tutorial and a button that writes
 starter files. The `sidekick/` folder is not a playbook, so a playbook named `sidekick` still works.
 
+Call `get_sidekick` with the destination daemon's `projectId` and an optional `serverId` from `list_hosts`. Omit `serverId` to look on the current daemon. Use the returned `serverId` and full `agentId` together to inspect the Sidekick. The lookup also returns the agent's status. If the project has no Sidekick on that daemon, the result has `status: "not_found"` and `agentId: null`.
+
 A Sidekick may also live in `profiles/<id>/sidekick/`. Only active profiles participate; the first
 alphabetically wins, ahead of the top-level folder, with warnings for ignored folders. Use
 `sidekick: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing

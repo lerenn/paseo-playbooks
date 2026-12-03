@@ -1,5 +1,5 @@
 import { openExternalUrl, useRpc, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, Pressable, Text, View } from "react-native";
 import { createSidekickFilesRpc, listSidekicksRpc, openSidekickRpc, restartSidekickRpc, type SidekickProject } from "../../shared/contracts";
@@ -9,6 +9,7 @@ import { messages } from "../i18n";
 import type { Theme } from "../theme";
 import { semanticColor } from "../semantic-colors";
 import { SidekickChat } from "./column";
+import { COPIED_MS, idToCopy, nextCopyState, shortAgentId, type CopyState } from "./copy-id";
 import { statusLine, visibleTabs } from "./tabs";
 import { clampColumnWidth } from "./width";
 import { resolveSelected, sidekickUi, useSidekickUi } from "./ui-state";
@@ -137,6 +138,7 @@ export function SidekickPane(props: Props) {
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 12, paddingBottom: 8 }}>
         <Icon name="Bot" size={16} color={theme.colors.foreground} />
         <Text style={{ color: theme.colors.foreground, fontWeight: "700", flex: 1 }}>{t("sidekick.name")}</Text>
+        <CopyIdButton agentId={agentId} muted={muted} border={theme.colors.border} />
         <Pressable accessibilityRole="button" accessibilityLabel={t("sidekick.close")} hitSlop={8} onPress={props.onClose}>
           <Icon name="X" size={16} color={muted} />
         </Pressable>
@@ -290,5 +292,39 @@ function SetUp(props: { theme: Theme; project: SidekickProject; onCreated: () =>
         </>
       )}
     </ScrollView>
+  );
+}
+
+/** Header button: copies the Sidekick agent's full id; hidden until the project has an agent. */
+function CopyIdButton(props: { agentId: string | null; muted: string; border: string }) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const [state, setState] = useState<CopyState>("idle");
+  const id = idToCopy(props.agentId);
+  useEffect(() => {
+    setState((s) => nextCopyState(s, "agent-changed"));
+  }, [id]);
+  useEffect(() => {
+    if (state !== "copied") return;
+    const timer = setTimeout(() => setState((s) => nextCopyState(s, "reset")), COPIED_MS);
+    return () => clearTimeout(timer);
+  }, [state]);
+  if (!id) return null;
+  return (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityLabel={state === "copied" ? t("sidekick.copied") : t("sidekick.copyId")}
+      hitSlop={8}
+      onPress={() => {
+        copyText(id).then(
+          () => setState((s) => nextCopyState(s, "copied")),
+          (error: unknown) => toast.error(error instanceof Error ? error.message : t("sidekick.copyFailed")),
+        );
+      }}
+      style={{ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 28, paddingHorizontal: 6, borderRadius: 6, borderWidth: 1, borderColor: props.border }}
+    >
+      <Icon name={state === "copied" ? "Check" : "Copy"} size={12} color={props.muted} />
+      <Text style={{ color: props.muted, fontSize: 11 }}>{state === "copied" ? t("sidekick.copied") : `ID ${shortAgentId(id)}`}</Text>
+    </Pressable>
   );
 }

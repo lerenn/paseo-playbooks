@@ -61,7 +61,7 @@ function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./sidekick-archive";
 import { DEFAULT_SIDEKICK_SUBAGENT, SIDEKICK_LABEL, SIDEKICK_PROJECT_LABEL, sidekickGateSweep, sidekickCompactCommand, sidekickCompactedNote, sidekickLimits, sidekickKickoff, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, SidekickRegistry, sidekickPrompt, sidekickTitle } from "./sidekick";
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
-import { blockedOnGate, MANAGER_WATCH_CHECK_MS, nudgeDue, STUCK_AFTER_NUDGES } from "./manager-watch";
+import { blockedOnGate, MANAGER_WATCH_CHECK_MS, nudgeDue, SCAN_STALE_MS, STUCK_AFTER_NUDGES } from "./manager-watch";
 import type { WardenPrConfig } from "../shared/types";
 import { listOpenPrs, prCandidates, reposOfRun, rulesetChecks, rulesetKey, WardenPrStore, type OpenPr } from "./warden-prs";
 import { diffFindings, gateOpenCandidates, heldCandidates, loopCandidates, managerBlockedCandidates, managerUnblock, type ManagerUnblock, slowCandidates, stalledCandidates, stalledInfo, staleDefinitionCandidate, WARDEN_CHECK_MS, WARDEN_MAX_RUNS_PER_PASS, wardenPrSummary, wardenSummary, type Act, type Candidate, type WardenIo } from "./warden";
@@ -584,7 +584,7 @@ export class Runtime {
   /** The event bus (bus.ts) and its first producer, the runs (oversight-events.ts). */
   readonly bus: EventBus;
   private readonly producer: OversightProducer;
-  private eventsScanning = false;
+  private eventScan: { startedAt: number } | null = null;
   private eventsTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(
@@ -1158,24 +1158,39 @@ export class Runtime {
 
   /** One pass: producers emit what changed, then the bus delivers what has waited out its debounce. */
   async watchEvents(now = Date.now()): Promise<void> {
-    if (this.eventsScanning) return;
-    this.eventsScanning = true;
+    if (this.eventScan) {
+      const elapsed = now - this.eventScan.startedAt;
+      if (elapsed < SCAN_STALE_MS) return;
+      console.error(`[playbooks] the event scan has not finished in ${Math.round(elapsed / 1000)}s: starting a new one`);
+    }
+    const scan = { startedAt: now };
+    this.eventScan = scan;
+    const isCurrent = () => this.eventScan === scan;
     try {
       await this.deferralPass(now).catch((error) => console.error("[playbooks] deferral pass failed:", errorText(error)));
+      if (!isCurrent()) return;
       await this.producer.scan(this.store.list(), now);
+      if (!isCurrent()) return;
       await this.bus.flush(now);
-      await this.watchManagers(now).catch((error) => console.error("[playbooks] manager watch failed:", errorText(error)));
+      if (!isCurrent()) return;
+      await this.watchManagers(now, isCurrent).catch((error) => console.error("[playbooks] manager watch failed:", errorText(error)));
+      if (!isCurrent()) return;
       await this.wardenPass(now).catch((error) => console.error("[playbooks] warden pass failed:", errorText(error)));
+      if (!isCurrent()) return;
       await this.wardenPrPass(now).catch((error) => console.error("[playbooks] warden PR pass failed:", errorText(error)));
+      if (!isCurrent()) return;
       if (this.store.list().some((run) => run.gates.some((gate) => (gate.kind === "permission" || gate.kind === "manager_question") && gate.status === "pending"))) await this.sweepPermissions(false);
+      if (!isCurrent()) return;
       // Fan-out children end in other runs: the scan is what notices them (no tokens, no agent).
       if (this.store.list().some((run) => isActive(run) && Object.values(run.steps).some((state) => state.fanout && state.status === "running"))) await this.tick();
     } finally {
-      this.eventsScanning = false;
+      if (isCurrent()) this.eventScan = null;
     }
   }
 
   private managerWatchAt = 0;
+  /** When the watchdog first saw each busy-marked manager idle (memory only: see the stale-mark check). */
+  private readonly busyIdleSince = new Map<string, number>();
   private wardenAt = 0;
   /** When the warden last looked at each run (memory only: a restart looks again, and the persisted findings stop a storm). */
   private readonly wardenSeen = new Map<string, number>();
@@ -1409,7 +1424,7 @@ export class Runtime {
    *   `step.waiting_manager_stuck` (once per report).
    * The state (prompts sent, when) is in the run (`managerWatch`), so a restart neither forgets nor repeats it.
    */
-  private async watchManagers(now: number): Promise<void> {
+  private async watchManagers(now: number, isCurrent: () => boolean): Promise<void> {
     if (now - this.managerWatchAt < MANAGER_WATCH_CHECK_MS) return;
     const runs = this.store.list().filter((run) => isActive(run) && !run.archivedAt && !isPaused(run) && !isPipeline(run) && !isManagerless(run) && run.managerAgentId);
     if (runs.length === 0) return;
@@ -1417,6 +1432,7 @@ export class Runtime {
     const iso = new Date(now).toISOString();
     const snapshots = new Map<string, { status: string; activeTurn: unknown; pendingPermissions?: Array<PermissionRequestLike & { kind: string }> } | null>();
     for (const listed of runs) {
+      if (!isCurrent()) return;
       const runId = listed.id;
       const managerId = listed.managerAgentId;
       const policy = listed.playbook.managerNudge;
@@ -1438,10 +1454,27 @@ export class Runtime {
       if (!policy.enabled || this.retiredManagers.has(managerId) || listed.managerQuotaBlockedId === managerId) continue;
       if (!snapshots.has(managerId)) {
         const current = await this.api().agents.ref(managerId).refresh().catch(() => null);
+        if (!isCurrent()) return;
         snapshots.set(managerId, current && !current.agent.archivedAt ? (current.agent as never) : null);
       }
+      if (!isCurrent()) return;
       const manager = snapshots.get(managerId);
       if (!manager) continue; // gone: the lost-manager logic handles it
+      // A busy mark with no turn behind it is stale, and it stopped every wake-up and this watchdog for good: the mark is
+      // set before a send and cleared by the turn's end, which a `/compact` that produced no turn (a failed one, say), a
+      // failed send or a restart after the send never delivers. Idle on two scans is enough to tell: a real send's turn
+      // starts within one.
+      if (!this.busyManagers.has(managerId)) this.busyIdleSince.delete(managerId);
+      else if (manager.status === "running" || manager.status === "initializing" || manager.activeTurn) this.busyIdleSince.delete(managerId);
+      else {
+        const firstIdle = this.busyIdleSince.get(managerId);
+        if (firstIdle === undefined) this.busyIdleSince.set(managerId, now);
+        else if (now - firstIdle >= MANAGER_WATCH_CHECK_MS) {
+          this.busyManagers.delete(managerId);
+          this.busyIdleSince.delete(managerId);
+          console.log(`[playbooks] dropped the stale busy mark of ${managerId}: idle on two watchdog scans, so one of its sends never ended a turn`);
+        }
+      }
       const pending = manager.pendingPermissions ?? [];
       const question = this.store.get(runId)!.managerWatch.question;
       if (pending.length === 0) {
@@ -1464,7 +1497,13 @@ export class Runtime {
       }
       if (manager.status === "running" || manager.status === "initializing" || manager.activeTurn || this.busyManagers.has(managerId)) continue;
       const current = this.store.get(runId)!;
-      if (current.inbox.length > 0 || blockedOnGate(current)) continue;
+      if (blockedOnGate(current)) continue;
+      // A queued wake-up that was not sent when it was queued (a stale busy mark, a failed send, a restart) is sent here:
+      // without this it waited for good, and this watchdog skipped the run for the same reason (a non-empty inbox).
+      if (current.inbox.length > 0) {
+        await this.deliver(runId).catch((error: unknown) => console.error(`[playbooks] could not deliver the queued wake-ups of ${runId} from the manager watch:`, errorText(error)));
+        continue;
+      }
       const due = reportedOf(current)
         .map(({ stepId, attempt }) => {
           const w = current.managerWatch.steps[stepId];
