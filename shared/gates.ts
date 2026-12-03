@@ -86,7 +86,11 @@ export function choicesOfGate(gate: Gate, step: Pick<Step, "on" | "choices"> | u
   if (!step) return [];
   const choices = gateChoices(step);
   const labels = gate.choiceLabels;
-  return labels ? choices.map((choice) => (labels[choice.id] ? { ...choice, label: labels[choice.id]! } : choice)) : choices;
+  if (!labels) return choices;
+  return choices.map((choice) => {
+    const label = Object.hasOwn(labels, choice.id) ? labels[choice.id] : undefined;
+    return label ? { ...choice, label } : choice;
+  });
 }
 
 /**

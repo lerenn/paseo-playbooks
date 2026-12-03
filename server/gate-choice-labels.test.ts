@@ -2,7 +2,7 @@ import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Playbook, Run } from "../shared/types";
+import { GateSchema, type Playbook, type Run } from "../shared/types";
 import { choicesOfGate } from "../shared/gates";
 import { completeStep, endTurn, newRun, recordReport, requestGate, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
@@ -60,6 +60,16 @@ describe("gate choice labels", () => {
   it("renders templates in a label when the gate opens", async () => {
     const { gate, step } = await openGate({ option_a: "Ship the fix now", option_b: "wait a day" });
     expect(choicesOfGate(gate, step).map((choice) => choice.label)).toEqual(["Ship the fix now", "B: wait a day", "Neither"]);
+  });
+
+  it("uses only saved labels for the matching choice, including after reload", async () => {
+    const { gate, step } = await openGate({ option_a: "Ship", option_b: "wait" });
+    const saved = GateSchema.parse(JSON.parse(JSON.stringify(gate)));
+    const choices = { ...step, choices: [...step.choices, { id: "toString", label: "Other", comment: "none" as const }] };
+    expect(choicesOfGate(saved, choices).map((choice) => choice.label)).toEqual(["Ship", "B: wait", "Neither", "Other"]);
+
+    delete saved.choiceLabels;
+    expect(choicesOfGate(saved, choices).map((choice) => choice.label)).toEqual(choices.choices.map((choice) => choice.label));
   });
 
   it("keeps the declared label when a reference is empty", async () => {
