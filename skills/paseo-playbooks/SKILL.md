@@ -1438,6 +1438,8 @@ mean duration of its last `runs` (default 10, at least 3) completed runs of the 
   open, or while a gate of the run is held by a human or a role). If you are that manager: complete_step it, or route it
   (nudge_step). After the second prompt without progress `subscribe_events` type `step.waiting_manager_stuck` fires; a
   manager question open for `after` fires `manager.question_pending` (once per episode each; both are in the Sidekick's default `watch`).
+  A manager whose own timeline shows a failed call to a plugin tool ("not enabled", "not found") gets its session reloaded
+  once, and the run is handed to a new manager from its `manager:` tier when the tools are still missing.
 - The warden (`warden: { enabled: false, interval: 15m, cooldown: 1h, checks: { stale_definition: { after: 12h, action: report }, manager_blocked: { action: report }, loops: { above: 5, action: report }, slow: { action: report }, gate_open: { after: 30m, action: report } } }`
   in `defaults/main.yaml` or a playbook; a playbook's own fields win): **off by default**, nothing runs without `enabled: true`. One periodic,
   deterministic pass (no LLM, no prompt to a run's agent). `action`: `report` or `none` (off for that check); `stale_definition` also

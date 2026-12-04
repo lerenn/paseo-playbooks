@@ -61,7 +61,7 @@ function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./sidekick-archive";
 import { DEFAULT_SIDEKICK_SUBAGENT, SIDEKICK_LABEL, SIDEKICK_PROJECT_LABEL, sidekickGateSweep, sidekickCompactCommand, sidekickCompactedNote, sidekickLimits, sidekickKickoff, SIDEKICK_PASEO_TOOLS, SIDEKICK_PLUGIN_TOOLS, SidekickRegistry, sidekickPrompt, sidekickTitle } from "./sidekick";
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
-import { blockedOnGate, MANAGER_WATCH_CHECK_MS, nudgeDue, SCAN_STALE_MS, STUCK_AFTER_NUDGES } from "./manager-watch";
+import { blockedOnGate, MANAGER_WATCH_CHECK_MS, missingManagerTool, nudgeDue, SCAN_STALE_MS, STUCK_AFTER_NUDGES } from "./manager-watch";
 import type { WardenPrConfig } from "../shared/types";
 import { listOpenPrs, prCandidates, reposOfRun, rulesetChecks, rulesetKey, WardenPrStore, type OpenPr } from "./warden-prs";
 import { diffFindings, gateOpenCandidates, heldCandidates, loopCandidates, managerBlockedCandidates, managerUnblock, type ManagerUnblock, slowCandidates, stalledCandidates, stalledInfo, staleDefinitionCandidate, WARDEN_CHECK_MS, WARDEN_MAX_RUNS_PER_PASS, wardenPrSummary, wardenSummary, type Act, type Candidate, type WardenIo } from "./warden";
@@ -1554,6 +1554,13 @@ export class Runtime {
           return out;
         });
         if (sent.length === 0) continue;
+        // A manager whose session cannot call the plugin's tools cannot act on the report, however often it is
+        // prompted: reopen its session once, and hand the run over when that does not give it the tools.
+        const repair = await this.repairManagerSession(runId, managerId).catch((error: unknown) => {
+          console.error(`[playbooks] could not repair the session of manager ${managerId}:`, errorText(error));
+          return "none" as const;
+        });
+        if (repair === "replaced") continue;
         this.busyManagers.add(managerId);
         try {
           await this.managerOperation(runId, async () => {
@@ -1578,6 +1585,96 @@ export class Runtime {
 
   /** Run ids with a watchdog prompt in flight: a run never gets two at once. */
   private readonly nudging = new Set<string>();
+
+  /** Managers already replaced because their session could not call the plugin's tools: never a second time. */
+  private readonly managerTakeovers = new Set<string>();
+
+  /**
+   * The plugin tool the manager's own timeline shows it could not call, or null.
+   *
+   * Read-only, and only for an idle manager: a session mid-turn has not finished saying what it can do.
+   */
+  private async managerToolGap(agentId: string): Promise<string | null> {
+    const handle = this.api().agents.ref(agentId);
+    const snapshot = await handle.refresh().catch(() => null);
+    const agent = snapshot?.agent;
+    if (!agent || agent.archivedAt) return null;
+    if (agent.status !== "idle" || agent.activeTurn || (agent.pendingPermissions?.length ?? 0) > 0) return null;
+    const page = await handle.timeline.refetch({ direction: "tail", limit: 30 }).catch(() => null);
+    if (!page) return null;
+    return missingManagerTool(page.entries as unknown as Array<{ item?: Record<string, unknown> }>, MANAGER_TOOL_NAMES);
+  }
+
+  /**
+   * A manager whose session cannot call the plugin's tools stops its run until a human notices. The plugin
+   * reloads that session once (a reload restarts the provider process, which re-reads the tool catalog), and,
+   * when the timeline then still shows the gap, hands the run to a new manager from the playbook's tier.
+   * Returns what it did: `none` leaves the run to the watchdog's prompt.
+   */
+  private async repairManagerSession(runId: string, managerId: string): Promise<"none" | "reloaded" | "replaced"> {
+    const run = this.store.get(runId);
+    if (!run || run.managerAgentId !== managerId || !isActive(run) || isPaused(run) || isManagerless(run)) return "none";
+    const tool = await this.managerToolGap(managerId);
+    if (!tool) return "none";
+    if (run.managerWatch.sessionReloadAt === null) {
+      const marked = await this.store.mutate(runId, (current) => {
+        if (current.managerAgentId !== managerId || current.managerWatch.sessionReloadAt !== null) return false;
+        current.managerWatch.sessionReloadAt = nowIso();
+        return true;
+      });
+      if (!marked) return "none";
+      try {
+        await this.api().agents.ref(managerId).reload();
+      } catch (error) {
+        console.error(`[playbooks] could not reload the session of manager ${managerId}:`, errorText(error));
+        return "none";
+      }
+      const at = nowIso();
+      console.log(`[playbooks] reloaded the session of manager ${managerId} of ${runId}: its own timeline shows it cannot call ${tool}`);
+      await this.store.mutate(runId, (current) =>
+        engine.noteEvent(current, "manager_session_reloaded", null, `its session could not call ${tool}; the plugin reopened it (a reload re-reads the tool catalog)`, at),
+      );
+      return "reloaded";
+    }
+    // The reload did not give the session the tools: another prompt only burns tokens.
+    if (this.managerTakeovers.has(managerId)) return "none";
+    if (!(await this.replaceManagerWithoutTools(runId, managerId, tool))) return "none";
+    this.managerTakeovers.add(managerId);
+    return "replaced";
+  }
+
+  /** Hands a run whose manager cannot call the plugin's tools to a new manager from the playbook's tier. */
+  private async replaceManagerWithoutTools(runId: string, managerId: string, tool: string): Promise<boolean> {
+    const run = this.store.get(runId);
+    if (!run || run.managerAgentId !== managerId) return false;
+    const replacement = await this.createReplacementManager(run.workspaceId, run.playbook).catch((error: unknown) => {
+      console.error(`[playbooks] could not create a manager for ${runId} in place of ${managerId}:`, errorText(error));
+      return null;
+    });
+    if (!replacement) return false;
+    const replaced = await this.store.mutate(runId, (current) => {
+      if (current.managerAgentId !== managerId) return false;
+      engine.replaceManager(current, replacement.id, `its session could not call the plugin's tool ${tool}`, nowIso());
+      // The new manager gets its own single reload before it is replaced in turn.
+      current.managerWatch.sessionReloadAt = null;
+      return true;
+    });
+    if (!replaced) {
+      await this.api().agents.ref(replacement.id).archive().catch(() => undefined);
+      return false;
+    }
+    // Never archive the old manager: Paseo archives an agent's children with it.
+    const current = this.store.get(runId)!;
+    this.busyManagers.delete(managerId);
+    this.wokenManagers.delete(managerId);
+    this.gateManagers.delete(managerId);
+    const reported = Object.entries(current.steps).filter(([, state]) => state.status === "reported").map(([id]) => id);
+    const note = reported.length > 0 ? `\n\nSteps waiting for complete_step: ${reported.join(", ")}. Read them with get_run (view "full" shows their reports) and complete them.` : "";
+    await replacement
+      .send(`${managerTakeover(current, engine.readySteps(current), `in place of a manager whose session could not call the playbook's tools (${tool})`)}${note}`)
+      .catch((error: unknown) => console.error(`[playbooks] could not hand ${runId} to its new manager ${replacement.id}:`, errorText(error)));
+    return true;
+  }
 
   /** A page of any agent's timeline, newest first when no cursor is given, else the entries before it. */
   async readTimeline(agentId: string, options: { limit: number; before?: { epoch: string; seq: number } }) {

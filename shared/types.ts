@@ -77,6 +77,8 @@ export const ManagerWatchSchema = z.object({
   steps: z.record(z.string(), z.object({ reportedAt: z.string(), count: z.number().int().min(0), lastAt: z.string().nullable(), stuckEmitted: z.boolean() })).default({}),
   /** While the manager has a question or permission request open: since when, and whether `manager.question_pending` was emitted. */
   question: z.object({ since: z.string(), emitted: z.boolean() }).nullable().default(null),
+  /** When the plugin reloaded the manager's session because its timeline showed the plugin's tools unreachable (once per run). */
+  sessionReloadAt: z.string().nullable().default(null),
 });
 export type ManagerWatch = z.infer<typeof ManagerWatchSchema>;
 
@@ -1318,7 +1320,7 @@ export const RunSchema = z.object({
   /** Review findings an agent dismissed with a written reason (`dismiss_finding`, ADR 2026-11-23-dismiss-finding), per PR and finding signature. */
   dismissedFindings: z.array(DismissedFindingSchema).default([]),
   /** The manager watchdog's memory (nudges sent per reported step, the manager's open question). */
-  managerWatch: ManagerWatchSchema.default({ steps: {}, question: null }),
+  managerWatch: ManagerWatchSchema.default({ steps: {}, question: null, sessionReloadAt: null }),
   /** The warden's findings for this run (empty unless `warden.enabled`). */
   warden: WardenStateSchema.default({ findings: {} }),
   steps: z.record(z.string(), RunStepSchema),

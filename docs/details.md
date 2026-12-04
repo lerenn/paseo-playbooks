@@ -563,7 +563,10 @@ with that tag.
   turn, one with an open question or permission request, a paused or ended run, or a run with an open gate or ask held by a
   human or a role. The count survives a restart (it is in the run). After the second prompt without progress the plugin emits
   `step.waiting_manager_stuck`; a manager question or permission request open for `after` emits `manager.question_pending`
-  (once per episode each). The Sidekick's default `watch` includes both. See `docs/adrs/2026-11-18-manager-waiting-watchdog.md`.
+  (once per episode each). The Sidekick's default `watch` includes both. When the manager's own timeline shows a failed
+  call to one of the plugin's tools ("not enabled", "not found"), the plugin reloads that session once (history:
+  `manager_session_reloaded`), and hands the run to a new manager from its `manager:` tier if the tools are still
+  missing (see `docs/adrs/2026-12-04-manager-session-without-tools.md`). See `docs/adrs/2026-11-18-manager-waiting-watchdog.md`.
 - After a plugin update, idle agents whose session holds the old plugin's tools are reloaded (history
   kept) so they stop failing with "Tool not found"; an agent mid-turn is reloaded when its turn ends,
   never one waiting on a permission or question. Turn off with `reload_stale_sessions: false` in

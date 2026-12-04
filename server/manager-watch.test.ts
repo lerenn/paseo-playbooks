@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_MANAGER_NUDGE, GateSchema, type Gate } from "../shared/types";
 import { newRun, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
-import { nudgeInterval } from "./manager-watch";
+import { missingManagerTool, nudgeInterval } from "./manager-watch";
 import { DEFAULT_SIDEKICK_WATCH } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
@@ -31,13 +31,26 @@ steps:
 /** A daemon API whose manager can be made busy or given a pending question. */
 function fakePaseo() {
   const sent: Array<{ agentId: string; text: string }> = [];
-  const manager = { status: "idle", pending: [] as Array<{ id: string; name: string; kind: string }> };
+  const reloads: string[] = [];
+  const created: Array<{ id: string; title: string | null; texts: string[] }> = [];
+  const manager = { status: "idle", pending: [] as Array<{ id: string; name: string; kind: string }>, timeline: [] as Array<{ item: Record<string, unknown> }> };
+  const send = async (agentId: string, text: string) => {
+    sent.push({ agentId, text });
+    created.find((agent) => agent.id === agentId)?.texts.push(text);
+  };
   const ref = (agentId: string) => ({
     refresh: async () => ({ agent: { id: agentId, status: agentId === "m" ? manager.status : "running", provider: "claude", model: null, archivedAt: null, pendingPermissions: agentId === "m" ? manager.pending : [] } }),
-    send: async (text: string) => void sent.push({ agentId, text }),
-    timeline: { refetch: async () => ({ entries: [] }) },
+    send: (text: string) => send(agentId, text),
+    reload: async () => void reloads.push(agentId),
+    timeline: { refetch: async () => ({ entries: agentId === "m" ? manager.timeline : [] }) },
   });
-  return { paseo: { agents: { ref, list: async () => ({ entries: [] }) } }, sent, manager };
+  /** A new manager agent (the plugin creates one from the playbook's tier). */
+  const create = async (options: { title?: string }) => {
+    const agent = { id: `m${created.length + 2}`, title: options.title ?? null, texts: [] as string[] };
+    created.push(agent);
+    return { id: agent.id, send: (text: string) => send(agent.id, text) };
+  };
+  return { paseo: { agents: { ref, list: async () => ({ entries: [] }) }, workspaces: { ref: () => ({ agents: { create } }) } }, sent, reloads, created, manager };
 }
 
 async function setup(options: { manager?: string } = {}) {
@@ -124,6 +137,57 @@ describe("the manager watchdog", () => {
     await runtime.onManagerTurnEnded("m");
     await runtime.watchEvents(Date.now() + 240 * MIN);
     expect(await events("step.waiting_manager_stuck")).toHaveLength(2);
+  });
+
+  /** A failed tool call, as a provider's timeline records one when the session's catalog lacks the tool. */
+  const toolFailure = (tool: string) => ({
+    item: {
+      type: "tool_call",
+      name: "call_mcp_tool",
+      status: "failed",
+      error: `declaring permissions: model output error: invalid tool call error (invalid_args) tool ${tool} is not enabled for server paseo`,
+      detail: { type: "shell", command: `MCP Tool ${tool}` },
+    },
+  });
+
+  it("reloads the session of a manager whose own timeline shows the plugin's tools unreachable, once per run, and still prompts it", async () => {
+    const { reloads, nudges, look, manager, store } = await setup();
+    manager.timeline = [toolFailure("complete_step")];
+    await look(3);
+    expect(reloads).toEqual(["m"]);
+    expect(store.get("run_x")!.managerWatch.sessionReloadAt).not.toBeNull();
+    expect(store.get("run_x")!.history.at(-1)).toMatchObject({ type: "manager_session_reloaded", detail: expect.stringContaining("complete_step") });
+    expect(nudges()).toHaveLength(1); // the reload repairs the session; the report still needs its prompt
+    // The reload gave the session its tools: nothing left to repair, the nudges carry on.
+    manager.timeline = [];
+    await look(9);
+    expect(reloads).toEqual(["m"]);
+    expect(nudges()).toHaveLength(2);
+  });
+
+  it("hands the run to a new manager when the reload did not give the session the tools", async () => {
+    const { reloads, nudges, look, manager, store, created } = await setup();
+    manager.timeline = [toolFailure("complete_step")];
+    await look(3);
+    expect(reloads).toEqual(["m"]);
+    await look(9);
+    const run = store.get("run_x")!;
+    expect(run.managerAgentId).toBe("m2");
+    expect(run.history.at(-1)).toMatchObject({ type: "manager_replaced", detail: expect.stringContaining("complete_step") });
+    expect(created).toHaveLength(1);
+    expect(created[0]!.texts[0]).toMatch(/You are now the Playbook Manager of run run_x/);
+    expect(created[0]!.texts[0]).toMatch(/Steps waiting for complete_step: release/);
+    expect(nudges()).toHaveLength(1); // the manager without the tools is not prompted again
+    expect(reloads).toEqual(["m"]);
+  });
+
+  it("leaves a session alone when the failure is not about the plugin's tools", async () => {
+    const { reloads, nudges, look, manager, created } = await setup();
+    manager.timeline = [{ item: { type: "tool_call", name: "run_command", status: "failed", error: "zsh: command not found: pytest" } }];
+    await look(3);
+    expect(reloads).toEqual([]);
+    expect(created).toEqual([]);
+    expect(nudges()).toHaveLength(1);
   });
 
   it("drops a busy mark that never ended a turn, and delivers the wake-up the mark kept waiting", async () => {
@@ -309,5 +373,22 @@ describe("the manager watchdog", () => {
 
   it("is in the Sidekick's default subscription", () => {
     expect(DEFAULT_SIDEKICK_WATCH).toEqual(expect.arrayContaining(["step.waiting_manager_stuck", "manager.question_pending"]));
+  });
+});
+
+describe("missingManagerTool", () => {
+  const call = (item: Record<string, unknown>) => ({ item: { type: "tool_call", ...item } });
+
+  it("names the plugin tool a failed call could not reach, namespaced or not", () => {
+    expect(missingManagerTool([call({ status: "failed", error: "tool complete_step is not enabled for server paseo" })], ["complete_step", "get_run"])).toBe("complete_step");
+    expect(missingManagerTool([call({ status: "failed", error: "Tool mcp_paseo_get_run not found" })], ["complete_step", "get_run"])).toBe("get_run");
+    expect(missingManagerTool([call({ status: "failed", detail: { type: "shell", command: "MCP Tool nudge_step", output: "unknown tool nudge_step" } })], ["nudge_step"])).toBe("nudge_step");
+  });
+
+  it("ignores a call that worked, a failure about something else, and a tool of another server", () => {
+    expect(missingManagerTool([call({ status: "completed", error: null })], ["get_run"])).toBeNull();
+    expect(missingManagerTool([call({ status: "failed", error: "get_run failed: the run is paused" })], ["get_run"])).toBeNull();
+    expect(missingManagerTool([call({ status: "failed", error: "not found: linear_list_issues" })], ["get_run"])).toBeNull();
+    expect(missingManagerTool([], ["get_run"])).toBeNull();
   });
 });

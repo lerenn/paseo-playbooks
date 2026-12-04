@@ -32,3 +32,36 @@ export function nudgeDue(policy: ManagerNudge, sent: number, since: number, now:
 export function blockedOnGate(run: Run): Gate | null {
   return run.gates.find((gate) => gate.status === "pending" && (gateHolder(gate).by !== "manager" || gate.escalated !== null)) ?? null;
 }
+
+/** A failed tool call that ended because the tool is not in the session's catalog. */
+const UNAVAILABLE_TOOL = /not enabled|not found|unknown tool|no such tool|is not available|tool .* is (missing|unavailable)/i;
+
+/** The text a failed tool call left behind: its error, its output, and the command or tool it named. */
+function failedCallText(item: Record<string, unknown>): string {
+  const detail = item.detail && typeof item.detail === "object" ? (item.detail as Record<string, unknown>) : {};
+  return [item.error, item.output, item.command, detail.error, detail.output, detail.command, detail.text]
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+    .join("\n");
+}
+
+/**
+ * The plugin tool a manager's session could not call, from its timeline (`null` without such a call).
+ *
+ * A provider session keeps the MCP tool list it connected with. When the plugin's tools change under it (a
+ * plugin update, a provider that reattached an older process) its calls end in "not enabled" / "not found",
+ * and no prompt can make it complete a step: the session has to be reopened. Its own timeline is the
+ * evidence, so a stale catalog is told apart from a manager that merely ended its turn.
+ */
+export function missingManagerTool(entries: ReadonlyArray<{ item?: Record<string, unknown> }>, toolNames: readonly string[]): string | null {
+  // Longest first, so a name that contains a shorter one wins.
+  const names = [...toolNames].sort((a, b) => b.length - a.length);
+  for (const { item } of [...entries].reverse()) {
+    if (!item || item.type !== "tool_call" || item.status === "completed") continue;
+    const text = failedCallText(item);
+    if (!text || !UNAVAILABLE_TOOL.test(text)) continue;
+    // `_` and `.` separate names too: providers expose them as mcp_paseo_complete_step or paseo.complete_step.
+    const tool = names.find((name) => new RegExp(`(^|[^A-Za-z0-9])${name}($|[^A-Za-z0-9])`).test(text));
+    if (tool) return tool;
+  }
+  return null;
+}

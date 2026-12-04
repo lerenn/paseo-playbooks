@@ -701,6 +701,7 @@ slow_warning: { runs: 10, factor: 2 }
 
 <h2 id="manager-watchdog">Manager watchdog</h2>
 <p>A step that reported and waits for its manager is prompted after <code>manager.nudge.after</code> (default 3 minutes), then after 6, 12, 24 and every 30 minutes at most, but only while the manager is idle with no open question or permission request and no run gate held by a human or a role. Events: <code>step.waiting_manager_stuck</code> (after the second prompt; stepId, outcome, waitingMs, nudges) and <code>manager.question_pending</code> (question), each once per episode.</p>
+<p>When the manager's own timeline shows a failed call to one of the plugin's tools (&quot;not enabled&quot;, &quot;not found&quot;), the plugin reloads that session once (history: <code>manager_session_reloaded</code>) and, if the tools are still missing, hands the run to a new manager from its <code>manager:</code> tier.</p>
 <p class="file">Example: manager.nudge</p>
 <pre><code># defaults/main.yaml (a playbook's own manager: { nudge } wins field by field)
 manager:
