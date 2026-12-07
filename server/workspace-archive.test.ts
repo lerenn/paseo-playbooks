@@ -79,6 +79,7 @@ async function end(ctx: Awaited<ReturnType<typeof setup>>, how: "cancel" | "fail
   if (how === "cancel") await ctx.runtime.cancelRun("run_x", "done", null);
   else await (ctx.runtime as unknown as { failRun(id: string, reason: string): Promise<void> }).failRun("run_x", "boom");
   await ctx.runtime.onTurnEnded("m", "completed");
+  await ctx.runtime.archivesSettled();
   return ctx.store.get("run_x")!;
 }
 
@@ -95,6 +96,7 @@ describe("workspace.archive", () => {
     const canceled = await invoke(runtime, "cancel_run", { runId, reason: "stop" });
     expect(canceled.isError).not.toBe(true);
     expect(canceled.structuredContent).toMatchObject({ status: "canceled" });
+    await runtime.archivesSettled();
     expect(archived).toEqual(unpushed ? [] : ["ws"]);
     const reloaded = new RunStore(store.dir);
     await reloaded.init();

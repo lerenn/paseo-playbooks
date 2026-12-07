@@ -71,6 +71,7 @@ async function setup(opts: Opts = {}) {
   await runtime.cancelRun("run_x", "done", null);
   if (opts.status && opts.status !== "canceled") await store.mutate("run_x", (run) => void (run.status = opts.status!));
   const sweep = async (hoursLater: number) => {
+    await runtime.archivesSettled();
     vi.spyOn(Date, "now").mockReturnValue(Date.parse(store.get("run_x")!.updatedAt) + hoursLater * HOURS);
     await (runtime as unknown as { archiveAgedWorkspaces(): Promise<void> }).archiveAgedWorkspaces();
   };
