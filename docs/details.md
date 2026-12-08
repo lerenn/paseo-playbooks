@@ -114,7 +114,9 @@ plugin creates a manager in a foreground workspace at the project root.
 
 The manager watches the project's runs and coordinates subagents that propose playbook improvements in pull
 requests. The optional `project_manager/` folder beside the playbooks supplies agent settings in `project_manager/project_manager.yaml`
-and repository instructions in `project_manager/instructions.md`. Projects without that folder use built-in defaults.
+and repository instructions in `project_manager/instructions.md`. Projects without that folder use built-in defaults. With no configured provider, model or tier,
+the manager prefers the built-in Claude default when that provider can be used; otherwise it uses the default selectable model of an available provider, in both
+foreground and background workspaces.
 
 Call `get_project_manager` with the destination daemon's `projectId` and an optional `serverId` from `list_hosts`.
 Omit `serverId` to look on the current daemon. The response includes the conversation's status and agent ID.
@@ -124,8 +126,8 @@ A Project Playbooks Manager may also live in `profiles/<id>/project_manager/`. O
 alphabetically wins, ahead of the top-level folder, with warnings for ignored folders. Use
 `project_playbooks_manager: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
 repository/profile's `defaults/main.yaml`. Multi-entry tiers cannot have inline agent overrides.
-Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets at
-the configured provider usage threshold and, on quota failure, moves through its tier followed by
+Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets whose provider the daemon cannot use
+(disabled or unavailable), targets at the configured provider usage threshold and, on quota failure, moves through its tier followed by
 `providers.fallback`, preserving its saved ledger and archiving the old agent first. Exhaustion is
 remembered for `providers.exhausted_for` until plugin reload. Restarts and compaction replacements
 use the same selection. When every target is exhausted, the failed agent remains visible without
@@ -135,7 +137,7 @@ not automatically replace those subagents.
 The Project Playbooks Manager is long-lived and found by its labels: `playbooks/project_manager` and `playbooks/project=<project id>`
 (`paseo ls -g` lists them), so any agent can send it a prompt. It relays the human's answers to managers
 (`send_agent_prompt`, `respond_to_permission`) and checks the gate moved, and creates its subagents on
-`project_manager.subagents` (`provider`, `model`; default `claude` / `claude-sonnet-5-5`; optional `mode`, a Paseo
+`project_manager.subagents` (`provider`, `model`; default `claude` / `claude-sonnet-5-5` when the manager itself runs on Claude, otherwise the manager's provider and model; optional `mode`, a Paseo
 mode id such as `default`, `acceptEdits`, `plan`, `auto` or `bypassPermissions`, set on every subagent; unset, they
 inherit the Project Playbooks Manager's own `project_manager.mode`, and if that is unset too the plugin sends none and Paseo's default mode
 for the provider applies; a value that is not a mode id is ignored with a warning); their finish notices wait

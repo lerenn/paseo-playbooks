@@ -1,13 +1,7 @@
-# Optional: use project_playbooks_manager: { tier: worker, subagents: { tier: worker } } with tiers in this repository defaults/main.yaml.
 # The Project Playbooks Manager of this repository (lerenn/paseo-playbooks): a coordinator that reads and delegates.
+# Its tier keeps Claude first where it is available and falls back to another local provider where it is not.
 project_playbooks_manager:
-  provider: claude
-  # Same model as the playbook managers (defaults/main.yaml). The Project Playbooks Manager reads runs and sends
-  # subagents to do the work, so it does not need a larger one.
-  model: claude-sonnet-5-5
-  # Ask before acting, as the managers do. Its prompt keeps it from editing files or running commands.
-  mode: default
-  # Triage of a failed run or a gate is short reasoning; keep it cheap.
-  thinking: medium
-  # The three escalation events: a gate nobody answered, a failed run, a lost manager.
+  tier: project_manager
+  subagents: { tier: project_manager }
+  # The escalation events: a gate nobody answered, a failed run, a lost manager.
   watch: [gate.escalated, gate.returned, run.failed, run.manager_lost, step.waiting_manager_stuck, manager.question_pending, run.held, run.released]

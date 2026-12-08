@@ -4,6 +4,9 @@ tiers:
     - { provider: claude, model: claude-haiku-5-5, mode: default }
     - { provider: codex, model: gpt-5-mini }
   worker: { provider: claude, model: claude-sonnet-5-5 }
+  project_manager:
+    - { provider: claude, model: claude-sonnet-5-5, mode: default, thinking: medium }
+    - { provider: devin, model: adaptive }
 providers:
   exhausted_for: 1h            # retry an exhausted provider/model after this long (default 1h)
 agent:

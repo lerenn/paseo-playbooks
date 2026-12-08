@@ -7976,9 +7976,19 @@ export class Runtime {
   /** Targets (`provider/model`) of the ProjectPlaybooksManager's agents found out of tokens, with the time they come back (ms). In memory: a restart forgets them. */
   private readonly projectManagerExhausted = new Map<string, number>();
 
+  /** The model catalog of a provider, or null when the daemon cannot use it (disabled, unavailable or not loaded). */
+  private async projectManagerModels(provider: string) {
+    try {
+      const result = await this.api().providers.listModels(provider);
+      return result.error ? null : (result.models ?? []);
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * The chain of a ProjectPlaybooksManager agent (or its subagents): the written target, the rest of its tier, then `providers.fallback`.
-   * `available` are the ones not marked out of tokens and not at their provider's usage threshold; same rules as a role's chain.
+   * `available` are the ones whose provider can be used, not marked out of tokens and not at their provider's usage threshold; same rules as a role's chain.
    */
   private async projectManagerCandidates(primary: AgentTarget, fallback: AgentTarget[] | undefined, providers: ProjectPlaybooksManagerProviders | undefined) {
     const own = [primary, ...(fallback ?? [])].map((target) => {
@@ -7993,9 +8003,11 @@ export class Runtime {
         return { target: inheritTarget({ ...own[0]!.target, provider: own[0]!.provider }, provider, model), provider, model: model as string | undefined };
       });
     const all = [...own, ...extra];
+    const providerNames = [...new Set(all.map((candidate) => candidate.provider))];
+    const usable = new Map(await Promise.all(providerNames.map(async (provider) => [provider, (await this.projectManagerModels(provider)) !== null] as const)));
     const blocks = providers ? await this.usageBlocks({ usageCheck: providers.usageCheck, usageThreshold: providers.usageThreshold }, all) : new Map<string, UsageBlock>();
     const now = Date.now();
-    const available = all.filter((candidate) => candidate.model && !((this.projectManagerExhausted.get(`${candidate.provider}/${candidate.model}`) ?? 0) > now) && !blocks.has(`${candidate.provider}/${candidate.model}`));
+    const available = all.filter((candidate) => candidate.model && usable.get(candidate.provider) === true && !((this.projectManagerExhausted.get(`${candidate.provider}/${candidate.model}`) ?? 0) > now) && !blocks.has(`${candidate.provider}/${candidate.model}`));
     return { all, available };
   }
 
@@ -8029,13 +8041,22 @@ export class Runtime {
   }
 
   private async defaultProjectManagerTarget(): Promise<AgentTarget> {
-    const { providers } = await this.api().providers.listAvailable();
+    let providers: Array<{ provider: string; available: boolean }>;
+    try {
+      providers = (await this.api().providers.listAvailable()).providers;
+    } catch {
+      return {}; // An older or partial daemon exposes no provider catalog: keep the historical built-in default.
+    }
     const available = providers.filter(({ available }) => available);
-    if (available.some(({ provider }) => provider === DEFAULT_PROVIDER)) return {};
-    for (const { provider } of available) {
-      const { models } = await this.api().providers.listModels(provider);
-      const model = models?.find(({ isSelectable }) => isSelectable !== false)?.id;
-      if (model) return { provider, model };
+    const first = available.find(({ provider }) => provider === DEFAULT_PROVIDER);
+    const ordered = first ? [first, ...available.filter(({ provider }) => provider !== DEFAULT_PROVIDER)] : available;
+    for (const { provider } of ordered) {
+      const models = await this.projectManagerModels(provider);
+      if (!models) continue;
+      const selectable = models.filter(({ isSelectable }) => isSelectable !== false);
+      if (provider === DEFAULT_PROVIDER && selectable.some(({ id, aliases }) => id === DEFAULT_MODEL || aliases?.includes(DEFAULT_MODEL))) return {};
+      const model = selectable.find(({ isDefault }) => isDefault) ?? selectable[0];
+      if (model) return { provider, model: model.id };
     }
     throw new UserError("Project Playbooks Manager needs an available provider and model on this daemon");
   }
@@ -8043,9 +8064,9 @@ export class Runtime {
   /** Creates the manager agent, saves it, and subscribes it to project events. */
   private async launchProjectPlaybooksManager(project: { projectId: string; label: string; root: string }, load: Awaited<ReturnType<typeof loadProjectPlaybooksManager>>, known: { workspaceId: string } | null, handoff: string | undefined, foreground = false, execution?: WorkspaceExecution) {
     const settings = load.config!;
-    // The tier's first available target (a provider out of tokens, or at its usage threshold, is passed over); without a tier, the one written.
+    // The tier's first usable target (unavailable, out of tokens, or at its usage threshold is passed over); without a target, an available provider.
     const primary = { provider: settings.provider, model: settings.model, mode: settings.mode, thinking: settings.thinking };
-    const targetDefaults = foreground && !settings.provider && !settings.model && !settings.mode && !settings.thinking && !settings.tier
+    const targetDefaults = !settings.provider && !settings.model && !settings.tier
       ? await this.defaultProjectManagerTarget()
       : {};
     const { target, provider, model } = await this.projectManagerTarget({ ...primary, ...targetDefaults }, settings.fallback, settings.providers);
@@ -8079,9 +8100,10 @@ export class Runtime {
         });
     for (const warning of load.warnings) console.warn(`[playbooks] ${warning}`);
     const subs = settings.subagents;
-    const subChain = settings.providers || subs?.fallback ? await this.projectManagerCandidates({ provider: subs?.provider ?? DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT.provider, model: subs?.model ?? (subs?.provider ? undefined : DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT.model), ...(subs?.mode ? { mode: subs.mode } : {}), ...(subs?.thinking ? { thinking: subs.thinking } : {}) }, subs?.fallback, settings.providers) : null;
+    const defaultSubagent = provider === DEFAULT_PROVIDER ? DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT : { provider, model };
+    const subChain = settings.providers || subs?.fallback ? await this.projectManagerCandidates({ provider: subs?.provider ?? defaultSubagent.provider, model: subs?.model ?? (subs?.provider ? undefined : defaultSubagent.model), ...(subs?.mode ? { mode: subs.mode } : {}), ...(subs?.thinking ? { thinking: subs.thinking } : {}) }, subs?.fallback, settings.providers) : null;
     const subPick = subChain?.available[0] ?? subChain?.all[0] ?? null;
-    const subagent = { ...DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT, ...(!subPick && settings.mode ? { mode: settings.mode } : {}), ...pickAgentSettings(subPick && subPick.model ? { provider: subPick.provider, model: subPick.model, ...(subPick.target.mode ? { mode: subPick.target.mode } : {}), ...(subPick.target.thinking ? { thinking: subPick.target.thinking } : {}) } : subs) };
+    const subagent = { ...defaultSubagent, ...(!subPick && settings.mode ? { mode: settings.mode } : {}), ...pickAgentSettings(subPick && subPick.model ? { provider: subPick.provider, model: subPick.model, ...(subPick.target.mode ? { mode: subPick.target.mode } : {}), ...(subPick.target.thinking ? { thinking: subPick.target.thinking } : {}) } : subs) };
     const subFallback = subChain && subPick ? subChain.all.slice(subChain.all.indexOf(subPick) + 1).filter((candidate) => candidate.model).map((candidate) => ({ provider: candidate.provider, model: candidate.model!, ...(candidate.target.mode ? { mode: candidate.target.mode } : {}), ...(candidate.target.thinking ? { thinking: candidate.target.thinking } : {}) })) : [];
     const agent = await workspace.agents.create({
       config,

@@ -1,6 +1,7 @@
 # Optional: use project_playbooks_manager: { tier: worker, subagents: { tier: worker } } with tiers in this repository defaults/main.yaml.
 # This project's Project Playbooks Manager: a coordinator agent beside the Playbooks screen. Every field is optional.
 project_playbooks_manager:
+  # No provider or model: an available local provider is used, preferring the built-in default.
   mode: plan
   # Events it is told about, for this project's runs.
   watch: [gate.escalated, run.failed, run.manager_lost, step.waiting_manager_stuck, manager.question_pending, run.held, run.released]

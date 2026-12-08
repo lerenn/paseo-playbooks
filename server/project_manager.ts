@@ -25,7 +25,7 @@ export function projectManagerLimits(config: { restartAboveTokens?: number | und
   return { compact, hard: Math.max(config?.hardLimitTokens ?? Math.round(compact * PROJECT_PLAYBOOKS_MANAGER_HARD_LIMIT_FACTOR), compact) };
 }
 
-/** Provider and model of the ProjectPlaybooksManager's subagents unless `project_manager.subagents` says otherwise. */
+/** Subagent target when the ProjectPlaybooksManager itself uses the built-in provider; outside it, subagents default to the manager's target. */
 export const DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT = { provider: "claude", model: "claude-sonnet-5-5" };
 
 /** Paseo's own tools the ProjectPlaybooksManager may use without asking: it creates and follows subagents, and reads workspaces. */
@@ -250,7 +250,7 @@ export class ProjectPlaybooksManagerRegistry {
 /** Starter files written by "Create the ProjectPlaybooksManager files", relative to the playbooks folder. */
 export const PROJECT_PLAYBOOKS_MANAGER_STARTER_FILES: Record<string, string> = {
   "project_manager/project_manager.yaml": `# This project's Project Playbooks Manager.
-# Every field is optional. Without a model it uses the same default as the playbook managers.
+# Every field is optional. Without a provider or model it uses an available provider, preferring the built-in default.
 project_playbooks_manager:
   # tier: worker  # from this repository/profile defaults/main.yaml; includes ordered fallbacks
   # provider: claude
