@@ -57,21 +57,23 @@ async function submodulePaths(dir: string): Promise<string[]> {
  * objects), else initialised in place. Anything else is left for the agents to init lazily.
  * On failure nothing is left behind.
  */
-export async function createWorktree(input: { workspaceDir: string; worktreesDir: string; runId: string; branch: string; isolation: Omit<Isolation, "allowGitlinkRemoval">; reuseBranch?: boolean; workspaceSnapshot?: string }): Promise<CreatedWorktree> {
+export async function createWorktree(input: { workspaceDir: string; worktreesDir: string; runId: string; branch: string; isolation: Omit<Isolation, "allowGitlinkRemoval">; reuseBranch?: boolean; workspaceSnapshot?: string; verifiedBase?: { ref: string; sha: string } }): Promise<CreatedWorktree> {
   const dir = worktreePath(input.worktreesDir, input.runId);
   const workspaceSnapshot = input.workspaceSnapshot ?? await checkoutSnapshot(input.workspaceDir);
-  const base = input.isolation.base ?? (await defaultBranch(input.workspaceDir));
+  const ref = input.verifiedBase?.ref;
+  const base = ref ?? input.isolation.base ?? (await defaultBranch(input.workspaceDir));
   if (!base) throw new Error(`cannot create a worktree: no base branch in ${input.workspaceDir}`);
   assertBranchName(base, "isolation.base");
-  const { ref, fetchError } = await freshRefInfo(input.workspaceDir, base);
-  assertNotOption(ref);
+  const source = input.verifiedBase ? { ref: base, fetchError: null } : await freshRefInfo(input.workspaceDir, base);
+  const target = input.verifiedBase?.sha ?? source.ref;
+  assertNotOption(target);
   await mkdir(input.worktreesDir, { recursive: true });
   const linked: string[] = [];
   try {
     const existing = input.reuseBranch ? await existingBranch(input.workspaceDir, input.branch) : null;
     if (existing === "local") await git(input.workspaceDir, ["worktree", "add", "--quiet", "--", dir, input.branch]);
     else if (existing === "origin") await git(input.workspaceDir, ["worktree", "add", "--quiet", "-b", input.branch, "--", dir, `origin/${input.branch}`]);
-    else await git(input.workspaceDir, ["worktree", "add", "--quiet", "-b", input.branch, "--", dir, ref]);
+    else await git(input.workspaceDir, ["worktree", "add", "--quiet", "-b", input.branch, "--", dir, target]);
     const baseSha = (await git(dir, ["rev-parse", "HEAD"])).trim();
     const declared = await submodulePaths(dir);
     const wanted = input.isolation.submodules === "none" ? [] : input.isolation.submodules === "all" ? declared : input.isolation.submodules;
@@ -89,7 +91,7 @@ export async function createWorktree(input: { workspaceDir: string; worktreesDir
       }
       linked.push(sub);
     }
-    return { path: dir, branch: input.branch, base: ref, baseSha, linked, workspaceSnapshot, fetchError };
+    return { path: dir, branch: input.branch, base: source.ref, baseSha, linked, workspaceSnapshot, fetchError: source.fetchError };
   } catch (error) {
     await removeWorktree({ repo: input.workspaceDir, dir, worktreesDir: input.worktreesDir, branch: input.branch, linked, force: true }).catch(() => undefined);
     throw error;

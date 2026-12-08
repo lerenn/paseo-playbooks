@@ -211,23 +211,24 @@ export async function fastForward(cwd: string, branch: string): Promise<void> {
 }
 
 /**
- * Brings the checkout at `cwd` (a new workspace's worktree, branched off a possibly stale local `branch`) up to date with
- * `origin/<branch>`: fetch, then `merge --ff-only`. Never throws: `note` says why it stayed where it was (offline, no origin,
- * the checkout has diverged), null when it is current.
+ * Selects the base before creating a worktree so Paseo can start setup immediately on that base.
+ * Use the fetched upstream only if it can fast-forward the current branch. Preserve local-only,
+ * diverged, ahead, offline and detached bases. Sandbox still checks the exact checkout it receives.
  */
-export async function freshenCheckout(cwd: string, branch: string): Promise<{ updated: boolean; note: string | null }> {
-  const first = (error: unknown) => (error instanceof Error ? error.message : String(error)).split("\n").find((line) => line.trim() && !line.startsWith("Command failed"))?.trim() ?? "git failed";
+export async function freshWorktreeBase(cwd: string): Promise<string | undefined> {
+  const branch = await currentRef(cwd);
+  if (!branch) return undefined;
+  const local = `refs/heads/${branch}`;
+  const upstream = `refs/remotes/origin/${branch}`;
   try {
+    const localCommit = await resolveCommit(cwd, local);
     await fetchBranch(cwd, branch);
-  } catch (error) {
-    return { updated: false, note: `could not fetch origin/${branch}: ${first(error)}` };
-  }
-  try {
-    const before = (await git(cwd, ["rev-parse", "HEAD"])).trim();
-    await git(cwd, ["merge", "--ff-only", "--quiet", `origin/${branch}`]);
-    return { updated: (await git(cwd, ["rev-parse", "HEAD"])).trim() !== before, note: null };
-  } catch (error) {
-    return { updated: false, note: `could not fast-forward to origin/${branch}: ${first(error)}` };
+    const upstreamCommit = await resolveCommit(cwd, upstream);
+    // Keep an explicit branch ref when possible so the worktree manager can reuse its warm pool.
+    return await isAncestor(cwd, localCommit, upstreamCommit) ? upstream : local;
+  } catch {
+    // Includes detached HEAD (currentRef returns its exact commit).
+    return branch;
   }
 }
 

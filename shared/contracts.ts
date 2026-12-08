@@ -124,6 +124,7 @@ export const startRun = defineRpc({
       /** The agent was busy: it receives the kickoff when its current turn ends. */
       queued: z.boolean().default(false),
     }),
+    z.object({ status: z.literal("preparing"), workspaceId: z.string(), runId: z.string() }),
     z.object({ status: z.literal("duplicate"), runId: z.string(), message: z.string() }),
   ]),
 });

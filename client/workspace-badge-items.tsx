@@ -1,6 +1,7 @@
-import { useAgents, useHosts, useTranslation, useWorkspace, type PluginClientContext, type PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
+import { useAgents, useHosts, usePaseo, useTranslation, useWorkspace, type PluginClientContext, type PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
 import { Icon, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
+import { useQuery } from "@tanstack/react-query";
 import { messages } from "./i18n";
 import { hasLeadingHostItem, hostBadgeLikelyDrawn } from "./host-meta";
 import { createBadgeStore, useLeadingDot, useWorkspaceBadges, type BadgeStore } from "./workspace-badges-store";
@@ -76,7 +77,28 @@ function RunBadgeItem(props: PluginWorkspaceRowBadgeItemProps & { store: BadgeSt
   const { t } = useTranslation(messages);
   const badges = useWorkspaceBadges(props.store, props.workspaceId);
   const hostItem = useHostItemBefore(props.workspaceId);
-  const dot = useLeadingDot(props.store, props.workspaceId, "playbook-run", badges !== null) && hostItem;
+  const paseo = usePaseo();
+  const branch = useWorkspace(props.workspaceId, (workspace) => workspace.branch);
+  const createdAt = useWorkspace(props.workspaceId, (workspace) => workspace.createdAt);
+  const hostId = useWorkspace(props.workspaceId, (workspace) => workspace.hostId);
+  const { data: startup } = useQuery({
+    queryKey: ["playbooks", "manager-startup", hostId, props.workspaceId],
+    enabled: !badges && branch?.startsWith("playbooks/") === true,
+    queryFn: async () => (await paseo.workspaces.ref(props.workspaceId).refresh())?.metadata?.["playbooks.manager-startup"] ?? null,
+    refetchInterval: ({ state }) => {
+      if (state.data === "preparing" || state.data === "starting") return 3_000;
+      return state.data == null && createdAt && Date.now() - Date.parse(createdAt) < 60_000 ? 3_000 : false;
+    },
+  });
+  const startupLabel = startup === "preparing" ? t("form.managerPreparing")
+    : startup === "starting" ? t("form.managerStarting")
+    : startup === "preflight-failed" ? t("form.managerPreflightFailed")
+    : startup === "manager-failed" ? t("form.managerLaunchFailed") : null;
+  const dot = useLeadingDot(props.store, props.workspaceId, "playbook-run", badges !== null || startupLabel !== null) && hostItem;
+  if (!badges && startupLabel) {
+    return <Badge theme={props.theme} tone={startup === "preparing" || startup === "starting" ? "info" : "warning"}
+      rowTone={null} icon={ICON} label={startupLabel} accessibilityLabel={startupLabel} dot={dot} />;
+  }
   if (!badges) return null;
   const { run, rowTone } = badges;
   // An idle pipeline has no step count to show: the bare icon, its state is the state badge's.

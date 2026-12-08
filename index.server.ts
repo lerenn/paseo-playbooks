@@ -209,7 +209,7 @@ export default function contribute(server: PluginServerContext) {
     return run ? stepDetail(run, stepId) : null;
   });
   handle(archiveRunRpc, async ({ runId }) => ({ archivedAt: await runtime.archiveRun(runId) }));
-  handle(startRun, (input) => runtime.startFromPanel(input));
+  handle(startRun, (input) => runtime.startFromDialog(input));
   /** The workspaces among these whose directory has playbooks. */
   const withPlaybooksOf = async (workspaceIds: string[]) => {
     const withPlaybooks: string[] = [];

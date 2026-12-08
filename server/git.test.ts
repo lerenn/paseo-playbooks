@@ -5,7 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { assertBranchName, assertNotOption, branchNameProblem } from "./branch-name";
-import { UNREADABLE_CHECKOUT, git as git2, checkoutSnapshot, checkoutViolationSince, exportPaths, fetchBranch, freshenCheckout, freshRef, resolveCommit } from "./git";
+import { UNREADABLE_CHECKOUT, git as git2, checkoutSnapshot, checkoutViolationSince, exportPaths, fetchBranch, freshWorktreeBase, freshRef, resolveCommit } from "./git";
 
 const run = promisify(execFile);
 const temps: string[] = [];
@@ -60,7 +60,7 @@ describe("freshRef", () => {
   });
 });
 
-describe("freshenCheckout", () => {
+describe("freshWorktreeBase", () => {
   async function stale() {
     const origin = await repo();
     const clone = await mkdtemp(path.join(tmpdir(), "git-"));
@@ -72,24 +72,24 @@ describe("freshenCheckout", () => {
     return { origin, clone };
   }
 
-  it("fast-forwards a checkout that is behind origin, so a file added there exists", async () => {
+  it("selects the fetched upstream without touching the source checkout", async () => {
     const { origin, clone } = await stale();
-    expect(await freshenCheckout(clone, "main")).toEqual({ updated: true, note: null });
-    expect(await git(clone, "rev-parse", "HEAD")).toBe(await git(origin, "rev-parse", "main"));
-    expect(await git(clone, "ls-files", "script.sh")).toBe("script.sh");
-    expect(await freshenCheckout(clone, "main")).toEqual({ updated: false, note: null });
+    const before = await git(clone, "rev-parse", "HEAD");
+    expect(await freshWorktreeBase(clone)).toBe("refs/remotes/origin/main");
+    expect(await resolveCommit(clone, "refs/remotes/origin/main")).toBe(await git(origin, "rev-parse", "main"));
+    expect(await git(clone, "rev-parse", "HEAD")).toBe(before);
+    expect(await git(clone, "ls-files", "script.sh")).toBe("");
   });
 
-  it("never throws: a diverged checkout, and one without an origin, stay as they are with a note", async () => {
+  it("preserves a diverged, offline or detached base", async () => {
     const { clone } = await stale();
-    await writeFile(path.join(clone, "local"), "x");
-    await git(clone, "add", "local");
-    await git(clone, "commit", "-qm", "local work");
+    await git(clone, "commit", "--allow-empty", "-qm", "local work");
     const head = await git(clone, "rev-parse", "HEAD");
-    expect((await freshenCheckout(clone, "main")).note).toMatch(/could not fast-forward to origin\/main/);
+    expect(await freshWorktreeBase(clone)).toBe("refs/heads/main");
+    await git(clone, "checkout", "--detach", "-q");
+    expect(await freshWorktreeBase(clone)).toBe(head);
     expect(await git(clone, "rev-parse", "HEAD")).toBe(head);
-    const alone = await repo();
-    expect(await freshenCheckout(alone, "main")).toMatchObject({ updated: false, note: expect.stringMatching(/could not fetch origin\/main/) });
+    expect(await freshWorktreeBase(await repo())).toBe("main");
   });
 });
 
@@ -193,8 +193,5 @@ describe("fetchBranch and resolveCommit", () => {
     await expect(stat(path.join(bin, "ran"))).rejects.toThrow(/ENOENT/);
   });
 
-  it("freshenCheckout reports a bad branch instead of passing it to git", async () => {
-    const dir = await repo();
-    expect(await freshenCheckout(dir, "--upload-pack=x")).toMatchObject({ updated: false, note: expect.stringMatching(/could not fetch/) });
-  });
+
 });

@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, rename, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { scriptLaunch } from "./script-launch";
 import { runInWorkspace, workspaceScriptFile } from "./workspace-exec";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -44,7 +44,7 @@ import { UsageCache, usageBlock, type UsageBlock, type UsageSnapshot } from "./u
 import * as engine from "./engine";
 import { ADMISSION_TIMEOUT_MS, admissionInput, readAdmission } from "./admission";
 import { assertBranchName } from "./branch-name";
-import { UNREADABLE_CHECKOUT, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshenCheckout, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
+import { UNREADABLE_CHECKOUT, checkoutSnapshot, currentRef, defaultBranch, exportPaths, fastForward, freshWorktreeBase, freshRef, freshRefInfo, git as gitOutput, resolveCommit, removedGitlinks, snapshotDiff, checkoutViolationSince, unsavedWork } from "./git";
 import { workspaceTitle } from "../shared/workspace-name";
 import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmodules, listWorktreeDirs, pruneWorktrees, unpushedCommits, removeWorktree, repoOfWorktree, worktreeBranch, worktreePath } from "./worktree";
 import { chooseDefinition, definitionMismatch, isAdoptable, readAtRef, resolveForNewRun, shortReason, workspaceWarning } from "./fresh";
@@ -58,7 +58,7 @@ function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
   const found = findEntry(entries, ref);
   return "entry" in found ? found.entry : undefined;
 }
-import { ArchiveTimeout, DEFAULT_ARCHIVE_TIMEOUT_MS, SubmittedArchiveStore, withArchiveTimeout } from "./workspace-archive-queue";
+import { ArchiveTimeout, DEFAULT_ARCHIVE_TIMEOUT_MS, SubmittedArchiveStore, withArchiveTimeout, type ArchiveOrigin } from "./workspace-archive-queue";
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./project_manager-archive";
 import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT, PROJECT_PLAYBOOKS_MANAGER_LABEL, PROJECT_PLAYBOOKS_MANAGER_PROJECT_LABEL, projectManagerGateSweep, projectManagerCompactCommand, projectManagerCompactedNote, projectManagerLimits, projectManagerKickoff, PROJECT_PLAYBOOKS_MANAGER_PASEO_TOOLS, PROJECT_PLAYBOOKS_MANAGER_PLUGIN_TOOLS, ProjectPlaybooksManagerRegistry, projectManagerPrompt, PROJECT_PLAYBOOKS_MANAGER_TITLE } from "./project_manager";
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
@@ -71,7 +71,7 @@ import { gatePayload, OversightProducer, registerOversightTypes, runFieldsOf } f
 import { JOB_TYPES, publicJobEvents } from "./job-events";
 import { FANOUT_TYPES } from "./fanout-events";
 import { gateListing, listAttention, type GateFilter } from "./overseer";
-import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble } from "./prompts";
+import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDeciderPrompt, gateDeciderSystemPrompt, gateDecisionReminder, managerAfterRestart, managerKickoff, managerTakeover, managerWaitingNudge, MANAGER_WAKEUP_ROLE, reportReminder, resumeAfterRestart, silenceReminder, singletonKickoff, stepSystemPrompt, withPreamble } from "./prompts";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
 import { DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
@@ -282,6 +282,47 @@ export interface DuplicateStart {
   message: string;
 }
 
+type VerifiedLaunch = { sha: string; ref: string; autoStart: boolean; requestFingerprint?: string | undefined };
+type LaunchIntent = {
+  runId: string;
+  branch: string;
+  verified: VerifiedLaunch;
+  request: Parameters<PaseoApi["workspaces"]["create"]>[0];
+  playbook: Playbook;
+  priority?: number;
+  quotaExempt?: boolean;
+};
+
+type LaunchAcknowledgment = { runId: string; workspaceId: string | null; status: "preparing" | "starting" | "manager-started" | "failed" | "recovery-required"; error?: string; managerAgentId?: string };
+type LaunchRequestKey = { key: string; fingerprint: string };
+type BackgroundLaunch = { acknowledge: (result: LaunchAcknowledgment) => void; requestKey?: LaunchRequestKey };
+type LaunchJob = LaunchAcknowledgment & {
+  request: LaunchIntent["request"];
+  reservation: Reservation;
+  fingerprint: string;
+  requestKey?: LaunchRequestKey;
+  autoStart: boolean;
+};
+type StartedWorkspace = { status: "started"; workspaceId: string; managerAgentId: string; runId: string };
+
+const KICKOFF_METADATA = "playbooks.manager-kickoff";
+
+function kickoffMetadata(metadata: Readonly<Record<string, unknown>> | null | undefined) {
+  const value = metadata?.[KICKOFF_METADATA];
+  if (!value || typeof value !== "object" || !("runId" in value) || !("fingerprint" in value) ||
+      typeof value.runId !== "string" || !/^run_[a-f0-9]{6}$/.test(value.runId) ||
+      typeof value.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(value.fingerprint)) return null;
+  return { runId: value.runId, fingerprint: value.fingerprint };
+}
+
+interface PendingKickoff {
+  runId: string;
+  workspaceId: string;
+  branch: string;
+  priority?: number;
+  quotaExempt?: boolean;
+}
+
 interface Reservation {
   runId: string;
   projectId: string | null;
@@ -297,7 +338,7 @@ interface Reservation {
   priority?: number;
   /** `start_playbook`'s `quota.exempt` for the run. */
   quotaExempt?: boolean;
-  verifiedLaunch?: { sha: string; phase: "preflight" | "manager"; autoStart: boolean };
+  verifiedLaunch?: { sha: string; ref?: string; phase: "preflight" | "manager"; autoStart: boolean };
 }
 
 /** Kept of a script's output: the end of stdout and stderr, shown in the panel and to the manager. */
@@ -547,6 +588,10 @@ export class Runtime {
   private readonly reservations = new Map<string, Reservation[]>();
   /** Starts in a new workspace whose reservation does not exist yet (the workspace is still being created): key (project, playbook, canonical inputs) -> the run id it will have. */
   private readonly startsInFlight = new Map<string, { runId: string }>();
+  private readonly launchShutdown = new AbortController();
+  private readonly launchJobs = new Map<string, LaunchJob>();
+  private loadingLaunchJobs?: Promise<void>;
+  private readonly runningLaunchJobs = new Map<string, Promise<StartedWorkspace>>();
   private readonly recoveringLaunches = new Map<string, string>();
   private readonly workspaceStarts = new Map<string, number>();
   /** `start_playbook` `request_id`s of the last 10 minutes: caller + id -> what that call is starting or started. */
@@ -730,6 +775,7 @@ export class Runtime {
     this.paseo ??= paseo;
     if (!this.reconciled) {
       this.reconciledRuns = this.reconcileManagerSubscriptions().then(() => this.reconcileRuns()).catch((error) => console.error("[playbooks] reconcile failed:", error));
+      void this.loadLaunchJobs().catch((error: unknown) => console.error("[playbooks] cannot load pending launches:", errorText(error)));
       this.reconciled = this.reconciledRuns
         .then(() => this.reconcileSweeps())
         .catch((error) => console.error("[playbooks] reconcile failed:", error))
@@ -849,6 +895,7 @@ export class Runtime {
   /** Stops timers and scripts; resolves once the run files written in flight are on disk, after which nothing is written. */
   dispose(): Promise<void> {
     this.disposed = true;
+    this.launchShutdown.abort();
     this.sessions.stop();
     if (this.eventsTimer) clearInterval(this.eventsTimer);
     this.eventsTimer = null;
@@ -865,7 +912,7 @@ export class Runtime {
     this.subagentArchiveTimers.clear();
     for (const id of [...this.scripts.keys()]) this.stopScript(id);
     if (this.limitKick) clearTimeout(this.limitKick);
-    return Promise.all([this.archiveLoop, this.store.close(), this.bus.close(), this.sessions.flush(), this.usageLedger.flush(), this.usageLog.flush()]).then(() => undefined);
+    return Promise.all([this.archiveLoop.then(() => this.store.close()), this.bus.close(), this.sessions.flush(), this.usageLedger.flush(), this.usageLog.flush()]).then(() => undefined);
   }
 
   /**
@@ -1484,7 +1531,7 @@ export class Runtime {
           if (!policy.enabled) run.managerWatch.question = null;
         });
       }
-      if (!policy.enabled || this.retiredManagers.has(managerId) || listed.managerQuotaBlockedId === managerId) continue;
+      if ((!policy.enabled && !listed.managerRecoveryPrompt) || this.retiredManagers.has(managerId) || listed.managerQuotaBlockedId === managerId) continue;
       if (!snapshots.has(managerId)) {
         const current = await this.api().agents.ref(managerId).refresh().catch(() => null);
         if (!isCurrent()) return;
@@ -1510,6 +1557,7 @@ export class Runtime {
       }
       const pending = manager.pendingPermissions ?? [];
       const question = this.store.get(runId)!.managerWatch.question;
+      if (pending.length > 0 && !policy.enabled) continue;
       if (pending.length === 0) {
         if (question) await this.store.mutate(runId, (run) => void (run.managerWatch.question = null));
       } else {
@@ -1530,7 +1578,7 @@ export class Runtime {
       }
       if (manager.status === "running" || manager.status === "initializing" || manager.activeTurn || this.busyManagers.has(managerId)) continue;
       const current = this.store.get(runId)!;
-      if (blockedOnGate(current)) continue;
+      if (!current.managerRecoveryPrompt && (!policy.enabled || blockedOnGate(current))) continue;
       // A queued wake-up that was not sent when it was queued (a stale busy mark, a failed send, a restart) is sent here:
       // without this it waited for good, and this watchdog skipped the run for the same reason (a non-empty inbox).
       if (current.inbox.length > 0 || current.managerRecoveryPrompt) {
@@ -1577,7 +1625,7 @@ export class Runtime {
           await this.managerOperation(runId, async () => {
             const live = this.store.get(runId)!;
             if (live.managerAgentId !== managerId || live.managerQuotaBlockedId === managerId) return;
-            await this.api().agents.ref(managerId).send(managerWaitingNudge(runId, sent), { activeTurnBehavior: "steer" });
+            await this.api().agents.ref(managerId).send(`${MANAGER_WAKEUP_ROLE}\n\n${managerWaitingNudge(runId, sent)}`, { activeTurnBehavior: "steer" });
           });
           this.wokenManagers.add(managerId);
         } catch (error) {
@@ -1665,7 +1713,7 @@ export class Runtime {
     if (this.retiredManagers.has(run.managerAgentId)) return;
     const inbox = [...run.inbox];
     const takeover = run.managerRecoveryPrompt;
-    const text = [takeover, ...inbox].filter(Boolean).join("\n\n");
+    const text = [MANAGER_WAKEUP_ROLE, takeover, ...inbox].filter(Boolean).join("\n\n");
     if (!text) return;
     try {
       this.busyManagers.add(run.managerAgentId);
@@ -1931,7 +1979,7 @@ export class Runtime {
     manager: { id: string; workspaceId: string | null; cwd: string },
     playbookId: string,
     inputs: Record<string, unknown>,
-    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string } = {},
+    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; pauseForKickoffRecovery?: boolean } = {},
   ): Promise<Run> {
     if (!manager.workspaceId) throw new UserError("this agent has no workspace");
     const workspaceId = manager.workspaceId;
@@ -1956,7 +2004,25 @@ export class Runtime {
     const workspace = await this.lookupWorkspace(manager.workspaceId);
     if (!workspace) throw new UserError("workspace not found");
     const workspaceDir = workspace.workspaceDirectory ?? manager.cwd;
-    const reservation = this.reservationFor(workspace.id, playbookId, inputs);
+    let reservation = this.reservationFor(workspace.id, playbookId, inputs);
+    const fingerprint = createHash("sha256").update(this.inFlightKey(workspace.projectId, playbookId, inputs)).digest("hex");
+    const kickoff = kickoffMetadata(workspace.metadata);
+    const stored = kickoff
+      ? await this.pendingKickoff(kickoff.fingerprint, kickoff.runId)
+      : await this.matchingKickoff(fingerprint, workspace.id);
+    const pending = stored?.workspaceId === workspace.id ? stored : null;
+    if (pending && kickoff && (kickoff.fingerprint !== fingerprint || kickoff.runId !== pending.runId)) {
+      throw new UserError("The playbook and inputs must match the pending manager kickoff.");
+    }
+    if (pending && (kickoff || !reservation) && !options.recoveredLaunchId) {
+      const agent = manager.id ? (await this.api().agents.ref(manager.id).refresh())?.agent : null;
+      if (agent?.workspaceId !== workspace.id || agent.labels?.[MANAGER_LABEL] !== "true" ||
+          agent.labels?.[LAUNCH_RECOVERY_LABEL] !== pending.runId ||
+          agent.labels?.[LAUNCH_RECOVERY_INPUTS_LABEL] !== fingerprint ||
+          await currentRef(workspaceDir) !== pending.branch) {
+        throw new UserError("The original manager and checkout must match this launch's saved kickoff.");
+      }
+    }
     const expected = options.recoveredLaunchId ?? options.verifiedLaunchId;
     if (expected && reservation?.runId !== expected) throw new UserError("the workspace launch reservation changed");
     let playbook: Playbook | null = options.playbook ?? (reservation && reservation.playbook.id === playbookId ? reservation.playbook : null);
@@ -1972,11 +2038,22 @@ export class Runtime {
     this.checkWorkspaceFree(workspace.id, playbook.isolation.mode === "worktree");
     if (playbook.singleton) return this.startPipeline(workspaceDir, workspace.projectId, playbook);
     this.checkConcurrency(playbook, workspace.projectId);
+    if (pending && !reservation) {
+      const resolved = engine.resolveRunInputs(playbook, inputs);
+      if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
+      reservation = { ...pending, playbook, inputs: resolved.inputs, projectId: workspace.projectId, created: true };
+    }
     const runId = reservation?.runId ?? `run_${shortId()}`;
-    const created = playbook.isolation.mode === "worktree" ? await this.createRunWorktree(runId, playbook, workspaceDir, reservation?.branch ?? null) : undefined;
+    const pinned = options.verifiedLaunchId ? reservation?.verifiedLaunch : undefined;
+    const verifiedBase = pinned ? { sha: pinned.sha, ref: pinned.ref ?? pinned.sha } : undefined;
+    const created = playbook.isolation.mode === "worktree" ? await this.createRunWorktree(runId, playbook, workspaceDir, reservation?.branch ?? null, verifiedBase) : undefined;
     const worktree = created?.worktree;
     // The run's rules are the base branch's as of now, read from its own worktree: no need to fast-forward the workspace.
-    const chosen = created ? await chooseDefinition({ projectId: workspace.projectId, playbook, worktreeDir: created.worktree.path, baseRef: created.worktree.base, baseSha: created.worktree.baseSha, fetchError: created.fetchError }) : undefined;
+    const chosen = verifiedBase
+      ? { playbook, definition: isGlobalPlaybook(playbook.id)
+        ? { source: "global" as const, ref: null, sha: null, note: null, warning: null }
+        : { source: "origin" as const, ...verifiedBase, note: null, warning: null } }
+      : created ? await chooseDefinition({ projectId: workspace.projectId, playbook, worktreeDir: created.worktree.path, baseRef: created.worktree.base, baseSha: created.worktree.baseSha, fetchError: created.fetchError }) : undefined;
     if (chosen) playbook = chosen.playbook;
     let run: Run;
     try {
@@ -2013,6 +2090,7 @@ export class Runtime {
         const kickoff = managerTakeover(run, options.hold ? [] : engine.readySteps(run), "from the project's verified origin checkout");
         run.managerRecoveryPrompt = options.hold ? `${kickoff}\nLeave the ready steps unstarted until asked to start them.` : kickoff;
       }
+      if (options.pauseForKickoffRecovery && isActive(run)) engine.pauseRun(run, nowIso());
       await this.store.create(run);
     } catch (error) {
       if (worktree) await this.dropWorktree(runId, worktree, workspaceDir, true).catch(() => undefined);
@@ -2021,7 +2099,12 @@ export class Runtime {
       this.creatingWorktrees.delete(runId);
     }
     if (reservation) this.dropReservation(workspace.id, reservation);
-    if (worktree?.workspaceSnapshot === null) return run;
+    if (pending?.runId === runId) {
+      await rm(this.kickoffFile(fingerprint, runId), { force: true }).catch(() => {
+        console.error(`[playbooks] could not remove the completed kickoff receipt for ${runId}`);
+      });
+    }
+    if (worktree?.workspaceSnapshot === null || options.pauseForKickoffRecovery) return run;
     if (run.definition?.warning) {
       await this.store.mutate(run.id, (current) => engine.noteEvent(current, "definition_fallback", null, current.definition?.warning ?? "", nowIso()));
       await this.announceDefinitionFallback(run.id, "start");
@@ -2055,13 +2138,13 @@ export class Runtime {
   }
 
   /** `git worktree add` for the run, under the plugin's data directory; the guard's baseline is taken here. */
-  private async createRunWorktree(runId: string, playbook: Playbook, workspaceDir: string, takenBranch: string | null): Promise<{ worktree: RunWorktree; fetchError: string | null }> {
+  private async createRunWorktree(runId: string, playbook: Playbook, workspaceDir: string, takenBranch: string | null, verifiedBase?: { ref: string; sha: string }): Promise<{ worktree: RunWorktree; fetchError: string | null }> {
     const id = runId.replace(/^run_/, "");
     let branch = worktreeBranch(playbook.id, id);
     if (branch === takenBranch) branch = `${branch}-wt`;
     this.creatingWorktrees.add(runId);
     try {
-      const created = await createWorktree({ workspaceDir, worktreesDir: this.worktreesDir, runId, branch, isolation: playbook.isolation });
+      const created = await createWorktree({ workspaceDir, worktreesDir: this.worktreesDir, runId, branch, isolation: playbook.isolation, ...(verifiedBase ? { verifiedBase } : {}) });
       const { fetchError, ...worktree } = created;
       return { worktree: { ...worktree, state: "active" }, fetchError };
     } catch (error) {
@@ -3453,7 +3536,7 @@ export class Runtime {
       const verdict = await this.workspaceArchiveVerdict(candidate.id).catch((error: unknown) => ({ skip: `could not check: ${errorText(error)}` }));
       if (verdict === "wait") continue;
       if (verdict === "ok") {
-        const archived = await this.archiveWorkspace(candidate.workspaceId).then(() => null, (error: unknown) => errorText(error));
+        const archived = await this.archiveWorkspace(candidate.workspaceId, { runId: candidate.id, policy: "on_end" }).then(() => null, (error: unknown) => errorText(error));
         if (archived === null) {
           await this.store.mutate(candidate.id, (run) => {
             run.workspaceArchive = "done";
@@ -3476,7 +3559,7 @@ export class Runtime {
   }
 
   /** "ok": archive it; "wait": ask again later (something is still running); otherwise why it is kept. */
-  private async workspaceArchiveVerdict(runId: string): Promise<"ok" | "wait" | { skip: string }> {
+  private async workspaceArchiveVerdict(runId: string, retry = false): Promise<"ok" | "wait" | { skip: string }> {
     const run = this.store.get(runId)!;
     if (run.status === "failed" && run.playbook.workspace.keepFailed) return { skip: "the run failed and keep_failed is true" };
     const others = this.store.list().filter((other) => other.id !== run.id && other.workspaceId === run.workspaceId);
@@ -3490,9 +3573,9 @@ export class Runtime {
     const runIds = new Set(this.store.list().filter((other) => other.workspaceId === run.workspaceId).map((other) => other.id));
     const foreign = agents.filter((agent) => !(agent.labels?.[MANAGER_LABEL] === "true" || (agent.labels?.[RUN_LABEL] && runIds.has(agent.labels[RUN_LABEL]))));
     if (foreign.length > 0) return { skip: `it holds agents the plugin did not create: ${foreign.map((agent) => agent.id).join(", ")}` };
-    if (agents.some((agent) => agent.status === "running" || agent.status === "initializing")) return "wait";
-    if (run.status === "canceled" && workspace.workspaceDirectory && workspace.workspaceDirectory !== workspace.projectRootPath) {
-      const unsaved = await unsavedWork(workspace.workspaceDirectory, true);
+    if (agents.some((agent) => agent.status === "running" || agent.status === "initializing" || (retry && (agent.pendingPermissions?.length ?? 0) > 0))) return "wait";
+    if ((retry || run.status === "canceled") && workspace.workspaceDirectory && workspace.workspaceDirectory !== workspace.projectRootPath) {
+      const unsaved = await unsavedWork(workspace.workspaceDirectory, run.status === "canceled");
       if (unsaved) return { skip: unsaved };
     }
     return "ok";
@@ -3548,12 +3631,17 @@ export class Runtime {
     if (reserved) return { status: "duplicate", runId: reserved.runId, runStatus: "starting", workspaceId: [...this.reservations.entries()].find(([, list]) => list.includes(reserved))?.[0] ?? null, message: reserved.verifiedLaunch
       ? `Run ${reserved.runId} of "${playbookId}" already has a workspace reservation. If manager creation failed, inspect the workspace before using recover_launch.`
       : `Run ${reserved.runId} of "${playbookId}" was started with the same inputs and is still starting (its manager creates the run record within a minute).` };
+    const pending = [...this.launchJobs.values()].find(({ reservation, runId, status }) =>
+      !this.store.get(runId) && status !== "failed" && reservation.projectId === projectId &&
+      reservation.playbook.id === playbookId && canonicalJson(reservation.inputs) === canon);
+    if (pending) return { status: "duplicate", runId: pending.runId, runStatus: pending.status, workspaceId: pending.workspaceId,
+      message: `Launch ${pending.runId} already exists. Check get_run for its status.` };
     const flying = this.startsInFlight.get(this.inFlightKey(projectId, playbookId, inputs));
     if (flying) return { status: "duplicate", runId: flying.runId, runStatus: "starting", workspaceId: null, message: `Run ${flying.runId} of "${playbookId}" was started with the same inputs and its workspace is still being created.` };
     return undefined;
   }
 
-  private inFlightKey(projectId: string | null, playbookId: string, inputs: Record<string, VarValue>): string {
+  private inFlightKey(projectId: string | null, playbookId: string, inputs: Record<string, unknown>): string {
     return `${projectId ?? ""}\u0000${playbookId}\u0000${canonicalJson(inputs)}`;
   }
 
@@ -5283,6 +5371,21 @@ export class Runtime {
    * cleanup (cleanupEndedWorktrees): archiving the workspace touches neither it nor its state.
    */
   private async archiveWorkspaceWithRun(run: Run, siblings: "unarchived" | "active" = "unarchived"): Promise<{ archived: boolean; reason: string; retry?: boolean }> {
+    const verdict = await this.workspaceArchiveWithRunVerdict(run, siblings);
+    if ("archived" in verdict) return verdict;
+    // Archive idle leftover agents before their workspace so the daemon does not leave them listed.
+    for (const agent of verdict.agents.filter((candidate) => candidate.labels?.[MANAGER_LABEL] === undefined)) {
+      await this.api().agents.ref(agent.id).archive().catch((error: unknown) => console.error(`[playbooks] could not archive leftover agent ${agent.id} of ${run.id}:`, errorText(error)));
+    }
+    try {
+      await this.archiveWorkspace(run.workspaceId, { runId: run.id, policy: siblings });
+    } catch (error) {
+      return { archived: false, reason: `archive_workspace failed: ${errorText(error)}`, retry: true };
+    }
+    return { archived: true, reason: "archived" };
+  }
+
+  private async workspaceArchiveWithRunVerdict(run: Run, siblings: "unarchived" | "active") {
     /** `retry`: the refusal can clear by itself (a busy agent, another run still in it): the auto-archive sweeps ask again. Unsaved work, an agent that is not the run's and a vanished workspace stay refused. */
     const skip = (reason: string, retry = false) => ({ archived: false, reason, retry });
     if (!run.workspaceCreated) return skip("the run did not create its workspace (the project checkout or a workspace someone made is never archived)");
@@ -5315,17 +5418,7 @@ export class Runtime {
       const unsaved = await unsavedWork(dir, run.status === "canceled").catch((error: unknown) => `could not check its git state: ${errorText(error)}`);
       if (unsaved) return skip(unsaved);
     }
-    // Leftover agents of the run (idle or finished: none is busy, checked above) are archived first, so they are not left listed
-    // however the workspace archive treats them. A failure here is not fatal: the workspace archive is still tried.
-    for (const agent of agents.filter((candidate) => candidate.labels?.[MANAGER_LABEL] === undefined)) {
-      await this.api().agents.ref(agent.id).archive().catch((error: unknown) => console.error(`[playbooks] could not archive leftover agent ${agent.id} of ${run.id}:`, errorText(error)));
-    }
-    try {
-      await this.archiveWorkspace(run.workspaceId);
-    } catch (error) {
-      return skip(`archive_workspace failed: ${errorText(error)}`, true);
-    }
-    return { archived: true, reason: "archived" };
+    return { agents };
   }
 
   /**
@@ -6041,20 +6134,21 @@ export class Runtime {
    * not answer within the timeout counts as submitted, not failed: the daemon writes the archive record within about a second
    * and is then cleaning up, so the workspace is checked again later (`verifySubmittedArchives`) instead of being archived twice.
    */
-  private archiveWorkspace(workspaceId: string): Promise<void> {
+  private archiveWorkspace(workspaceId: string, origin?: ArchiveOrigin): Promise<void> {
     const flying = this.archivesInFlight.get(workspaceId);
     if (flying) return flying;
+    if (this.archiveCallsPending.has(workspaceId)) return Promise.resolve();
     const ms = this.archiveTimeoutMs();
     const call = Promise.resolve(this.api().workspaces.ref(workspaceId).archive()).then(() => undefined);
-    const done = withArchiveTimeout(workspaceId, call, ms)
+    const done = (origin ? withArchiveTimeout(workspaceId, call, ms) : call)
       .then(
         () => undefined,
         async (error: unknown) => {
-          if (!(error instanceof ArchiveTimeout)) throw error;
+          if (!origin || !(error instanceof ArchiveTimeout)) throw error;
           console.warn(`[playbooks] ${error.message}; treated as submitted, checked again later`);
           this.archiveCallsPending.add(workspaceId);
           void call.then(() => this.archiveCallsPending.delete(workspaceId), () => this.archiveCallsPending.delete(workspaceId));
-          await this.submittedArchives.noteTimeout(workspaceId, ms);
+          await this.submittedArchives.noteTimeout(workspaceId, origin, ms);
         },
       )
       .finally(() => {
@@ -6107,7 +6201,7 @@ export class Runtime {
 
   /**
    * Archives whose call timed out: gone or archived on the daemon's side is done; still there once its check time has come, and no
-   * call of ours still pending, means the daemon did not take it, so it is sent again (the next timeout backs off further).
+   * call of ours still pending, means we may retry after re-checking the original archive policy against current state.
    * Entries come from disk, so this also covers a plugin reload between the submit and the check.
    */
   private async verifySubmittedArchives(): Promise<void> {
@@ -6120,10 +6214,38 @@ export class Runtime {
         continue;
       }
       if (this.archiveCallsPending.has(entry.workspaceId)) continue;
-      const sent = await this.archiveWorkspace(entry.workspaceId).then(() => true, (error: unknown) => (console.error(`[playbooks] could not archive workspace ${entry.workspaceId} again:`, errorText(error)), false));
+      const { runId, policy } = entry.origin;
+      const run = this.store.get(runId);
+      if (!run || run.workspaceId !== entry.workspaceId || !run.workspaceCreated || !isTerminal(run.status) || isActive(run)) {
+        await this.submittedArchives.remove(entry.workspaceId);
+        continue;
+      }
+      const refusal = await this.workspaceArchiveRetryRefusal(run, policy);
+      const current = this.store.get(runId);
+      if (!current || current.workspaceId !== entry.workspaceId || !isTerminal(current.status) || isActive(current)) {
+        await this.submittedArchives.remove(entry.workspaceId);
+        continue;
+      }
+      const starting = this.workspaceStarts.has(entry.workspaceId) || this.recoveringLaunches.has(entry.workspaceId) || this.hasReservation(entry.workspaceId);
+      const reason = refusal ?? (starting ? "a playbook launch is in progress in this workspace" : null);
+      if (reason) {
+        await this.skipWorkspaceArchive(runId, reason);
+        await this.submittedArchives.remove(entry.workspaceId);
+        continue;
+      }
+      const sent = await this.archiveWorkspace(entry.workspaceId, entry.origin).then(() => true, (error: unknown) => (console.error(`[playbooks] could not archive workspace ${entry.workspaceId} again:`, errorText(error)), false));
       // Answered in time: done. Timed out again: noteTimeout moved the entry's check time out; a refusal keeps it for the next round.
       if (sent && (await this.submittedArchives.all()).find((other) => other.workspaceId === entry.workspaceId)?.attempts === entry.attempts) await this.submittedArchives.remove(entry.workspaceId);
     }
+  }
+
+  private async workspaceArchiveRetryRefusal(run: Run, policy: ArchiveOrigin["policy"]): Promise<string | null> {
+    if (policy === "on_end") {
+      const verdict = await this.workspaceArchiveVerdict(run.id, true);
+      return verdict === "ok" ? null : verdict === "wait" ? "the workspace is in use" : verdict.skip;
+    }
+    const verdict = await this.workspaceArchiveWithRunVerdict(run, policy);
+    return "reason" in verdict ? verdict.reason ?? null : null;
   }
 
   /** Drops the cached workspace list: a workspace was created, archived or renamed. */
@@ -7152,7 +7274,8 @@ export class Runtime {
     return (await this.projectManagerRegistry.findByAgent(agentId)) !== null;
   }
 
-  async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }) {
+  async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }, background?: BackgroundLaunch) {
+    if (background) await this.loadLaunchJobs();
     const isProjectPlaybooksManager = await this.isProjectPlaybooksManager(caller.id);
     if (input.workspaceName && !input.newWorkspace) throw new UserError("workspaceName names the new workspace: pass it with newWorkspace");
     // Without workspaceId a ProjectPlaybooksManager branches the new workspace off its own (hidden) one, which is the project's root checkout.
@@ -7168,12 +7291,18 @@ export class Runtime {
     if (!callerProject) throw new UserError("cannot check that workspace against the caller's project: the caller's own workspace is not listed (list_workspaces)");
     if (workspace.projectId !== callerProject) throw new UserError("that workspace belongs to another project");
     if (isProjectPlaybooksManager && input.newWorkspace && !input.workspaceId && (await this.projectManagerRegistry.findByAgent(caller.id))?.projectId === workspace.projectId) {
-      return this.startFromVerifiedProject(workspace.projectId, workspace.projectRootPath, input);
+      return this.startFromVerifiedProject(workspace.projectId, workspace.projectRootPath, input, background);
     }
-    const started = await this.startFromPanel({ workspaceId: workspace.id, playbook: input.playbook, inputs: input.inputs, force: input.allowDuplicate === true, sameWorkspace: !input.newWorkspace, autoStart: input.autoStart !== false, workspaceName: input.workspaceName, priority: input.priority, quotaExempt: input.quotaExempt });
+    const started = await this.startFromPanel({ workspaceId: workspace.id, playbook: input.playbook, inputs: input.inputs, force: input.allowDuplicate === true, sameWorkspace: !input.newWorkspace, autoStart: input.autoStart !== false, workspaceName: input.workspaceName, priority: input.priority, quotaExempt: input.quotaExempt }, undefined, background);
     if (started.status === "duplicate" && input.reuseDuplicate) return started;
     if (started.status === "duplicate") throw new UserError(`${started.message} Not started again.`);
     return started;
+  }
+
+  async startFromDialog(input: Parameters<Runtime["startFromPanel"]>[0]) {
+    let reportWorkspace!: (result: { status: "preparing"; workspaceId: string; runId: string }) => void;
+    const preparing = new Promise<Parameters<typeof reportWorkspace>[0]>((resolve) => { reportWorkspace = resolve; });
+    return Promise.race([this.startFromPanel(input, reportWorkspace), preparing]);
   }
 
   async startFromPanel(input: {
@@ -7195,7 +7324,7 @@ export class Runtime {
     child?: { runId: string; parent: NonNullable<Run["parent"]> } | undefined;
     /** A project with no workspace: its id and root checkout, instead of `workspaceId` (empty). The run always starts in a new workspace. */
     project?: { id: string; root: string } | undefined;
-  }) {
+  }, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch) {
     if (input.project && !input.workspaceId) {
       // No workspace to start in: whatever the caller asked for (this workspace, a given agent), the run gets a new one.
       input = { ...input, agentId: undefined, sameWorkspace: false };
@@ -7248,7 +7377,7 @@ export class Runtime {
       const background = fanout?.background === true || ("background" in workspace && workspace.background === true);
       return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, { ...input.child, background }, input.priority, input.quotaExempt);
     }
-    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId));
+    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force, reportWorkspace, background, input.autoStart !== false));
   }
 
   private async verifiedProjectPlaybooks(projectId: string, root: string) {
@@ -7270,12 +7399,266 @@ export class Runtime {
     return loadPlaybooks(agent.cwd, workspace ? { projectId: workspace.projectId } : {});
   }
 
+  private get launchIntentsDir(): string {
+    return path.join(path.dirname(this.worktreesDir), "launch-intents");
+  }
+
+  private get launchJobsDir() {
+    return path.join(this.launchIntentsDir, "jobs");
+  }
+
+  private async saveLaunchJob(job: LaunchJob): Promise<void> {
+    await mkdir(this.launchJobsDir, { recursive: true, mode: 0o700 });
+    const file = path.join(this.launchJobsDir, `${job.runId}.json`);
+    await writeFile(`${file}.tmp`, JSON.stringify(job), { mode: 0o600, flush: true });
+    await rename(`${file}.tmp`, file);
+    this.launchJobs.set(job.runId, job);
+  }
+
+  private loadLaunchJobs(): Promise<void> {
+    return this.loadingLaunchJobs ??= (async () => {
+      const files = await readdir(this.launchJobsDir).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return [];
+      });
+      for (const file of files) {
+        if (!/^run_[a-f0-9]{6}\.json$/.test(file)) continue;
+        try {
+          const job = JSON.parse(await readFile(path.join(this.launchJobsDir, file), "utf8")) as LaunchJob;
+          if (!job || `${job.runId}.json` !== file || job.reservation?.runId !== job.runId ||
+              job.request?.idempotencyKey !== `playbooks:workspace:${job.runId}` ||
+              !/^[a-f0-9]{64}$/.test(job.fingerprint)) throw new Error("invalid saved launch job");
+          this.launchJobs.set(job.runId, job);
+          if (this.store.get(job.runId)) continue;
+          if (this.launchShutdown.signal.aborted) return;
+          if (job.status === "preparing") {
+            void this.runLaunchJob(job).catch((error: unknown) =>
+              console.warn(`[playbooks] launch ${job.runId} needs attention:`, errorText(error)));
+          } else if (job.status === "starting") {
+            await this.saveLaunchJob({ ...job, status: "recovery-required", error: "Manager dispatch was interrupted. Inspect the original workspace before recovering it." });
+          }
+        } catch (error) {
+          console.error(`[playbooks] could not restore launch job ${file}:`, errorText(error));
+        }
+      }
+    })();
+  }
+
+  private launchJobSummary({ runId, workspaceId, status, error, managerAgentId }: LaunchJob): LaunchAcknowledgment {
+    return { runId, workspaceId, status, ...(error ? { error } : {}), ...(managerAgentId ? { managerAgentId } : {}) };
+  }
+
+  async pendingLaunch(runId: string): Promise<LaunchAcknowledgment | undefined> {
+    await this.loadLaunchJobs();
+    const job = this.launchJobs.get(runId);
+    return job && !this.store.get(runId) ? this.launchJobSummary(job) : undefined;
+  }
+
+  async launchForRequest(request: LaunchRequestKey): Promise<LaunchAcknowledgment | undefined> {
+    await this.loadLaunchJobs();
+    const job = [...this.launchJobs.values()].find((item) => item.requestKey?.key === request.key);
+    if (!job) return;
+    if (job.requestKey?.fingerprint !== request.fingerprint) throw new UserError("This request_id already belongs to a launch with different arguments.");
+    const run = this.store.get(job.runId);
+    return run
+      ? { runId: run.id, workspaceId: run.workspaceId, status: "manager-started", managerAgentId: run.managerAgentId }
+      : this.launchJobSummary(job);
+  }
+
+  private runLaunchJob(job: LaunchJob): Promise<StartedWorkspace> {
+    const running = this.runningLaunchJobs.get(job.runId);
+    if (running) return running;
+    const key = this.inFlightKey(job.reservation.projectId, job.reservation.playbook.id, job.reservation.inputs);
+    const entry = { runId: job.runId };
+    this.startsInFlight.set(key, entry);
+    const promise = this.finishLaunchJob(job).finally(() => {
+      this.runningLaunchJobs.delete(job.runId);
+      if (this.startsInFlight.get(key) === entry) this.startsInFlight.delete(key);
+    });
+    this.runningLaunchJobs.set(job.runId, promise);
+    return promise;
+  }
+
+  private async finishLaunchJob(job: LaunchJob): Promise<StartedWorkspace> {
+    const { runId, reservation, fingerprint } = job;
+    const { playbook, inputs, priority, quotaExempt } = reservation;
+    let workspaceId = job.workspaceId;
+    let dispatching = false;
+    const setStartup = async (value: string | null) => {
+      if (workspaceId) await this.api().workspaces.ref(workspaceId)
+        .setMetadata({ "playbooks.manager-startup": value }).catch((error: unknown) =>
+          console.warn(`[playbooks] could not update launch ${runId} status:`, errorText(error)));
+    };
+    const signal = this.launchShutdown.signal;
+    const beforeDispatch = async () => {
+      signal.throwIfAborted();
+      await this.saveLaunchJob({ ...job, workspaceId, status: "starting" });
+      dispatching = true;
+      await setStartup("starting");
+      signal.throwIfAborted();
+    };
+    try {
+      signal.throwIfAborted();
+      if (!workspaceId) {
+        // The daemon may have created the workspace before its response was lost.
+        const created = await this.createWorkspace(job.request).catch(() => {
+          signal.throwIfAborted();
+          return this.createWorkspace(job.request);
+        });
+        workspaceId = created.id;
+        signal.throwIfAborted();
+        await this.saveLaunchJob({ ...job, workspaceId });
+      }
+      const workspace = this.api().workspaces.ref(workspaceId);
+      if (!this.reservationFor(workspaceId, playbook.id, inputs)) this.addReservation(workspaceId, reservation);
+      await setStartup("preparing");
+      let result: StartedWorkspace;
+      if (reservation.verifiedLaunch) {
+        result = await this.finishVerifiedLaunch(workspaceId, reservation, beforeDispatch);
+      } else {
+        this.recoveringLaunches.set(workspaceId, runId);
+        try {
+          await this.awaitVerifiedWorkspace(workspaceId, undefined, 600_000, signal);
+          const readyWorkspace = await workspace.refresh();
+          if (!readyWorkspace || readyWorkspace.archivingAt || readyWorkspace.projectId !== reservation.projectId) {
+            throw new UserError("the reserved workspace is unavailable");
+          }
+          const config = this.managerConfig(playbook, await this.managerSkips(playbook));
+          await beforeDispatch();
+          await this.reserveKickoff(fingerprint, { runId, workspaceId, branch: reservation.branch!, priority, quotaExempt });
+          signal.throwIfAborted();
+          const manager = await workspace.agents.create({
+            config,
+            title: `Playbook Manager · ${playbook.title}`,
+            labels: { [MANAGER_LABEL]: "true", [LAUNCH_RECOVERY_LABEL]: runId, [LAUNCH_RECOVERY_INPUTS_LABEL]: fingerprint },
+            prompt: managerKickoff(playbook, inputs, job.autoStart),
+          });
+          result = { status: "started", workspaceId, runId, managerAgentId: manager.id };
+        } finally {
+          this.recoveringLaunches.delete(workspaceId);
+        }
+      }
+      signal.throwIfAborted();
+      await this.saveLaunchJob({ ...job, workspaceId, status: "manager-started", managerAgentId: result.managerAgentId });
+      await setStartup(null);
+      return result;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const message = errorText(error);
+      await this.saveLaunchJob({ ...job, workspaceId, status: dispatching ? "recovery-required" : "failed", error: message });
+      await setStartup(dispatching ? "manager-failed" : "preflight-failed");
+      throw new UserError(`Launch ${runId}: ${message}`);
+    }
+  }
+
+  private async readLaunchIntent(file: string): Promise<LaunchIntent | null> {
+    const saved = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (saved === null) return null;
+    try {
+      const intent = JSON.parse(saved) as LaunchIntent;
+      if (!intent || !/^run_[a-f0-9]{6}$/.test(intent.runId) || typeof intent.branch !== "string" ||
+        typeof intent.playbook?.id !== "string" || !/^[a-f0-9]{40,64}$/.test(intent.verified?.sha) ||
+        typeof intent.verified.ref !== "string" || typeof intent.verified.autoStart !== "boolean" ||
+        !intent.verified.requestFingerprint || !/^[a-f0-9]{64}$/.test(intent.verified.requestFingerprint) ||
+        intent.request?.idempotencyKey !== `playbooks:workspace:${intent.runId}` ||
+        intent.request.source?.kind !== "worktree" || intent.request.source.branchName !== intent.branch ||
+        intent.request.source.refName !== intent.verified.sha) {
+        throw new Error("invalid saved launch");
+      }
+      return intent;
+    } catch {
+      throw new UserError(`Could not read the saved launch intent ${path.basename(file)}. Inspect the daemon's workspace creation receipt before retrying.`);
+    }
+  }
+
+  private async clearLaunchIntent(fingerprint: string, runId: string): Promise<void> {
+    const file = path.join(this.launchIntentsDir, `${fingerprint}.json`);
+    const saved = await this.readLaunchIntent(file);
+    if (saved?.runId !== runId) return;
+    if (saved.verified.requestFingerprint) {
+      await rm(path.join(this.launchIntentsDir, `request-${saved.verified.requestFingerprint}`), { force: true });
+    }
+    await rm(file, { force: true });
+  }
+
+  private kickoffDir(fingerprint: string): string {
+    return path.join(this.launchIntentsDir, "manager-kickoff", fingerprint);
+  }
+
+  private kickoffFile(fingerprint: string, runId: string): string {
+    return path.join(this.kickoffDir(fingerprint), `${runId}.json`);
+  }
+
+  private async matchingKickoff(fingerprint: string, workspaceId?: string): Promise<PendingKickoff | null> {
+    const names = await readdir(this.kickoffDir(fingerprint)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return [];
+    });
+    for (const name of names) {
+      if (!/^run_[a-f0-9]{6}\.json$/.test(name)) continue;
+      const pending = await this.pendingKickoff(fingerprint, name.slice(0, -5));
+      if (pending && (workspaceId === undefined || pending.workspaceId === workspaceId)) return pending;
+    }
+    return null;
+  }
+
+  private async pendingKickoff(fingerprint: string, runId: string): Promise<PendingKickoff | null> {
+    const file = this.kickoffFile(fingerprint, runId);
+    const saved = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    });
+    if (saved === null) return null;
+    try {
+      const result = JSON.parse(saved) as PendingKickoff;
+      if (!result || result.runId !== runId || typeof result.workspaceId !== "string" ||
+          !result.workspaceId || typeof result.branch !== "string" || !result.branch ||
+          (result.priority !== undefined && !Number.isFinite(result.priority)) ||
+          (result.quotaExempt !== undefined && typeof result.quotaExempt !== "boolean")) throw new Error("invalid receipt");
+      return result;
+    } catch {
+      throw new UserError("Could not read the previous manager kickoff receipt. Inspect the original launch before starting another.");
+    }
+  }
+
+  private async reserveKickoff(fingerprint: string, receipt: PendingKickoff): Promise<void> {
+    const file = this.kickoffFile(fingerprint, receipt.runId);
+    await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+    try {
+      await writeFile(file, JSON.stringify(receipt), { mode: 0o600, flag: "wx", flush: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      throw new UserError("A matching launch has an unconfirmed manager kickoff. Inspect the original launch before starting another.");
+    }
+  }
+
   /** A project manager can start from the verified default branch without a base workspace. */
-  private async startFromVerifiedProject(projectId: string, root: string, input: { playbook: string; inputs: Record<string, VarValue>; workspaceName?: string | undefined; autoStart?: boolean | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }) {
-    const { ref, sha, entries } = await this.verifiedProjectPlaybooks(projectId, root);
-    const entry = lookup(entries, input.playbook);
-    if (!entry?.playbook) throw new UserError(entry ? `playbook "${entry.id}" is invalid on ${ref}:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}" on ${ref}`);
-    const playbook = entry.playbook;
+  private async startFromVerifiedProject(projectId: string, root: string, input: { playbook: string; inputs: Record<string, VarValue>; workspaceName?: string | undefined; autoStart?: boolean | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }, background?: BackgroundLaunch) {
+    const requestFingerprint = input.allowDuplicate ? undefined : createHash("sha256").update(this.inFlightKey(projectId, input.playbook, input.inputs)).digest("hex");
+    let previous: LaunchIntent | null = null;
+    if (requestFingerprint) {
+      // The playbook or its input defaults may have changed since we submitted the original request.
+      const key = await readFile(path.join(this.launchIntentsDir, `request-${requestFingerprint}`), "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      if (key !== null) {
+        if (!/^[a-f0-9]{64}$/.test(key)) throw new UserError("The saved launch request index is invalid; inspect the original daemon creation receipt before retrying.");
+        const saved = await this.readLaunchIntent(path.join(this.launchIntentsDir, `${key}.json`));
+        if (saved?.verified.requestFingerprint === requestFingerprint) {
+          if (this.store.get(saved.runId)) await this.clearLaunchIntent(key, saved.runId);
+          else previous = saved;
+        }
+      }
+    }
+    const source = previous ? previous.verified : await this.verifiedProjectPlaybooks(projectId, root);
+    const { ref, sha } = source;
+    const entry = "entries" in source ? lookup(source.entries, input.playbook) : undefined;
+    const playbook = previous?.playbook ?? entry?.playbook;
+    if (!playbook) throw new UserError(entry ? `playbook "${entry.id}" is invalid on ${ref}:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}" on ${ref}`);
     if (playbook.singleton) {
       const run = await this.startPipeline(root, projectId, playbook);
       return { status: "started" as const, workspaceId: run.workspaceId, managerAgentId: run.managerAgentId, runId: run.id };
@@ -7319,7 +7702,7 @@ export class Runtime {
     }
     this.checkConcurrency(playbook, projectId);
     return this.trackNewStart(projectId, playbook.id, resolved.inputs, (runId) =>
-      this.startInNewWorkspace(projectId, root, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, { sha, autoStart: input.autoStart !== false }),
+      this.startInNewWorkspace(projectId, root, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, { sha, ref, autoStart: input.autoStart !== false, requestFingerprint }, input.allowDuplicate, undefined, background),
     );
   }
 
@@ -7996,25 +8379,6 @@ export class Runtime {
     return { archived: true, reason: "archived" };
   }
 
-  /** A new workspace branched off this one's current ref, with a new Playbook Manager that starts the run there. */
-  /**
-   * A new workspace branches off the root checkout's local branch, which may be behind origin (a script the playbook
-   * references is then missing). Right after creation it is fast-forwarded to `origin/<branch>`. Best effort: when that is
-   * impossible (offline, diverged) the run starts as it is and a note is logged.
-   */
-  private async freshenNewWorkspace(workspaceId: string, rootDir: string, branch: string | null | undefined): Promise<void> {
-    if (!branch) return;
-    try {
-      const dir = (await this.lookupWorkspace(workspaceId))?.workspaceDirectory;
-      if (!dir || dir === rootDir) return;
-      const result = await freshenCheckout(dir, branch);
-      if (result.note) console.warn(`[playbooks] new workspace ${workspaceId} stays on the root checkout's ${branch}: ${result.note}`);
-      else if (result.updated) console.log(`[playbooks] new workspace ${workspaceId} fast-forwarded to origin/${branch}`);
-    } catch (error) {
-      console.warn(`[playbooks] could not bring new workspace ${workspaceId} up to date:`, errorText(error));
-    }
-  }
-
   /** Resumes a failed top-level new-workspace launch, including one whose reservation was lost on reload. */
   async recoverLaunch(callerWorkspaceId: string | null, input: { runId: string; workspaceId: string; playbook: string; inputs: Record<string, VarValue> }) {
     const { runId, workspaceId } = input;
@@ -8062,12 +8426,23 @@ export class Runtime {
           playbook = lookup((await loadPlaybooks(workspace.workspaceDirectory, options)).entries, input.playbook)?.playbook ?? undefined;
         }
       }
-      if (!playbook || playbook.id !== input.playbook || playbook.singleton || playbook.managerMode === "none") throw new UserError("recovery requires the exact id of a valid playbook with a manager and its own workspace");
+      if (!playbook || playbook.id !== input.playbook || playbook.singleton || (playbook.managerMode === "none" && !readinessSha)) throw new UserError("recovery requires the exact id of a valid standalone playbook with its own workspace");
       const resolved = engine.resolveRunInputs(playbook, input.inputs);
       if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
       if (reserved && canonicalJson(resolved.inputs) !== canonicalJson(reserved.inputs)) throw new UserError("inputs do not match the original launch");
       const key = this.inFlightKey(workspace.projectId, playbook.id, resolved.inputs);
       const fingerprint = createHash("sha256").update(key).digest("hex");
+      const kickoff = kickoffMetadata(workspace.metadata);
+      if (kickoff && (kickoff.runId !== runId || kickoff.fingerprint !== fingerprint)) {
+        throw new UserError("The playbook and inputs must match the original manager kickoff.");
+      }
+      const pendingKickoff = await this.pendingKickoff(fingerprint, runId);
+      const startup = workspace.metadata?.["playbooks.manager-startup"];
+      const beforeDispatch = !pendingKickoff && (startup === "preparing" || startup === "starting" || startup === "preflight-failed");
+      if (kickoff && !pendingKickoff && !beforeDispatch) throw new UserError("The original manager kickoff receipt is unavailable.");
+      if (pendingKickoff && (pendingKickoff.runId !== runId || pendingKickoff.workspaceId !== workspaceId || pendingKickoff.branch !== branch)) {
+        throw new UserError("The matching kickoff receipt belongs to a different launch.");
+      }
       if (verified && (verified.runId !== runId || verified.fingerprint !== fingerprint)) throw new UserError("the workspace launch metadata does not match the requested run and inputs");
       if (this.store.list().some((run) => run.workspaceId === workspaceId || run.id === runId)) throw new UserError("a run already exists for this workspace or run id");
       if (this.startsInFlight.has(key) || [...this.startsInFlight.values()].some((start) => start.runId === runId)) throw new UserError("a matching launch is still in progress");
@@ -8080,7 +8455,7 @@ export class Runtime {
       const entry = { runId };
       this.startsInFlight.set(key, entry);
       try {
-        if (typeof readinessSha === "string") await this.awaitVerifiedWorkspace(workspaceId, readinessSha);
+        if (typeof readinessSha === "string" || beforeDispatch) await this.awaitVerifiedWorkspace(workspaceId, readinessSha);
         let cursor: string | undefined;
         let retainedManagerId: string | undefined;
         do {
@@ -8091,7 +8466,7 @@ export class Runtime {
           });
           for (const { agent } of listed.entries) {
             if (agent.workspaceId !== workspaceId) continue;
-            if (retainedManagerId || agent.archivedAt || agent.status !== "idle" || agent.pendingPermissions?.length ||
+            if (playbook.managerMode === "none" || retainedManagerId || agent.archivedAt || agent.status !== "idle" || agent.pendingPermissions?.length ||
               agent.labels?.[MANAGER_LABEL] !== "true" || agent.labels?.[LAUNCH_RECOVERY_LABEL] !== runId ||
               agent.labels?.[LAUNCH_RECOVERY_INPUTS_LABEL] !== fingerprint ||
               this.store.list().some((run) => run.managerAgentId === agent.id)) {
@@ -8103,21 +8478,31 @@ export class Runtime {
         } while (cursor);
         if (this.store.list().some((run) => run.workspaceId === workspaceId || run.id === runId)) throw new UserError("a run appeared during recovery");
         this.checkConcurrency(playbook, workspace.projectId);
+        if (pendingKickoff && !retainedManagerId) {
+          throw new UserError("The original kickoff may have been accepted. Recovery cannot create another manager or send the kickoff again.");
+        }
         if (!reserved) this.addReservation(workspaceId, {
           runId, projectId: workspace.projectId, branch, playbook, inputs: resolved.inputs, created: true,
-          ...(typeof verified?.priority === "number" ? { priority: verified.priority } : {}),
-          ...(verified?.quotaExempt === true ? { quotaExempt: true } : {}),
+          ...(readinessSha ? { verifiedLaunch: { sha: readinessSha, ref: typeof verified?.ref === "string" ? verified.ref : readinessSha, phase: "manager", autoStart: verified?.autoStart !== false } } : {}),
+          ...(pendingKickoff?.priority !== undefined ? { priority: pendingKickoff.priority }
+            : typeof verified?.priority === "number" ? { priority: verified.priority } : {}),
+          ...(pendingKickoff?.quotaExempt || verified?.quotaExempt === true ? { quotaExempt: true } : {}),
         });
-        const managerId = retainedManagerId ?? (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
+        const managerId = playbook.managerMode === "none" ? "" : retainedManagerId ?? (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
         try {
           await this.startPlaybook({ id: managerId, workspaceId, cwd: workspace.workspaceDirectory }, playbook.id, resolved.inputs, typeof readinessSha === "string"
-            ? { playbook, verifiedLaunchId: runId, hold: (reserved?.verifiedLaunch?.autoStart ?? verified?.autoStart) === false }
-            : { playbook, recoveredLaunchId: runId });
+            ? { playbook, verifiedLaunchId: runId, recoveredLaunchId: runId, hold: (reserved?.verifiedLaunch?.autoStart ?? verified?.autoStart) === false }
+            : { playbook, recoveredLaunchId: runId, ...(pendingKickoff && { hold: true, pauseForKickoffRecovery: true }) });
         } catch (error) {
           throw new UserError(`recovery retained manager ${managerId} in workspace ${workspaceId}; inspect it and run ${runId} before retrying: ${errorText(error)}`);
         }
-        if (typeof readinessSha === "string") await this.deliver(runId);
-        else await this.handOff(managerId, runId, true, false);
+        if (typeof readinessSha === "string") {
+          await this.clearLaunchIntent(fingerprint, runId);
+          await this.deliver(runId);
+        } else if (!pendingKickoff) await this.handOff(managerId, runId, true, false);
+        if (workspace.metadata?.["playbooks.manager-startup"]) await this.api().workspaces.ref(workspaceId)
+          .setMetadata({ "playbooks.manager-startup": null }).catch((error: unknown) =>
+            console.warn("[playbooks] could not clear manager startup status:", errorText(error)));
         return { runId, workspaceId, managerAgentId: managerId, status: this.store.get(runId)!.status, reused: false };
       } finally {
         if (this.startsInFlight.get(key) === entry) this.startsInFlight.delete(key);
@@ -8128,16 +8513,18 @@ export class Runtime {
   }
 
   /** Terminal creation uses the same workspace launch hooks as the manager without starting Codex. */
-  private async awaitVerifiedWorkspace(workspaceId: string, sha: string): Promise<void> {
+  private async awaitVerifiedWorkspace(workspaceId: string, sha?: string, timeoutMs = 120_000, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
     const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
     const terminal = await this.api().workspaces.ref(workspaceId).terminals.create({
       name: "Playbooks startup check",
       command: "sh",
-      args: ["-c", 'if test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha, marker],
+      args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
     });
     try {
-      const deadline = Date.now() + 120_000;
+      const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
+        signal?.throwIfAborted();
         const capture = await terminal.capture({ stripAnsi: true });
         if (capture.lines.some((line) => line.trim() === `${marker}-mismatch`)) throw new UserError("the workspace checkout differs from the verified origin commit");
         if (capture.lines.some((line) => line.trim() === marker)) return;
@@ -8149,16 +8536,17 @@ export class Runtime {
     }
   }
 
-  private async finishVerifiedLaunch(workspaceId: string, reservation: Reservation) {
+  private async finishVerifiedLaunch(workspaceId: string, reservation: Reservation, beforeDispatch?: () => Promise<void>) {
     const { runId, playbook, inputs } = reservation;
     const launch = reservation.verifiedLaunch!;
     if (this.recoveringLaunches.has(workspaceId) || this.workspaceStarts.has(workspaceId)) throw new UserError("another launch is in progress in this workspace");
     this.recoveringLaunches.set(workspaceId, runId);
     try {
-      await this.awaitVerifiedWorkspace(workspaceId, launch.sha);
+      await this.awaitVerifiedWorkspace(workspaceId, launch.sha, beforeDispatch ? 600_000 : undefined, beforeDispatch ? this.launchShutdown.signal : undefined);
       if (reservation.projectId) this.checkConcurrency(playbook, reservation.projectId);
       const workspace = await this.workspaceOf(workspaceId);
-      if (!workspace?.workspaceDirectory || workspace.projectId !== reservation.projectId) throw new UserError("the reserved workspace is unavailable");
+      if (!workspace?.workspaceDirectory || workspace.archivingAt || workspace.projectId !== reservation.projectId) throw new UserError("the reserved workspace is unavailable");
+      await beforeDispatch?.();
       launch.phase = "manager";
       const fingerprint = createHash("sha256").update(this.inFlightKey(reservation.projectId, playbook.id, inputs)).digest("hex");
       const managerAgentId = playbook.managerMode === "none" ? "" : (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
@@ -8167,6 +8555,7 @@ export class Runtime {
         hold: !launch.autoStart,
         verifiedLaunchId: runId,
       });
+      await this.clearLaunchIntent(fingerprint, runId);
       if (run.managerRecoveryPrompt) await this.deliver(runId);
       return { status: "started" as const, workspaceId, managerAgentId, runId };
     } catch (error) {
@@ -8179,22 +8568,62 @@ export class Runtime {
     }
   }
 
-  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: { sha: string; autoStart: boolean }) {
-    const runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
-    const id = runId.replace(/^run_/, "");
-    const branch = worktreeBranch(playbook.id, id);
-    const base = verified?.sha ?? (await currentRef(workspaceDir)) ?? undefined;
+  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch, autoStart = true) {
+    let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
+    let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
+    const base = verified?.sha ?? await freshWorktreeBase(workspaceDir);
     const { metadata } = workspaceMetadata(playbook);
-    const created = await this.createWorkspace({
+    const key = this.inFlightKey(projectId, playbook.id, inputs);
+    const fingerprint = createHash("sha256").update(key).digest("hex");
+    const durableKickoff = !verified && !child && playbook.managerMode !== "none";
+    if (durableKickoff && !allowDuplicate) {
+      const pending = await this.matchingKickoff(fingerprint);
+      if (pending) {
+        throw new UserError(`Launch ${pending.runId} has a saved manager kickoff in workspace ${pending.workspaceId}. Inspect that launch before starting another.`);
+      }
+    }
+    let request: Parameters<PaseoApi["workspaces"]["create"]>[0] = {
       title: workspaceTitle(playbook.title, inputs, workspaceName, playbook.workspace.title),
-      ...(verified ? { background: false } : child?.background ? { background: true } : {}),
-      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, ...verified, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint: createHash("sha256").update(this.inFlightKey(projectId, playbook.id, inputs)).digest("hex") } } } : workspaceMetadata(playbook)),
+      ...(verified ? { background: false, idempotencyKey: `playbooks:workspace:${runId}` } : child?.background ? { background: true } : {}),
+      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, sha: verified.sha, ref: verified.ref, autoStart: verified.autoStart, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint } } } : workspaceMetadata(playbook)),
+      ...(durableKickoff ? { metadata: { ...metadata, [KICKOFF_METADATA]: { runId, fingerprint } } } : {}),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
-    });
+    };
+    if (verified?.requestFingerprint) {
+      // Paseo de-duplicates creates only when both the key and request match.
+      const intentPath = path.join(this.launchIntentsDir, `${fingerprint}.json`);
+      const previous = await this.readLaunchIntent(intentPath);
+      if (previous) {
+        ({ runId, branch, verified, request, playbook, priority, quotaExempt } = previous);
+        const inFlight = this.startsInFlight.get(key);
+        if (inFlight) inFlight.runId = runId;
+      } else {
+        await mkdir(this.launchIntentsDir, { recursive: true });
+        const temp = `${intentPath}.tmp`;
+        await writeFile(temp, JSON.stringify({ runId, branch, verified, request, playbook, priority, quotaExempt }), { mode: 0o600 });
+        await rename(temp, intentPath);
+      }
+      if (verified.requestFingerprint) {
+        const index = path.join(this.launchIntentsDir, `request-${verified.requestFingerprint}`);
+        const temp = `${index}.tmp`;
+        await writeFile(temp, fingerprint, { mode: 0o600 });
+        await rename(temp, index);
+      }
+    }
     const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
+    if (background && playbook.managerMode !== "none") {
+      const job: LaunchJob = {
+        status: "preparing", runId, workspaceId: null, request: { ...request, idempotencyKey: `playbooks:workspace:${runId}` },
+        reservation, fingerprint, autoStart, requestKey: background.requestKey,
+      };
+      await this.saveLaunchJob(job);
+      const running = this.runLaunchJob(job);
+      background.acknowledge(this.launchJobSummary(job));
+      return running;
+    }
+    const created = await this.createWorkspace(request);
     this.addReservation(created.id, reservation);
     if (verified) return this.finishVerifiedLaunch(created.id, reservation);
-    await this.freshenNewWorkspace(created.id, workspaceDir, base ?? (await defaultBranch(workspaceDir)));
     if (playbook.managerMode === "none") {
       // No manager agent: the plugin creates the run itself, from the reservation, and drives it.
       try {
@@ -8205,20 +8634,50 @@ export class Runtime {
         throw error;
       }
     }
-    const manager = await created.agents.create({
-      config: this.managerConfig(playbook, await this.managerSkips(playbook)),
-      title: `Playbook Manager · ${playbook.title}`,
-      labels: { [MANAGER_LABEL]: "true" },
-      prompt: managerKickoff(playbook, inputs),
-    });
-    return { status: "started" as const, workspaceId: created.id, managerAgentId: manager.id, runId };
+    const workspace = this.api().workspaces.ref(created.id);
+    const setStartup = async (state: string | null) => {
+      await workspace.setMetadata({ "playbooks.manager-startup": state }).catch((error: unknown) =>
+        console.warn("[playbooks] could not update manager startup status:", errorText(error)));
+    };
+    if (reportWorkspace) {
+      await setStartup("preparing");
+      reportWorkspace({ status: "preparing", workspaceId: created.id, runId });
+      try {
+        await this.awaitVerifiedWorkspace(created.id);
+      } catch (error) {
+        await setStartup("preflight-failed");
+        console.warn(`[playbooks] workspace readiness failed for ${runId} in ${created.id}:`, errorText(error));
+        throw new UserError(`Launch ${runId} kept workspace ${created.id}. Workspace readiness check failed: ${errorText(error)}`);
+      }
+      await setStartup("starting");
+    }
+    try {
+      const config = this.managerConfig(playbook, await this.managerSkips(playbook));
+      if (durableKickoff) await this.reserveKickoff(fingerprint, { runId, workspaceId: created.id, branch, priority, quotaExempt });
+      const manager = await created.agents.create({
+        config,
+        title: `Playbook Manager · ${playbook.title}`,
+        labels: {
+          [MANAGER_LABEL]: "true",
+          ...(durableKickoff && { [LAUNCH_RECOVERY_LABEL]: runId, [LAUNCH_RECOVERY_INPUTS_LABEL]: fingerprint }),
+        },
+        prompt: managerKickoff(playbook, inputs),
+      });
+      if (reportWorkspace) await setStartup(null);
+      return { status: "started" as const, workspaceId: created.id, managerAgentId: manager.id, runId };
+    } catch (error) {
+      if (reportWorkspace) await setStartup("manager-failed");
+      if (!durableKickoff) throw error;
+      throw new UserError(`Launch ${runId} kept workspace ${created.id}. Manager kickoff could not be confirmed. Inspect that workspace and run before recovering the launch.`);
+    }
   }
 
   /**
    * start_playbook with `newWorkspace`: the run gets its own workspace and its own Playbook
    * Manager, so any manager can start one, a batch's included (rework for an ejected job).
    */
-  async startPlaybookElsewhere(manager: { cwd: string; workspaceId: string | null }, playbookId: string, inputs: Record<string, unknown>, workspaceName?: string, priority?: number, quotaExempt?: boolean, allowDuplicate = true) {
+  async startPlaybookElsewhere(manager: { cwd: string; workspaceId: string | null }, playbookId: string, inputs: Record<string, unknown>, workspaceName?: string, priority?: number, quotaExempt?: boolean, allowDuplicate = true, background?: BackgroundLaunch, autoStart = true) {
+    if (background) await this.loadLaunchJobs();
     let workspaceDir = manager.cwd;
     let projectId: string | null = null;
     if (manager.workspaceId) {
@@ -8243,7 +8702,7 @@ export class Runtime {
       if (duplicate) return duplicate;
     }
     if (projectId) this.checkConcurrency(playbook, projectId);
-    return this.trackNewStart(projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(projectId, workspaceDir, playbook, resolved.inputs, workspaceName, undefined, priority, quotaExempt, runId));
+    return this.trackNewStart(projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(projectId, workspaceDir, playbook, resolved.inputs, workspaceName, undefined, priority, quotaExempt, runId, undefined, allowDuplicate, undefined, background, autoStart));
   }
 
   /** Whether the playbook, as the workspace has it, declares `isolation: { mode: worktree }` (false when the workspace or playbook is missing or invalid). */

@@ -19,6 +19,9 @@ export function withCodexQuestionGuidance<T extends { provider: string; systemPr
 /** Keeps tool permission requests rare: Claude Code asks about compound or destructive-looking shell commands even in Bypass mode. */
 export const COMMAND_RULE = `Shell commands: run simple, separate commands (one \`cd <dir> && <command>\` at most). Do not chain \`cd && sed -i && ... ; rm -rf\`, do not \`rm -rf\` a glob (name the exact path), and edit files with the file tools (Read, Edit, Write), not \`sed -i\` or redirections. Compound or destructive-looking commands can raise a permission request that stalls the run.`;
 
+/** Short reminder attached to manager wake-ups, which may arrive after context compaction. */
+export const MANAGER_WAKEUP_ROLE = `[playbooks] You are the Playbook Manager: coordinate the run using its tools; do not do step work or edit workspace files yourself.`;
+
 /** How the manager works. Returned by list_playbooks and sent when Start creates a manager. */
 export const MANAGER_PROTOCOL = `You are the Playbook Manager. You run a playbook by starting each step as a subagent,
 briefing it, reading its result and deciding its outcome. The paseo-playbooks plugin owns

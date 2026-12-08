@@ -140,6 +140,11 @@ export function StartForm(props: {
         setDuplicate(result.message);
         return;
       }
+      if (result.status === "preparing") {
+        toast.show(t("form.waitingForWorkspace"));
+        props.onStarted({ workspaceId: result.workspaceId, managerAgentId: "", sameWorkspace: false });
+        return;
+      }
       const where = props.target === "workspace" ? sanitizeWorkspaceName(workspaceName) || playbook.title : t("form.thisWorkspace");
       toast.show(result.queued ? t("form.queued", { title: playbook.title, where }) : t("form.started", { title: playbook.title, where }), { variant: "success" });
       props.onStarted({ workspaceId: result.workspaceId, managerAgentId: result.managerAgentId, sameWorkspace: props.target !== "workspace" });

@@ -14,8 +14,15 @@ export class ArchiveTimeout extends Error {
   }
 }
 
+const OriginSchema = z.object({
+  runId: z.string(),
+  policy: z.enum(["on_end", "unarchived", "active"]),
+});
+export type ArchiveOrigin = z.infer<typeof OriginSchema>;
+
 const EntrySchema = z.object({
   workspaceId: z.string(),
+  origin: OriginSchema,
   submittedAt: z.string(),
   /** Calls that timed out so far. */
   attempts: z.number(),
@@ -54,11 +61,11 @@ export class SubmittedArchiveStore {
   }
 
   /** Records one more timed-out call of the workspace (the first keeps its submittedAt). Serialized and atomic. */
-  noteTimeout(workspaceId: string, timeoutMs: number, now = Date.now()): Promise<void> {
+  noteTimeout(workspaceId: string, origin: ArchiveOrigin, timeoutMs: number, now = Date.now()): Promise<void> {
     return this.change((all) => {
       const before = all.find((entry) => entry.workspaceId === workspaceId);
       const attempts = (before?.attempts ?? 0) + 1;
-      const entry = { workspaceId, submittedAt: before?.submittedAt ?? new Date(now).toISOString(), attempts, checkAt: now + archiveRetryDelayMs(timeoutMs, attempts) };
+      const entry = { workspaceId, origin, submittedAt: before?.submittedAt ?? new Date(now).toISOString(), attempts, checkAt: now + archiveRetryDelayMs(timeoutMs, attempts) };
       return [...all.filter((other) => other.workspaceId !== workspaceId), entry];
     });
   }
