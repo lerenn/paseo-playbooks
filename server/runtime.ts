@@ -8737,7 +8737,11 @@ export class Runtime {
         command: "sh",
         args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
       }).catch((error: unknown) => {
-        if (errorText(error).includes(SANDBOX_TERMINAL_PROVISIONING)) return null;
+        const message = errorText(error);
+        const sandboxHook = "Plugin kubernetes-sandbox terminal.create.before failed: ";
+        if (message.includes(SANDBOX_TERMINAL_PROVISIONING)
+          || message.includes(sandboxHook + "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).")
+          || message.includes(sandboxHook + "Plugin RPC timed out: kubernetes-sandbox.hook")) return null;
         throw error;
       });
       if (!terminal) {

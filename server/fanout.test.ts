@@ -158,7 +158,11 @@ it("keeps two slow sandboxes in the same fan-out while their sibling starts", as
   let ready = false;
   const createProbe = vi.fn(async ({ args }: { args: string[] }) => {
     if (!ready) {
-      throw new Error("Plugin kubernetes-sandbox terminal.create.before failed: The sandbox is still provisioning.");
+      const failures = [
+        "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).",
+        "Plugin RPC timed out: kubernetes-sandbox.hook",
+      ];
+      throw new Error(`Plugin kubernetes-sandbox terminal.create.before failed: ${failures[(createProbe.mock.calls.length - 1) % failures.length]}`);
     }
     return { capture: async () => ({ lines: [args.at(-1)!] }), kill: async () => undefined };
   });
