@@ -7440,6 +7440,8 @@ export class Runtime {
     autoStart?: boolean | undefined;
     /** Title of the new workspace (only when one is created); empty: the default title. */
     workspaceName?: string | undefined;
+    /** A host execution choice for this launch’s workspace. */
+    executionId?: string | undefined;
     /** Rate-limit priority of the run (overrides the playbook's); unset: the playbook's. */
     priority?: number | undefined;
     /** Not subject to burn rate limiting (`start_playbook` `quota.exempt`). */
@@ -7461,6 +7463,9 @@ export class Runtime {
     const entry = lookup(loaded.entries, input.playbook);
     if (!entry?.playbook) throw new UserError(entry ? `playbook "${input.playbook}" is invalid:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}"`);
     const playbook = entry.playbook;
+    if (input.executionId && (input.agentId || input.sameWorkspace || input.child || playbook.singleton)) {
+      throw new UserError("Execution isolation can only be overridden when starting a standalone playbook in a new workspace.");
+    }
     if (playbook.singleton) {
       const run = await this.startPipeline(workspaceDir, workspace.projectId, playbook);
       return { status: "started" as const, workspaceId: run.workspaceId, managerAgentId: run.managerAgentId, runId: run.id, queued: false };
@@ -7501,7 +7506,7 @@ export class Runtime {
       const background = fanout?.background === true || ("background" in workspace && workspace.background === true);
       return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, { ...input.child, background }, input.priority, input.quotaExempt);
     }
-    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force, reportWorkspace, background, input.autoStart !== false));
+    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force, reportWorkspace, background, input.autoStart !== false, input.executionId));
   }
 
   private async verifiedProjectPlaybooks(projectId: string, root: string) {
@@ -8725,11 +8730,14 @@ export class Runtime {
     }
   }
 
-  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch, autoStart = true) {
+  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch, autoStart = true, executionId?: string) {
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
     const base = verified?.sha ?? await freshWorktreeBase(workspaceDir);
-    const { metadata } = workspaceMetadata(playbook);
+    const execution = executionId ? (await workspaceExecutions()).find(({ id }) => id === executionId) : undefined;
+    if (executionId && !execution) throw new UserError("This execution choice expired or is no longer available. Choose an available option and try again.");
+    const configured = workspaceMetadata(playbook);
+    const metadata = execution ? { ...configured.metadata, ...execution.metadata } : configured.metadata;
     const key = this.inFlightKey(projectId, playbook.id, inputs);
     const fingerprint = createHash("sha256").update(key).digest("hex");
     const durableKickoff = !verified && !child && playbook.managerMode !== "none";
@@ -8742,7 +8750,7 @@ export class Runtime {
     let request: Parameters<PaseoApi["workspaces"]["create"]>[0] = {
       title: workspaceTitle(playbook.title, inputs, workspaceName, playbook.workspace.title),
       ...(verified ? { background: false, idempotencyKey: `playbooks:workspace:${runId}` } : child?.background ? { background: true } : {}),
-      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, sha: verified.sha, ref: verified.ref, autoStart: verified.autoStart, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint } } } : workspaceMetadata(playbook)),
+      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, sha: verified.sha, ref: verified.ref, autoStart: verified.autoStart, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint } } } : metadata ? { metadata } : {}),
       ...(durableKickoff ? { metadata: { ...metadata, [KICKOFF_METADATA]: { runId, fingerprint } } } : {}),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
     };

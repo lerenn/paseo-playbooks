@@ -42,7 +42,7 @@ import {
   listProjectPlaybooksManagersRpc,
   listProjectManagersRpc,
   openProjectManagerRpc,
-  projectManagerExecutionsRpc,
+  workspaceExecutionsRpc,
   openProjectPlaybooksManagerRpc,
   restartProjectPlaybooksManagerRpc,
   saveProjectPlaybooksManagerAttachmentRpc,
@@ -298,7 +298,7 @@ export default function contribute(server: PluginServerContext) {
     return { queued: true };
   });
   handle(listProjectManagersRpc, async () => ({ managers: await runtime.projectManagerStatuses() }));
-  handle(projectManagerExecutionsRpc, async () => ({ choices: (await workspaceExecutions()).map(({ id, label }) => ({ id, label })) }));
+  handle(workspaceExecutionsRpc, async () => ({ choices: (await workspaceExecutions()).map(({ id, label }) => ({ id, label })) }));
   handle(openProjectManagerRpc, ({ projectId, executionId }) => runtime.openProjectManager(projectId, executionId));
   handle(listProjectPlaybooksManagersRpc, async ({ workspaces }) => ({ projects: await runtime.projectManagerProjects(workspaces) }));
   handle(openProjectPlaybooksManagerRpc, ({ workspaceId }) => runtime.openProjectPlaybooksManager(workspaceId));
