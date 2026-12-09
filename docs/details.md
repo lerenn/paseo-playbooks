@@ -478,6 +478,8 @@ branch is still `playbooks/<playbook>-<id>`. The same title is available to agen
 lists load). The per-workspace Playbooks tab has no such button: its cards offer "Start in a new workspace", which
 has the same workspace name field.
 
+When the selected host publishes execution choices, **Execution isolation** lets you override the playbook’s configured execution for the new workspace. Choose **Playbook default** to use the configured execution. Child runs that create their own workspaces use their own configuration.
+
 Step agents (including managerless implementers and reviewers) receive the read-only
 `validate_playbooks` tool alongside `report_step_result`. It defaults to the caller’s working
 folder and resolves active profiles from the caller’s workspace project. An optional `path`

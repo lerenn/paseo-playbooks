@@ -1,7 +1,7 @@
 import { chmod, cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseList, renderTemplate } from "../shared/vars";
 import { FanoutChildSchema, summarizeRun } from "../shared/types";
 import * as engine from "./engine";
@@ -228,6 +228,43 @@ describe("fan-out runs", () => {
     await startParent(ctx);
     await until(() => ctx.created.length === 2);
     expect(ctx.created.map((workspace) => workspace.title)).toEqual(["Ship a", "Ship b"]);
+  });
+
+  it("applies the execution override only to the workspace created by the Run Playbook dialog", async () => {
+    const key = "kubernetes-sandbox.execution";
+    const ctx = await setup({
+      "parent.yaml": parent(SPAWN).replace("title: Parent", `title: Parent
+manager: { mode: none }
+workspace: { metadata: { "${key}": old-profile, retained: true } }`),
+      "child.yaml": CHILD.replace("title: Child", `title: Child
+workspace: { metadata: { "${key}": child-profile } }`),
+    });
+    const catalog = path.join(ctx.dir, "plugin-data/workspace-executions");
+    await mkdir(catalog, { recursive: true });
+    await writeFile(path.join(catalog, "test.json"), JSON.stringify({
+      version: 1,
+      expiresAt: Date.now() + 60_000,
+      pid: process.pid,
+      choices: [{ id: "local", label: "Local", isolation: "local", metadata: { [key]: "local" } }],
+    }));
+    vi.stubEnv("PASEO_HOME", ctx.dir);
+    try {
+      const launch = { workspaceId: "ws0", playbook: "parent", inputs: {}, force: false };
+      await expect(ctx.runtime.startFromDialog({ ...launch, executionId: "expired" })).rejects.toThrow(/no longer available/);
+      expect(ctx.created).toHaveLength(0);
+      await expect(ctx.runtime.startFromDialog({ ...launch, executionId: JSON.stringify(["test.json", "local"]) }))
+        .resolves.toMatchObject({ status: "started", workspaceId: "wt1" });
+      await until(() => ctx.created.length === 3);
+      expect(ctx.created[0]).toMatchObject({
+        source: { kind: "worktree" },
+        metadata: { [key]: "local", retained: true },
+      });
+      for (const workspace of ctx.created.slice(1)) {
+        expect(workspace).toMatchObject({ metadata: { [key]: "child-profile" } });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("starts one child per item in its own new workspace, at most max_active at a time, then joins", async () => {

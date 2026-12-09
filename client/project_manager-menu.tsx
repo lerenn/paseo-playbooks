@@ -3,7 +3,7 @@ import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { listProjectManagersRpc, openProjectManagerRpc, projectManagerExecutionsRpc } from "../shared/contracts";
+import { listProjectManagersRpc, openProjectManagerRpc, workspaceExecutionsRpc } from "../shared/contracts";
 import { messages } from "./i18n";
 import { semanticColor } from "./semantic-colors";
 import type { Theme } from "./theme";
@@ -21,7 +21,7 @@ export function ProjectManagerMenu({ theme, compact, projects, openAgent }: {
   const client = useQueryClient();
   const list = useRpc(listProjectManagersRpc);
   const open = useRpc(openProjectManagerRpc);
-  const listExecutions = useRpc(projectManagerExecutionsRpc);
+  const listExecutions = useRpc(workspaceExecutionsRpc);
   const [expanded, setExpanded] = useState(false);
   const [creating, setCreating] = useState<{ projectId: string; label: string } | null>(null);
   const managers = useQuery({
