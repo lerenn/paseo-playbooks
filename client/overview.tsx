@@ -27,6 +27,7 @@ import { RunExemptTag, RunPriorityMenu } from "./run-priority-menu";
 import { useReduceMotion } from "./graph";
 import { LABEL_WIDTH, labelLayout, ROW_HEIGHT } from "./layout";
 import { needsYouRowKey } from "./overview-row-key";
+import { RunScriptProgress } from "./script-progress";
 import { useOverview, type OverviewStore } from "./overview-store";
 import { GETTING_STARTED_URL } from "./panel";
 import { PreReleaseFlag } from "./pre-release";
@@ -1530,6 +1531,7 @@ function RunRow(props: {
           {props.workspace ? ` · ${props.workspace}` : ""}
           {run.parent ? ` · ${t("cards.run.item", { key: run.parent.key, parent: run.parent.runId.replace(/^run_/, "") })}` : ""}
         </Text>
+        <RunScriptProgress theme={theme} run={run} />
       </View>
     </Pressable>
   );

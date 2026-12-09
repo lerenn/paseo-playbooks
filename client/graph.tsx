@@ -20,6 +20,7 @@ import type { Tr } from "./tr";
 import { useNow } from "./now";
 import { agentBackground, gateBackground, stepTitle, nodeColor, nodeIcon, STEP_KINDS, type NodeState, type Theme } from "./theme";
 import { semanticColor } from "./semantic-colors";
+import { ScriptProgressBar } from "./script-progress";
 
 /** Nodes grow with the panel between these widths; below the minimum the graph scrolls sideways. */
 const NODE_MIN = 132;
@@ -1047,6 +1048,7 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
               {stateLabel}
             </Text>
           ) : null}
+          {isScript ? <ScriptProgressBar theme={theme} progress={latest?.progress} showPercent color={color} title={stepTitle(step)} /> : null}
           {run && nodeState === "pending" && state?.waitUntil && !isTerminal(run.status) ? (
             <Text numberOfLines={1} accessibilityLabel={t("graph.node.waitsUntilLabel", { when: new Date(state.waitUntil).toLocaleTimeString(locale) })} style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}>
               {t("graph.node.waitsUntil", { when: new Date(state.waitUntil).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", second: "2-digit" }) })}
