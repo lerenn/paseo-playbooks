@@ -17,7 +17,8 @@ afterEach(async () => {
 const manager = { id: "m", workspaceId: "ws", cwd: "/" };
 const now = () => new Date().toISOString();
 
-function fakePaseo(dir: string, options: { failCreate?: boolean } = {}) {
+function fakePaseo(dir: string, options: { failCreate?: boolean; handoffRefusals?: number } = {}) {
+  let handoffRefusals = options.handoffRefusals ?? 0;
   const created: string[] = [];
   const sent: Array<{ agentId: string; text: string }> = [];
   const ref = (agentId: string) => ({
@@ -32,6 +33,10 @@ function fakePaseo(dir: string, options: { failCreate?: boolean } = {}) {
     workspaceDirectory: dir,
     agents: {
       create: async () => {
+        if (handoffRefusals > 0) {
+          handoffRefusals--;
+          throw new Error("Plugin kubernetes-sandbox agent.open.before failed: Your sandbox is reconnecting. Try again shortly.");
+        }
         if (options.failCreate) throw new Error("no capacity");
         await new Promise((resolve) => setTimeout(resolve, 5));
         const id = `step-${created.length + 1}`;
@@ -44,7 +49,7 @@ function fakePaseo(dir: string, options: { failCreate?: boolean } = {}) {
   return { paseo: { agents: { ref }, workspaces: { ref: () => ({ ...workspace, refresh: async () => workspace }) }, providers }, created, sent };
 }
 
-async function setup(playbook: string, options: { failCreate?: boolean } = {}) {
+async function setup(playbook: string, options: { failCreate?: boolean; handoffRefusals?: number } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "autostart-ready-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -60,7 +65,7 @@ async function setup(playbook: string, options: { failCreate?: boolean } = {}) {
   const store = new RunStore(path.join(dir, "runs"));
   await store.init();
   const fake = fakePaseo(dir, options);
-  const runtime = new Runtime(store);
+  const runtime = new Runtime(store, { sandboxHandoffRetryDelaysMs: [30, 60] });
   runtimes.push(runtime);
   await runtime.attach(fake.paseo as never);
   return { dir, loaded, store, runtime, ...fake };
@@ -247,6 +252,28 @@ describe("a quiet manager is never a silent stall", () => {
     expect(store.get(run.id)!.steps.babysit!.status).toBe("ready");
     expect(toManager(sent)).toHaveLength(1);
     expect(toManager(sent)[0]!.text).toMatch(/could not start "babysit" by itself \(no capacity\)/);
+  });
+
+  it("retries confirmed sandbox handoffs without duplicating an attempt or waking the manager", async () => {
+    const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT, { handoffRefusals: 2 });
+    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.babysit!.status === "running");
+    const updated = store.get(run.id)!;
+    expect(updated.history.filter((event) => event.type === "step_start_deferred")).toHaveLength(2);
+    expect(updated.steps.babysit!.attempts).toHaveLength(1);
+    expect(created).toHaveLength(1);
+    expect(toManager(sent)).toEqual([]);
+  });
+
+  it("falls back to the manager after the sandbox retry budget is spent", async () => {
+    const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT, { handoffRefusals: 10 });
+    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => toManager(sent).length > 0);
+    const updated = store.get(run.id)!;
+    expect(updated.history.filter((event) => event.type === "step_start_deferred")).toHaveLength(2);
+    expect(updated.history.filter((event) => event.type === "step_start_retry_ended")).toHaveLength(1);
+    expect(updated.steps.babysit!.attempts).toHaveLength(0);
+    expect(created).toEqual([]);
   });
 
   it("wakes when a gate comes after a quiet script step", async () => {

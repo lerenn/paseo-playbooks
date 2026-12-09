@@ -99,6 +99,12 @@ export class UserError extends Error {}
 
 class WorkspaceReadinessTimeout extends UserError {}
 
+class SandboxHandoffPending extends UserError {}
+
+const SANDBOX_HANDOFF_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, ...Array<number>(12).fill(300_000)];
+const SANDBOX_HANDOFF_REFUSAL =
+  "Plugin kubernetes-sandbox agent.open.before failed: Your sandbox is reconnecting. Try again shortly.";
+
 function workspaceReadinessFailure(error: unknown): "preflight-timeout" | "preflight-failed" {
   return error instanceof WorkspaceReadinessTimeout || (error instanceof Error && error.cause instanceof WorkspaceReadinessTimeout)
     ? "preflight-timeout" : "preflight-failed";
@@ -558,6 +564,11 @@ export class Runtime {
   private readonly startingSteps = new Set<string>();
   /** `run/step` of a ready agent step the plugin could not start by itself, with why: left to the manager. */
   private readonly autoStartFailed = new Map<string, string>();
+  private readonly sandboxHandoffRetries = new Map<string, {
+    count: number;
+    nextAt: number;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
   /** `run/step/attempts/loop` of a ready step the manager was already told about (once, not on every tick). */
   private readonly toldReady = new Set<string>();
   /** Managers that handled a wake-up since they were last checked for compaction. */
@@ -674,7 +685,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number } = {},
+    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; sandboxHandoffRetryDelaysMs?: readonly number[] } = {},
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
     this.worktreesDir = path.join(dir, "worktrees");
@@ -905,6 +916,8 @@ export class Runtime {
   dispose(): Promise<void> {
     this.disposed = true;
     this.launchShutdown.abort();
+    for (const { timer } of this.sandboxHandoffRetries.values()) clearTimeout(timer);
+    this.sandboxHandoffRetries.clear();
     this.sessions.stop();
     if (this.eventsTimer) clearInterval(this.eventsTimer);
     this.eventsTimer = null;
@@ -2711,6 +2724,11 @@ export class Runtime {
     try {
       do {
         this.tickAgain = false;
+        for (const key of this.sandboxHandoffRetries.keys()) {
+          const [runId, stepId] = key.split("/") as [string, string];
+          const run = this.store.get(runId);
+          if (!run || !isActive(run) || run.steps[stepId]?.status !== "ready") this.clearSandboxHandoffRetry(key);
+        }
         await this.tickPhase("releaseDelayed", () => this.releaseDelayed());
         await this.tickPhase("releaseHolds", () => this.releaseHolds());
         await this.tickPhase("retryBlockedManagers", () => this.retryBlockedManagers());
@@ -3381,11 +3399,45 @@ export class Runtime {
     return { until };
   }
 
+  private clearSandboxHandoffRetry(key: string) {
+    const retry = this.sandboxHandoffRetries.get(key);
+    if (retry) clearTimeout(retry.timer);
+    this.sandboxHandoffRetries.delete(key);
+  }
+
+  private async deferSandboxHandoff(runId: string, stepId: string, error: unknown): Promise<boolean> {
+    const key = `${runId}/${stepId}`;
+    const count = this.sandboxHandoffRetries.get(key)?.count ?? 0;
+    this.clearSandboxHandoffRetry(key);
+    if (this.disposed) return false;
+    const delay = error instanceof SandboxHandoffPending
+      ? (this.options.sandboxHandoffRetryDelaysMs ?? SANDBOX_HANDOFF_RETRY_DELAYS_MS)[count] : undefined;
+    if (delay === undefined) {
+      if (count > 0) await this.store.mutate(runId, (run) => {
+        engine.noteEvent(run, "step_start_retry_ended", stepId, "Automatic sandbox retries ended.", nowIso());
+      });
+      return false;
+    }
+    const nextAt = Date.now() + delay;
+    const timer = setTimeout(() => {
+      if (!this.disposed) void this.tick().catch((error) => console.error("[playbooks] sandbox retry tick failed:", errorText(error)));
+    }, delay);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.sandboxHandoffRetries.set(key, { count: count + 1, nextAt, timer });
+    await this.store.mutate(runId, (run) => {
+      if (run.steps[stepId]?.status === "ready") {
+        engine.noteEvent(run, "step_start_deferred", stepId,
+          `The sandbox is reconnecting. Playbooks will retry the step after ${new Date(nextAt).toISOString()}.`, nowIso());
+      }
+    });
+    return true;
+  }
+
   /**
    * Every ready agent step the plugin starts by itself (all but `manage.auto_start: false` and held ones) is started, with
    * the rendered prompt and inputs and an empty brief, as start_playbook's autoStart does. Idempotent: a step is started
    * only while it is `ready`, and never twice at once (startStep). A step that cannot start stays ready and is left to
-   * the manager (noticeReadySteps tells it, once); the plugin does not retry it in a loop.
+   * the manager (noticeReadySteps tells it once). Sandbox handoff refusals get bounded retries first.
    */
   private async startReadyAgents(): Promise<void> {
     if (this.options.autoStartAgents === false) return;
@@ -3396,7 +3448,8 @@ export class Runtime {
         if (!isActive(run) || isPaused(run)) break;
         if (run.steps[stepId]?.status !== "ready" || !engine.autoStarts(run, stepId)) continue;
         const key = `${run.id}/${stepId}`;
-        if (this.autoStartFailed.has(key) || this.startingSteps.has(key)) continue;
+        if (this.autoStartFailed.has(key) || this.startingSteps.has(key) ||
+            (this.sandboxHandoffRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
         try {
           await this.startStep(run.managerAgentId, run.id, stepId, "");
         } catch (error) {
@@ -3407,6 +3460,7 @@ export class Runtime {
           }
           // Started by someone else meanwhile: nothing failed.
           if (this.store.get(run.id)?.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) continue;
+          if (await this.deferSandboxHandoff(run.id, stepId, error)) continue;
           this.autoStartFailed.set(key, errorText(error));
           console.error(`[playbooks] could not start "${stepId}" of ${run.id} by itself:`, errorText(error));
         }
@@ -3491,6 +3545,8 @@ export class Runtime {
             if (gate.decider.by === "manager") gate.decider = { by: "human" };
           });
         } else if (step.kind === "agent") {
+          const key = `${runId}/${stepId}`;
+          if (this.startingSteps.has(key) || (this.sandboxHandoffRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
           try {
             await this.startStep("", runId, stepId, "");
           } catch (error) {
@@ -3498,6 +3554,8 @@ export class Runtime {
               if ((error.hold.kind === "pace" || error.hold.kind === "headroom") && run.playbook.steps.some((step) => run.steps[step.id]?.status === "ready" && this.canPaceFallback(run, step))) continue;
               break;
             }
+            if (this.store.get(runId)?.steps[stepId]?.status === "ready" &&
+                await this.deferSandboxHandoff(runId, stepId, error)) continue;
             await this.stopRunByPlugin(runId, `step "${stepId}" could not start: ${errorText(error)}`);
           }
         }
@@ -5203,6 +5261,11 @@ export class Runtime {
         ...(managerId ? { parent: managerId } : {}),
         title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
         labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attemptNo) },
+      }).catch((error: unknown) => {
+        if (errorText(error).includes(SANDBOX_HANDOFF_REFUSAL)) {
+          throw new SandboxHandoffPending("The sandbox is reconnecting. Try again shortly.", { cause: error });
+        }
+        throw error;
       });
     let started: ReturnType<typeof engine.startAttempt>;
     try {
@@ -5228,6 +5291,7 @@ export class Runtime {
       this.reservedQuota.delete(`pace-start:${run.id}/${stepId}`);
       this.refreshAdmittedNeeds();
     }
+    this.clearSandboxHandoffRetry(`${run.id}/${stepId}`);
     await agent.send(withPreamble(started.prompt, run));
     this.armTimeout(this.store.get(run.id)!, stepId);
     // The previous attempt's agent is done: the step's history keeps its outcome.
