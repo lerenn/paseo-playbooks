@@ -36,7 +36,18 @@ function fakePaseo(dir: string) {
   const paseo = {
     agents: { ref },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => workspace(id), agents: { create: createAgent }, archive: async () => undefined }),
+      ref: (id: string) => ({
+        refresh: async () => workspace(id),
+        agents: { create: createAgent },
+        archive: async () => undefined,
+        setMetadata: async () => undefined,
+        terminals: {
+          create: async ({ args }: { args: string[] }) => ({
+            capture: async () => ({ lines: [args.at(-1)!] }),
+            kill: async () => undefined,
+          }),
+        },
+      }),
       create: async (input: { title: string; source: unknown }) => {
         created.push(input);
         return { id: `wt${created.length}`, agents: { create: createAgent } };

@@ -28,22 +28,33 @@ function fakePaseo(dir: string) {
     reload: async () => undefined,
     archive: async () => undefined,
   });
-  const createAgent = async () => {
+  const createAgent = vi.fn(async () => {
     const id = `mgr${++agents}`;
     return { id, send: async (text: string) => void sent.push({ agentId: id, text }) };
-  };
+  });
   const workspace = (id: string) => ({ id, projectId: "p", workspaceDirectory: dir, background: created[Number(id.slice(2)) - 1]?.background });
   const paseo = {
     agents: { ref },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => workspace(id), agents: { create: createAgent }, archive: async () => undefined }),
+      ref: (id: string) => ({
+        refresh: async () => workspace(id),
+        agents: { create: createAgent },
+        archive: async () => undefined,
+        setMetadata: async () => undefined,
+        terminals: {
+          create: async ({ args }: { args: string[] }) => ({
+            capture: async () => ({ lines: [args.at(-1)!] }),
+            kill: async () => undefined,
+          }),
+        },
+      }),
       create: async (input: { title: string; source: unknown; background?: boolean }) => {
         created.push(input);
         return { id: `wt${created.length}`, agents: { create: createAgent } };
       },
     },
   };
-  return { paseo, sent, created };
+  return { paseo, sent, created, createAgent };
 }
 
 const PLAN_SH = `#!/bin/sh
@@ -140,6 +151,32 @@ const end = (ctx: Ctx, runId: string, status: "completed" | "failed", outputs: R
     run.failure = status === "failed" ? "boom" : null;
   });
 const stepOf = (ctx: Ctx, runId: string, stepId = "spawn") => ctx.store.get(runId)!.steps[stepId]!;
+
+it("keeps two slow sandboxes in the same fan-out while their sibling starts", async () => {
+  const ctx = await setup({ "parent.yaml": parent(SPAWN.replace("max_active: 2", "max_active: 3")), "child.yaml": CHILD });
+  const ref = ctx.paseo.workspaces.ref;
+  let ready = false;
+  const createProbe = vi.fn(async ({ args }: { args: string[] }) => {
+    if (!ready) {
+      throw new Error("Plugin kubernetes-sandbox terminal.create.before failed: The sandbox is still provisioning.");
+    }
+    return { capture: async () => ({ lines: [args.at(-1)!] }), kill: async () => undefined };
+  });
+  vi.spyOn(ctx.paseo.workspaces, "ref").mockImplementation((id) =>
+    id === "wt1" || id === "wt2" ? { ...ref(id), terminals: { create: createProbe } } : ref(id),
+  );
+  const run = await startParent(ctx);
+  await until(() => createProbe.mock.calls.length >= 2 && ctx.createAgent.mock.calls.length === 1);
+  const items = () => stepOf(ctx, run.id).fanout!.children.slice(0, 2);
+  const original = items().map(({ runId, workspaceId }) => ({ status: "starting", runId, workspaceId }));
+  expect(original.map(({ workspaceId }) => workspaceId)).toEqual(["wt1", "wt2"]);
+  expect(items()).toMatchObject(original);
+  ready = true;
+  await until(() => ctx.createAgent.mock.calls.length === 3);
+  expect(ctx.created).toHaveLength(3);
+  expect(createProbe.mock.calls.length).toBeGreaterThanOrEqual(4);
+  expect(items()).toMatchObject(original);
+});
 
 describe("list values", () => {
   it("parse a JSON array of scalars and flat objects, within bounds", () => {

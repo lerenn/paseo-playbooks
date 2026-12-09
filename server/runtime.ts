@@ -102,6 +102,8 @@ class WorkspaceReadinessTimeout extends UserError {}
 class SandboxHandoffPending extends UserError {}
 
 const SANDBOX_HANDOFF_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, ...Array<number>(12).fill(300_000)];
+const SANDBOX_TERMINAL_PROVISIONING =
+  "Plugin kubernetes-sandbox terminal.create.before failed: The sandbox is still provisioning.";
 const SANDBOX_HANDOFF_REFUSAL =
   "Plugin kubernetes-sandbox agent.open.before failed: Your sandbox is reconnecting. Try again shortly.";
 
@@ -279,6 +281,8 @@ const START_REQUEST_TTL_MS = 10 * 60 * 1000;
 
 /** A fan-out child whose run does not exist this long after its start is given up on. */
 const FANOUT_START_TIMEOUT_MS = 10 * 60 * 1000;
+// Leave time in the fan-out startup window for worktree creation and manager kickoff.
+const FANOUT_READINESS_TIMEOUT_MS = 8 * 60 * 1000;
 
 /** JSON of a value with object keys sorted at every level: two inputs are "identical" when this is equal. */
 export function canonicalJson(value: unknown): string {
@@ -3889,7 +3893,7 @@ export class Runtime {
       const settle = (change: (target: FanoutChildState) => void) =>
         this.store.mutate(runId, (current) => {
           const target = current.steps[stepId]?.fanout?.children.find((candidate) => candidate.key === child.key);
-          if (target) change(target);
+          if (live(current) && target?.runId === marked && target.status === "starting") change(target);
         });
       try {
         const started = await this.startFromPanel({
@@ -3898,7 +3902,7 @@ export class Runtime {
           inputs: child.inputs,
           force: false,
           workspaceName: child.workspaceName,
-          child: { runId: marked, parent: { runId, stepId, key: child.key } },
+          child: { runId: marked, parent: { runId, stepId, key: child.key }, attemptId },
         });
         if (started.status === "duplicate") {
           await settle((target) => Object.assign(target, { status: "not_started", runId: null, error: `${started.message} Not started again.`, endedAt: nowIso() }));
@@ -7511,7 +7515,7 @@ export class Runtime {
     /** Not subject to burn rate limiting (`start_playbook` `quota.exempt`). */
     quotaExempt?: boolean | undefined;
     /** A fan-out step starting a child run: its id (reserved before the workspace exists) and its parent link. */
-    child?: { runId: string; parent: NonNullable<Run["parent"]> } | undefined;
+    child?: { runId: string; parent: NonNullable<Run["parent"]>; attemptId?: string } | undefined;
     /** A project with no workspace: its id and root checkout, instead of `workspaceId` (empty). The run always starts in a new workspace. */
     project?: { id: string; root: string } | undefined;
   }, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch) {
@@ -8720,24 +8724,34 @@ export class Runtime {
   }
 
   /** Terminal creation uses the workspace launch hooks without starting a manager or sending a kickoff. */
-  private async awaitVerifiedWorkspace(workspaceId: string, sha?: string): Promise<void> {
+  private async awaitVerifiedWorkspace(workspaceId: string, sha?: string, assertCurrent = () => {}, timeoutMs = 10 * 60_000): Promise<void> {
     const signal = this.launchShutdown.signal;
-    const deadline = Date.now() + 10 * 60_000;
+    const deadline = Date.now() + timeoutMs;
     const workspace = this.api().workspaces.ref(workspaceId);
     while (Date.now() < deadline) {
       signal.throwIfAborted();
       const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
+      assertCurrent();
       const terminal = await workspace.terminals.create({
         name: "Playbooks startup check",
         command: "sh",
         args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
+      }).catch((error: unknown) => {
+        if (errorText(error).includes(SANDBOX_TERMINAL_PROVISIONING)) return null;
+        throw error;
       });
+      if (!terminal) {
+        const remaining = deadline - Date.now();
+        if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
+        continue;
+      }
       try {
         // A launcher can exit while the workspace is still preparing. Give each probe a limited
         // window, then start a fresh terminal in the same workspace so it can observe current readiness.
         const probeDeadline = Math.min(deadline, Date.now() + 60_000);
         while (Date.now() < probeDeadline) {
           signal.throwIfAborted();
+          assertCurrent();
           const capture = await terminal.capture({ stripAnsi: true }).catch((error: unknown) => {
             const message = errorText(error);
             if (/terminal (?:not found|does not exist)/i.test(message)) return null;
@@ -8759,7 +8773,7 @@ export class Runtime {
       const remaining = deadline - Date.now();
       if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
     }
-    throw new WorkspaceReadinessTimeout("the workspace terminal did not confirm readiness within 10 minutes");
+    throw new WorkspaceReadinessTimeout(`the workspace terminal did not confirm readiness within ${timeoutMs / 60_000} minutes`);
   }
 
   private async finishVerifiedLaunch(workspaceId: string, reservation: Reservation, beforeDispatch?: () => Promise<void>) {
@@ -8794,7 +8808,7 @@ export class Runtime {
     }
   }
 
-  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch, autoStart = true, executionId?: string) {
+  private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean; attemptId?: string }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch, autoStart = true, executionId?: string) {
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
     const base = verified?.sha ?? await freshWorktreeBase(workspaceDir);
@@ -8868,6 +8882,54 @@ export class Runtime {
       await workspace.setMetadata({ "playbooks.manager-startup": state }).catch((error: unknown) =>
         console.warn("[playbooks] could not update manager startup status:", errorText(error)));
     };
+    if (child?.attemptId) {
+      const { runId: parentId, stepId, key } = child.parent;
+      const currentItem = (parent: Run | undefined) => {
+        const step = parent?.steps[stepId];
+        if (step?.status !== "running" || step.attempts.at(-1)?.agentId !== child.attemptId) return undefined;
+        return step.fanout?.children.find((item) => item.key === key && item.runId === runId && item.status === "starting");
+      };
+      const assertCurrent = () => {
+        if (!currentItem(this.store.get(parentId))) throw new UserError("the fan-out child launch is no longer current");
+      };
+      await this.store.mutate(parentId, (parent) => {
+        const item = currentItem(parent);
+        if (item) item.workspaceId = created.id;
+      });
+      const prepare = async () => {
+        let dispatching = false;
+        try {
+          assertCurrent();
+          await setStartup("preparing");
+          await this.awaitVerifiedWorkspace(created.id, undefined, assertCurrent, FANOUT_READINESS_TIMEOUT_MS);
+          await setStartup("starting");
+          const config = this.managerConfig(playbook, await this.managerSkips(playbook));
+          this.launchShutdown.signal.throwIfAborted();
+          assertCurrent();
+          dispatching = true;
+          await created.agents.create({
+            config,
+            title: `Playbook Manager · ${playbook.title}`,
+            labels: { [MANAGER_LABEL]: "true" },
+            prompt: managerKickoff(playbook, inputs),
+          });
+          await setStartup(null);
+        } catch (error) {
+          if (this.launchShutdown.signal.aborted) return;
+          const failed = await this.store.mutate(parentId, (parent) => {
+            const item = currentItem(parent);
+            if (!item || this.store.get(runId)) return false;
+            Object.assign(item, { status: "not_started", error: errorText(error), endedAt: nowIso() });
+            return true;
+          });
+          // An ambiguous dispatch may still deliver its kickoff. Keep its original reservation.
+          if (!dispatching) this.dropReservation(created.id, reservation);
+          await setStartup(failed ? (dispatching ? "manager-failed" : workspaceReadinessFailure(error)) : null);
+        }
+      };
+      void prepare().catch((error: unknown) => console.error(`[playbooks] fan-out launch ${runId} failed:`, errorText(error)));
+      return { status: "started" as const, workspaceId: created.id, managerAgentId: "", runId };
+    }
     if (reportWorkspace) {
       await setStartup("preparing");
       reportWorkspace({ status: "preparing", workspaceId: created.id, runId });
