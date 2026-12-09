@@ -61,6 +61,7 @@ async function setup(warden: string, options: { project_manager?: boolean; runs?
   const runtime = new Runtime(store, { debounceMs: 0, dataDir: dir } as never);
   runtimes.push(runtime);
   await runtime.attach(fake.paseo as never);
+  await runtime.onManagerTurnEnded("m");
   const bus = (runtime as unknown as { bus: { recent: (q: object) => Promise<{ events: Array<{ payload: Record<string, unknown> }> }> } }).bus;
   const events = async (type: string) => (await bus.recent({ types: [type] })).events;
   const gate = (decider: Gate["decider"], requestedAt = new Date(T0).toISOString(), escalated: string | null = null) =>
@@ -81,7 +82,7 @@ async function setup(warden: string, options: { project_manager?: boolean; runs?
   return { store, runtime, sent: fake.sent, status: fake.status, events, gate, look, spies, isolate, dir };
 }
 
-/** What the warden itself sent to an agent: nothing, except its one summary to a ProjectPlaybooksManager. */
+/** Warden notices sent to agents. */
 const wardenSends = (sent: Array<{ agentId: string; text: string }>) => sent.filter((entry) => /warden/i.test(entry.text));
 
 const ON = (checks = "") => `warden: { enabled: true${checks ? `, checks: ${checks}` : ""} }`;
@@ -234,7 +235,7 @@ describe("the checks", () => {
 });
 
 describe("actions", () => {
-  it("refresh_scripts runs for a stale definition, once per finding, with no message to any agent", async () => {
+  it("refresh_scripts runs for a stale definition, once per finding", async () => {
     const s = await setup(ON("{ stale_definition: { after: 1m, action: refresh_scripts } }"));
     await s.isolate("old");
     s.spies.origin.mockResolvedValue("new");
@@ -247,15 +248,15 @@ describe("actions", () => {
     s.spies.origin.mockResolvedValue("newer"); // a new finding
     await s.look(140);
     expect(s.spies.refresh).toHaveBeenCalledTimes(2);
-    expect(wardenSends(s.sent)).toHaveLength(0);
   });
 
-  it("report does not refresh anything and never prompts an agent", async () => {
+  it("report does not refresh anything and nudges the run manager", async () => {
     const s = await setup(ON("{ loops: { above: 1 } }"), { project_manager: false });
     await s.store.mutate("run_x", (run) => void (run.loops["a->b"] = 9));
     await s.look(0);
+    await s.runtime.onManagerTurnEnded("m");
     expect(s.spies.refresh).not.toHaveBeenCalled();
-    expect(wardenSends(s.sent)).toHaveLength(0);
+    expect(wardenSends(s.sent).map((entry) => entry.agentId)).toEqual(["m"]);
   });
 });
 
@@ -304,20 +305,23 @@ describe("dedup and cooldown", () => {
   });
 });
 
-describe("the ProjectPlaybooksManager summary", () => {
-  const summaries = (sent: Array<{ agentId: string; text: string }>) => sent.filter((entry) => entry.agentId === "sk");
+describe("the Playbook Manager summary", () => {
+  const summaries = wardenSends;
 
-  it("sends ONE summary per pass with only the new findings, none when nothing is new, none without a ProjectPlaybooksManager", async () => {
+  it("sends ONE summary per pass with only the new findings, and skips unchanged findings", async () => {
     const s = await setup(ON("{ loops: { above: 1 }, gate_open: { after: 10m } }"), { project_manager: true });
     await s.gate({ by: "human" });
     await s.store.mutate("run_x", (run) => void (run.loops["a->b"] = 9));
     await s.look(20);
+    await s.runtime.onManagerTurnEnded("m");
     expect(summaries(s.sent)).toHaveLength(1);
-    expect(summaries(s.sent)[0]!.text).toMatch(/warden found 2 things/);
+    expect(summaries(s.sent)[0]).toMatchObject({ agentId: "m", text: expect.stringMatching(/warden found 2 things/) });
+    await s.runtime.onManagerTurnEnded("m");
     await s.look(40);
     expect(summaries(s.sent)).toHaveLength(1);
     await s.store.mutate("run_x", (run) => void (run.loops["c->d"] = 7));
     await s.look(60);
+    await s.runtime.onManagerTurnEnded("m");
     expect(summaries(s.sent)).toHaveLength(2);
     expect(summaries(s.sent)[1]!.text).toMatch(/warden found 1 thing/);
     expect(summaries(s.sent)[1]!.text).toMatch(/c->d/);
@@ -325,18 +329,21 @@ describe("the ProjectPlaybooksManager summary", () => {
     const none = await setup(ON("{ loops: { above: 1 } }"));
     await none.store.mutate("run_x", (run) => void (run.loops["a->b"] = 9));
     await none.look(0);
-    expect(wardenSends(none.sent)).toHaveLength(0);
+    await none.runtime.onManagerTurnEnded("m");
+    expect(wardenSends(none.sent).map((entry) => entry.agentId)).toEqual(["m"]);
     expect(await none.events("warden.finding")).toHaveLength(1);
   });
 
-  it("holds the summary while the ProjectPlaybooksManager is busy", async () => {
+  it("holds the summary while the Playbook Manager is busy", async () => {
     const s = await setup(ON("{ loops: { above: 1 } }"), { project_manager: true });
-    s.status.sk = "running";
+    s.status.m = "running";
     await s.store.mutate("run_x", (run) => void (run.loops["a->b"] = 9));
     await s.look(0);
     expect(summaries(s.sent)).toHaveLength(0);
-    const held = (s.runtime as unknown as { projectManagerHeld: Map<string, string[]> }).projectManagerHeld;
-    expect(held.get("sk")?.[0]).toMatch(/warden found/);
+    expect(s.store.get("run_x")!.inbox[0]).toMatch(/warden found/);
+    s.status.m = "idle";
+    await s.runtime.onManagerTurnEnded("m");
+    expect(summaries(s.sent).map((entry) => entry.agentId)).toEqual(["m"]);
   });
 });
 

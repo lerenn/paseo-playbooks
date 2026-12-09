@@ -66,7 +66,7 @@ import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_SUBAGENT, PROJECT_PLAYBOOKS_MANAGER_L
 import { BusError, EventBus, globToRegExp, type BusEvent, type Notifier, type Subscription } from "./bus";
 import { blockedOnGate, MANAGER_WATCH_CHECK_MS, missingManagerTool, nudgeDue, SCAN_STALE_MS, STUCK_AFTER_NUDGES } from "./manager-watch";
 import type { WardenPrConfig } from "../shared/types";
-import { listOpenPrs, prCandidates, reposOfRun, rulesetChecks, rulesetKey, WardenPrStore, type OpenPr } from "./warden-prs";
+import { listOpenPrs, ownerOf, prCandidates, reposOfRun, rulesetChecks, rulesetKey, WardenPrStore, type OpenPr } from "./warden-prs";
 import { diffFindings, gateOpenCandidates, heldCandidates, loopCandidates, managerBlockedCandidates, managerUnblock, type ManagerUnblock, slowCandidates, stalledCandidates, stalledInfo, staleDefinitionCandidate, WARDEN_CHECK_MS, WARDEN_MAX_RUNS_PER_PASS, wardenPrSummary, wardenSummary, type Act, type Candidate, type WardenIo } from "./warden";
 import { SlowIndex } from "./slow";
 import { gatePayload, OversightProducer, registerOversightTypes, runFieldsOf } from "./oversight-events";
@@ -1288,7 +1288,7 @@ export class Runtime {
    * The warden (ADR 2026-11-18-warden): at most every WARDEN_CHECK_MS, from the event scan, the runs whose `warden.enabled`
    * is true and whose own `interval` passed get one deterministic pass (at most WARDEN_MAX_RUNS_PER_PASS, the longest
    * waiting first). A run with the warden off is never touched: with no `warden` block nothing here does any work.
-   * Deterministic: no LLM, no message to an agent. One check failing does not stop the others or the next run.
+   * Detection is deterministic. New findings join the affected run manager's wake-ups.
    */
   private async wardenPass(now: number): Promise<void> {
     if (now - this.wardenAt < WARDEN_CHECK_MS) return;
@@ -1321,7 +1321,6 @@ export class Runtime {
       managerUnblock: (run) => this.wardenManagerUnblock(run),
     };
     let slowIndex: SlowIndex | null = null;
-    const notices = new Map<string, Array<{ runId: string; playbook: string; runName: string | null; findings: WardenFinding[] }>>();
     for (const listed of due) {
       this.wardenSeen.set(listed.id, now);
       try {
@@ -1371,15 +1370,12 @@ export class Runtime {
           }
         }
         if (reported.length > 0) {
-          const list = notices.get(listed.projectId) ?? [];
-          list.push({ runId: listed.id, playbook: listed.playbook.id, runName: listed.name ?? null, findings: reported.map((entry) => entry.finding) });
-          notices.set(listed.projectId, list);
+          await this.wardenNudgeManager(listed.id, wardenSummary([{ runId: listed.id, playbook: listed.playbook.id, runName: listed.name ?? null, findings: reported.map((entry) => entry.finding) }]));
         }
       } catch (error) {
         console.error(`[playbooks] warden pass on ${listed.id} failed:`, errorText(error));
       }
     }
-    for (const [projectId, items] of notices) await this.wardenTellProjectPlaybooksManager(projectId, wardenSummary(items)).catch((error: unknown) => console.error("[playbooks] warden summary failed:", errorText(error)));
   }
 
   private wardenPrAt = 0;
@@ -1387,24 +1383,32 @@ export class Runtime {
   private wardenPrStore: WardenPrStore | null = null;
 
   /**
-   * The warden's PR checks (ADR 2026-11-20-warden-pr-checks): per project that has a ProjectPlaybooksManager, whose `defaults/main.yaml` sets
-   * `warden.enabled` and a `warden.pr_checks` check, every `interval` one read of the open PRs (`gh`) and the configured checks.
-   * Nothing is read, run or written for a project without that configuration. Findings are kept per project (a file, so a
-   * restart does not repeat them), deduplicated like the run findings, and sent to the ProjectPlaybooksManager in one message; it only proposes.
+   * The PR pass checks open PRs owned by runs in projects that enable PR checks in their defaults.
+   * Findings are persisted per project and routed to each owning run's manager.
    */
   private async wardenPrPass(now: number): Promise<void> {
     if (now - this.wardenPrAt < WARDEN_CHECK_MS) return;
     this.wardenPrAt = now;
-    const registry = await this.projectManagerRegistry.all();
+    const runsByProject = new Map<string, Run[]>();
+    for (const run of this.store.list()) {
+      if (run.archivedAt) continue;
+      const runs = runsByProject.get(run.projectId) ?? [];
+      runs.push(run);
+      runsByProject.set(run.projectId, runs);
+    }
     const store = (this.wardenPrStore ??= new WardenPrStore(path.join(this.options.dataDir ?? path.dirname(this.store.dir), "warden-prs.json")));
-    for (const [projectId, record] of Object.entries(registry)) {
+    for (const [projectId, runs] of runsByProject) {
       try {
         if (now - (this.wardenPrSeen.get(projectId) ?? 0) < 60_000) continue;
-        const project = await this.projectOf(record.workspaceId).catch(() => null);
+        let project: Awaited<ReturnType<Runtime["projectOf"]>> | null = null;
+        for (const workspaceId of new Set(runs.map((run) => run.workspaceId))) {
+          project = await this.projectOf(workspaceId).catch(() => null);
+          if (project?.projectId === projectId) break;
+          project = null;
+        }
         const setting = project ? await wardenPrSetting(project.root) : null;
         if (!project || !setting || now - (this.wardenPrSeen.get(projectId) ?? 0) < setting.intervalMs) continue;
         this.wardenPrSeen.set(projectId, now);
-        const runs = this.store.list().filter((run) => run.projectId === projectId && !run.archivedAt);
         const { prs, failedRepos, rulesets } = await this.wardenPrRead(project.root, setting.checks, runs, projectId);
         const candidates = prCandidates(prs, runs, setting.checks, now, rulesets, this.limitSwitches.isOff(projectId, "offHours") ? null : setting.closedHours !== undefined ? setting.closedHours : (await this.userQuotaLayer()).quota?.closedHours ?? null);
         const iso = new Date(now).toISOString();
@@ -1414,7 +1418,21 @@ export class Runtime {
         for (const [key, finding] of Object.entries(existing)) if (failedRepos.some((repo) => finding.subject?.startsWith(`${repo}#`))) next[key] = finding;
         // The state is written before the message: a failed send never repeats a report.
         await store.write(projectId, next);
-        if (report.length > 0) await this.wardenTellProjectPlaybooksManager(projectId, wardenPrSummary(report.map((entry) => entry.finding)));
+        const notices = new Map<string, WardenFinding[]>();
+        for (const { finding } of report) {
+          if (!finding.runId) continue;
+          const findings = notices.get(finding.runId) ?? [];
+          findings.push(finding);
+          notices.set(finding.runId, findings);
+        }
+        for (const [runId, findings] of notices) {
+          const summary = wardenPrSummary(findings);
+          try {
+            await this.wardenNudgeManager(runId, summary);
+          } catch (error) {
+            console.error(`[playbooks] warden PR summary for ${runId} failed:`, errorText(error));
+          }
+        }
       } catch (error) {
         console.error(`[playbooks] warden PR pass on project ${projectId} failed:`, errorText(error));
       }
@@ -1432,7 +1450,7 @@ export class Runtime {
     const prs: OpenPr[] = [];
     const failedRepos: string[] = [];
     const rulesets = new Map<string, string[]>();
-    const { fixStep: _fix, reviewBot: _bot, failedRuns: _failed, repos, ...checks } = config;
+    const { fixStep: _fix, reviewBot: _bot, failedRuns: _failed, unowned: _unowned, repos, ...checks } = config;
     if (!Object.values(checks).some((value) => value !== null)) return { prs, failedRepos, rulesets };
     const list = this.options.listOpenPrs ?? listOpenPrs;
     if (!repos) prs.push(...(await list(root, null)));
@@ -1447,9 +1465,10 @@ export class Runtime {
         }
       }
     }
+    const ownedPrs = prs.filter((pr) => ownerOf(pr, runs));
     if (config.requiredChecks?.fromRuleset) {
       const read = this.options.rulesetChecks ?? rulesetChecks;
-      for (const pr of prs) {
+      for (const pr of ownedPrs) {
         const key = rulesetKey(pr.repo, pr.baseRefName);
         if (!pr.repo || !pr.baseRefName || rulesets.has(key)) continue;
         rulesets.set(key, []);
@@ -1460,7 +1479,7 @@ export class Runtime {
         }
       }
     }
-    return { prs, failedRepos, rulesets };
+    return { prs: ownedPrs, failedRepos, rulesets };
   }
 
   /** The commit origin/<base> is at after a fetch; null when it cannot be read (offline, no such ref). */
@@ -1494,14 +1513,13 @@ export class Runtime {
     return managerUnblock(run, targets, blocks, Date.now());
   }
 
-  /** One summary to the project's ProjectPlaybooksManager, when there is one: sent now when it is idle, else held until its turn ends. */
-  private async wardenTellProjectPlaybooksManager(projectId: string, text: string): Promise<void> {
-    const record = await this.projectManagerRegistry.read(projectId);
-    if (!record) return;
-    const project_manager = await this.api().agents.ref(record.agentId).refresh().catch(() => null);
-    if (!project_manager || project_manager.agent.archivedAt) return;
-    if (project_manager.agent.status === "idle" && !this.busyManagers.has(record.agentId)) await this.api().agents.ref(record.agentId).send(text);
-    else this.projectManagerHeld.set(record.agentId, [...(this.projectManagerHeld.get(record.agentId) ?? []), text]);
+  private async wardenNudgeManager(runId: string, text: string): Promise<void> {
+    const run = this.store.get(runId);
+    if (!run?.managerAgentId || run.archivedAt || isManagerless(run) || isPipeline(run)) return;
+    const state = await this.wardenManagerState(run.managerAgentId);
+    if (state === "gone") return;
+    await this.enqueue(runId, [text]);
+    if (state === "idle") await this.deliver(runId);
   }
 
   /**

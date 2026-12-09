@@ -31,6 +31,7 @@ title: Release
 steps:
   - id: fix
     role: { name: implementer }
+    manage: { auto_start: false }
 `;
 async function project(defaults: string) {
   const dir = await mkdtemp(path.join(tmpdir(), "warden-pr-"));
@@ -147,15 +148,18 @@ describe("PR checks", () => {
     const first = await runOf(dir, "run_1", "feature");
     mutate?.(first);
     await store.create(first);
-    await writeFile(path.join(dir, "project_manager.json"), JSON.stringify({ p: { workspaceId: "ws-sk", agentId: "sk" } }));
     const sent: string[] = [];
-    const ref = (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: [] } }), send: async (text: string) => void sent.push(text), timeline: { refetch: async () => ({ entries: [] }) } });
+    const ref = (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: [] } }), send: async (text: string) => void sent.push(`${agentId}: ${text}`), timeline: { refetch: async () => ({ entries: [] }) } });
     const list = vi.fn(async () => prs);
     const runtime = new Runtime(store, { debounceMs: 0, dataDir: dir, listOpenPrs: list, ...extra } as never);
     runtimes.push(runtime);
     await runtime.attach({ agents: { ref, list: async () => ({ entries: [] }) } } as never);
+    await runtime.onManagerTurnEnded("m");
     vi.spyOn(runtime as never, "projectOf" as never).mockResolvedValue({ projectId: "p", label: "p", root: dir } as never);
-    return { runtime, sent, list, look: (minutes: number) => runtime.watchEvents(T0 + minutes * MIN) };
+    return { runtime, sent, list, look: async (minutes: number) => {
+      await runtime.watchEvents(T0 + minutes * MIN);
+      await runtime.onManagerTurnEnded("m");
+    } };
   }
 
 describe("several repositories", () => {
@@ -187,9 +191,9 @@ describe("several repositories", () => {
     const list = async (_dir: string, repo: string | null) => {
       calls.push(repo);
       if (repo === "org/broken") throw new Error("HTTP 404");
-      return [pr({ repo: repo ?? "", url: `https://example.test/${repo}/pull/7`, headRefName: `b-${repo}` })];
+      return [pr({ repo: repo ?? "", url: `https://example.test/${repo}/pull/7`, headRefName: "feature", mergeable: "CONFLICTING" })];
     };
-    const s = await setup("warden: { enabled: true, interval: 5m, pr_checks: { unowned: {}, repos: { names: [org/a, org/broken], from_runs: true } } }\n", [], { listOpenPrs: list }, (run) => {
+    const s = await setup("warden: { enabled: true, interval: 5m, pr_checks: { conflicting: {}, repos: { names: [org/a, org/broken], from_runs: true } } }\n", [], { listOpenPrs: list }, (run) => {
       run.steps.fix!.outputs = { pr_url: "https://example.test/org/from-run/pull/1" };
     });
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -197,14 +201,14 @@ describe("several repositories", () => {
     expect(calls.sort()).toEqual(["org/a", "org/broken", "org/from-run"]);
     expect(log).toHaveBeenCalledWith(expect.stringContaining("skipped repository org/broken"));
     const text = s.sent.filter((t) => /warden found/.test(t)).join("\n");
-    expect(text).toContain("PR org/a#7");
+    expect(text).not.toContain("PR org/a#7");
     expect(text).toContain("PR org/from-run#7");
   });
 
   it("without repos it reads the project root's repository, as before", async () => {
     const calls: Array<string | null> = [];
     const list = async (_dir: string, repo: string | null) => (calls.push(repo), []);
-    const s = await setup("warden: { enabled: true, interval: 5m, pr_checks: { unowned: {} } }\n", [], { listOpenPrs: list });
+    const s = await setup("warden: { enabled: true, interval: 5m, pr_checks: { conflicting: {} } }\n", [], { listOpenPrs: list });
     await s.look(0);
     expect(calls).toEqual([null]);
   });
@@ -413,7 +417,8 @@ describe("the warden PR pass", () => {
     expect(warden()).toHaveLength(1);
     expect(warden()[0]).toContain("run run_1, pr_conflicting: PR #7 (https://example.test/pr/7) has merge conflicts");
     expect(warden()[0]).toContain("Proposed: route run run_1 to its `fix` step");
-    expect(warden()[0]).toContain("no run, pr_unowned: PR #8");
+    expect(warden()[0]).toMatch(/^m:/);
+    expect(warden()[0]).not.toContain("PR #8");
     await s.look(10); // unchanged, within the cooldown
     expect(warden()).toHaveLength(1);
     prs[0] = pr({ mergeable: "CONFLICTING", headSha: "new-head-sha" }); // a new head is a new finding
@@ -426,8 +431,8 @@ describe("the warden PR pass", () => {
   });
 
   it("survives a restart without repeating (findings are in a file)", async () => {
-    const prs = [pr({ headRefName: "x", url: "https://example.test/pr/5" })];
-    const s = await setup("warden: { enabled: true, interval: 5m, pr_checks: { unowned: {} } }\n", prs);
+    const prs = [pr({ mergeable: "CONFLICTING" })];
+    const s = await setup(ON, prs);
     await s.look(0);
     expect(s.sent.filter((text) => /warden found/.test(text))).toHaveLength(1);
     (s.runtime as unknown as { wardenPrStore: unknown }).wardenPrStore = null;
