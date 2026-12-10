@@ -612,6 +612,10 @@ workspace** with its own Playbook Manager, keeps at most `max_active` going, and
   no `newWorkspace` (or `false`): an isolated run starts in the caller's workspace (or `workspaceId`), a playbook without
   isolation always in a new one (`newWorkspace: false` is refused for it). `newWorkspace: true` forces a new workspace.
   A Project Playbooks Manager always gets a new workspace unless it passes `workspaceId` of an existing one.
+- Use `attachToCaller: true` to create a Playbook Manager as a direct subagent in your workspace. Use
+  `managerAgentId` to hand the run to yourself or an existing direct subagent in that workspace.
+  With either option, `notifyOnCompletion: true` subscribes you to the new run's terminal events before
+  kickoff. Remove the subscription with `unsubscribe_events` and the returned `subscriptionId`.
 - `start_playbook` is idempotent: same playbook + identical inputs (canonical JSON, defaults applied) as a still-active or still-starting run returns that run (`reused: true`) instead of a second one; `allow_duplicate: true` overrides; `request_id` (caller's key, 10 min) makes a retry return the first call's outcome. After a tool timeout the run was probably created: `list_runs` before retrying.
 - `start_playbook` takes `priority` (quota queue order) and a `quota` block: `quota: { exempt: true }` starts a run that is not subject
 - `reset_burn_rate { playbook?, step?, all? }` is a HARD reset of the learned burn rate: it deletes learned data, and the runs are not paced by cost until it is measured again (held runs are released at once). Give exactly one of `playbook` (all its learned rows and step durations), `playbook` + `step` (only that step's duration) or `all: true` (every playbook). Idempotent; emits `quota.burn_rate_reset` per playbook with who did it. Use it when a playbook or step changed so much that the history misleads the pacing, not as a routine.
