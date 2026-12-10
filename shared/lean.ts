@@ -20,14 +20,15 @@ function leanAttempt(attempt: Attempt, latest: boolean): Attempt {
 
 /**
  * A run as the panel lists it: the same document with the heavy, rarely displayed text left out
- * (the history but the skipped-step entries, attempt prompts, earlier attempts' reports, inputs and last messages, role instructions, step prompts).
+ * (history other than step skips and deferred starts, attempt prompts, earlier attempts' reports, inputs and last messages, role instructions, step prompts).
  * The step sheet gets them with `runs.step-detail`. Nothing the lists and the graph display is dropped.
  */
 export function leanRun(run: Run): Run {
   return {
     ...run,
-    // The panel reads one kind of history entry (why a step was skipped, in the step sheet); the rest is for the agents' get_run.
-    history: run.history.filter((entry) => entry.type === "step_skipped"),
+    // Keep the events shown in the step sheet.
+    history: run.history.filter((entry) =>
+      entry.type === "step_skipped" || entry.type === "step_start_deferred" || entry.type === "step_start_retry_ended"),
     playbook: {
       ...run.playbook,
       roles: Object.fromEntries(Object.entries(run.playbook.roles).map(([id, role]) => [id, { ...role, instructions: "" }])),

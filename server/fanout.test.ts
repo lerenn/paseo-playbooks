@@ -1,7 +1,7 @@
 import { chmod, cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { parseList, renderTemplate } from "../shared/vars";
 import { FanoutChildSchema, summarizeRun } from "../shared/types";
 import * as engine from "./engine";
@@ -28,22 +28,33 @@ function fakePaseo(dir: string) {
     reload: async () => undefined,
     archive: async () => undefined,
   });
-  const createAgent = async () => {
+  const createAgent = vi.fn(async () => {
     const id = `mgr${++agents}`;
     return { id, send: async (text: string) => void sent.push({ agentId: id, text }) };
-  };
+  });
   const workspace = (id: string) => ({ id, projectId: "p", workspaceDirectory: dir, background: created[Number(id.slice(2)) - 1]?.background });
   const paseo = {
     agents: { ref },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => workspace(id), agents: { create: createAgent }, archive: async () => undefined }),
+      ref: (id: string) => ({
+        refresh: async () => workspace(id),
+        agents: { create: createAgent },
+        archive: async () => undefined,
+        setMetadata: async () => undefined,
+        terminals: {
+          create: async ({ args }: { args: string[] }) => ({
+            capture: async () => ({ lines: [args.at(-1)!] }),
+            kill: async () => undefined,
+          }),
+        },
+      }),
       create: async (input: { title: string; source: unknown; background?: boolean }) => {
         created.push(input);
         return { id: `wt${created.length}`, agents: { create: createAgent } };
       },
     },
   };
-  return { paseo, sent, created };
+  return { paseo, sent, created, createAgent };
 }
 
 const PLAN_SH = `#!/bin/sh
@@ -141,6 +152,36 @@ const end = (ctx: Ctx, runId: string, status: "completed" | "failed", outputs: R
   });
 const stepOf = (ctx: Ctx, runId: string, stepId = "spawn") => ctx.store.get(runId)!.steps[stepId]!;
 
+it("keeps two slow sandboxes in the same fan-out while their sibling starts", async () => {
+  const ctx = await setup({ "parent.yaml": parent(SPAWN.replace("max_active: 2", "max_active: 3")), "child.yaml": CHILD });
+  const ref = ctx.paseo.workspaces.ref;
+  let ready = false;
+  const createProbe = vi.fn(async ({ args }: { args: string[] }) => {
+    if (!ready) {
+      const failures = [
+        "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).",
+        "Plugin RPC timed out: kubernetes-sandbox.hook",
+      ];
+      throw new Error(`Plugin kubernetes-sandbox terminal.create.before failed: ${failures[(createProbe.mock.calls.length - 1) % failures.length]}`);
+    }
+    return { capture: async () => ({ lines: [args.at(-1)!] }), kill: async () => undefined };
+  });
+  vi.spyOn(ctx.paseo.workspaces, "ref").mockImplementation((id) =>
+    id === "wt1" || id === "wt2" ? { ...ref(id), terminals: { create: createProbe } } : ref(id),
+  );
+  const run = await startParent(ctx);
+  await until(() => createProbe.mock.calls.length >= 2 && ctx.createAgent.mock.calls.length === 1);
+  const items = () => stepOf(ctx, run.id).fanout!.children.slice(0, 2);
+  const original = items().map(({ runId, workspaceId }) => ({ status: "starting", runId, workspaceId }));
+  expect(original.map(({ workspaceId }) => workspaceId)).toEqual(["wt1", "wt2"]);
+  expect(items()).toMatchObject(original);
+  ready = true;
+  await until(() => ctx.createAgent.mock.calls.length === 3);
+  expect(ctx.created).toHaveLength(3);
+  expect(createProbe.mock.calls.length).toBeGreaterThanOrEqual(4);
+  expect(items()).toMatchObject(original);
+});
+
 describe("list values", () => {
   it("parse a JSON array of scalars and flat objects, within bounds", () => {
     expect(parseList('["a", 2, true, {"id": "x", "n": 1}]')).toMatchObject({ ok: true, text: '["a",2,true,{"id":"x","n":1}]' });
@@ -228,6 +269,43 @@ describe("fan-out runs", () => {
     await startParent(ctx);
     await until(() => ctx.created.length === 2);
     expect(ctx.created.map((workspace) => workspace.title)).toEqual(["Ship a", "Ship b"]);
+  });
+
+  it("applies the execution override only to the workspace created by the Run Playbook dialog", async () => {
+    const key = "kubernetes-sandbox.execution";
+    const ctx = await setup({
+      "parent.yaml": parent(SPAWN).replace("title: Parent", `title: Parent
+manager: { mode: none }
+workspace: { metadata: { "${key}": old-profile, retained: true } }`),
+      "child.yaml": CHILD.replace("title: Child", `title: Child
+workspace: { metadata: { "${key}": child-profile } }`),
+    });
+    const catalog = path.join(ctx.dir, "plugin-data/workspace-executions");
+    await mkdir(catalog, { recursive: true });
+    await writeFile(path.join(catalog, "test.json"), JSON.stringify({
+      version: 1,
+      expiresAt: Date.now() + 60_000,
+      pid: process.pid,
+      choices: [{ id: "local", label: "Local", isolation: "local", metadata: { [key]: "local" } }],
+    }));
+    vi.stubEnv("PASEO_HOME", ctx.dir);
+    try {
+      const launch = { workspaceId: "ws0", playbook: "parent", inputs: {}, force: false };
+      await expect(ctx.runtime.startFromDialog({ ...launch, executionId: "expired" })).rejects.toThrow(/no longer available/);
+      expect(ctx.created).toHaveLength(0);
+      await expect(ctx.runtime.startFromDialog({ ...launch, executionId: JSON.stringify(["test.json", "local"]) }))
+        .resolves.toMatchObject({ status: "started", workspaceId: "wt1" });
+      await until(() => ctx.created.length === 3);
+      expect(ctx.created[0]).toMatchObject({
+        source: { kind: "worktree" },
+        metadata: { [key]: "local", retained: true },
+      });
+      for (const workspace of ctx.created.slice(1)) {
+        expect(workspace).toMatchObject({ metadata: { [key]: "child-profile" } });
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("starts one child per item in its own new workspace, at most max_active at a time, then joins", async () => {

@@ -372,6 +372,10 @@ export function StepSheet(props: {
   const now = useNow();
   const attempts = state?.attempts ?? [];
   const latest = attempts.at(-1);
+  const retryEvent = run?.history.findLast((event) => event.stepId === stepId &&
+    (event.type === "step_start_deferred" || event.type === "step_start_retry_ended"));
+  const awaitingSandbox = state?.status === "ready" && run?.status === "running" && !isPaused(run) &&
+    retryEvent?.type === "step_start_deferred" && (!latest || retryEvent.at > latest.startedAt);
   const pendingGate = run?.gates.find((gate) => gate.stepId === stepId && gate.status === "pending");
   const decidedGates = run?.gates.filter((gate) => gate.stepId === stepId && gate.status !== "pending") ?? [];
   const nudge = useRpc(nudgeStepRpc);
@@ -405,6 +409,7 @@ export function StepSheet(props: {
           </Text>
         ) : null}
         {state ? <Line theme={theme}>{t("detail.sheet.status", { status: statusText(t, state.status) })}{latest ? ` · ${t("detail.sheet.attempt", { n: latest.n })}` : ""}{latest?.waiting && state.status === "running" ? ` · ${t("detail.sheet.waitingTokens", { when: new Date(latest.waiting.until).toLocaleString(locale) })}` : ""}{state.status === "running" && !pendingGate ? ` · ${t("detail.sheet.runningFor", { elapsed: runningFor(latest?.startedAt, now, latest ? attemptWaitedMs(latest, now) : 0) ?? "—" })}${latest && attemptWaitedMs(latest, now) >= 1000 ? ` · ${t("detail.sheet.waitedFor", { elapsed: formatSlowDuration(attemptWaitedMs(latest, now)) })}` : ""}` : ""}</Line> : null}
+        {awaitingSandbox ? <Line theme={theme} muted>{t("detail.sheet.retryingSandbox")}</Line> : null}
         {step.kind === "agent" ? (
           <Section theme={theme} title={kindName("agent")}>
             <Line theme={theme} muted>

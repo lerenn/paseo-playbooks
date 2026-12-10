@@ -3,7 +3,7 @@ import { Icon, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
-import { listWorkspaceAgents, quotaLimitationRpc, startRun } from "../shared/contracts";
+import { listWorkspaceAgents, quotaLimitationRpc, startRun, workspaceExecutionsRpc } from "../shared/contracts";
 import type { Playbook, VarValue } from "../shared/types";
 import { sanitizeWorkspaceName, WORKSPACE_NAME_MAX } from "../shared/workspace-name";
 import { PriorityStepper } from "./priority-stepper";
@@ -74,6 +74,16 @@ export function StartForm(props: {
   const [busy, setBusy] = useState(false);
   const [duplicate, setDuplicate] = useState<string | null>(null);
   const [workspaceName, setWorkspaceName] = useState("");
+  const [execution, setExecution] = useState<{ id: string; label: string } | null>(null);
+  const [executionOpen, setExecutionOpen] = useState(false);
+  const listExecutions = useRpc(workspaceExecutionsRpc);
+  const canOverrideExecution = props.target === "workspace" && !playbook.singleton;
+  const executions = useQuery({
+    queryKey: ["playbooks", "workspace-executions"],
+    queryFn: () => listExecutions({}),
+    enabled: canOverrideExecution,
+  });
+  const executionChoices = executions.data?.choices ?? [];
   /** Shown inline in the form: a failed start, or the inputs that are missing. */
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -133,6 +143,7 @@ export function StartForm(props: {
         force,
         sameWorkspace: props.target === "agent" || (current && managerless),
         ...(props.target === "workspace" && sanitizeWorkspaceName(workspaceName) ? { workspaceName: sanitizeWorkspaceName(workspaceName)! } : {}),
+        ...(canOverrideExecution && execution ? { executionId: execution.id } : {}),
         ...(agentId ? { agentId } : {}),
         ...(showPriority && chosenPriority(priority.value, playbook) !== undefined ? { priority: chosenPriority(priority.value, playbook)! } : {}),
       });
@@ -150,6 +161,7 @@ export function StartForm(props: {
       props.onStarted({ workspaceId: result.workspaceId, managerAgentId: result.managerAgentId, sameWorkspace: props.target !== "workspace" });
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
+      if (canOverrideExecution) void executions.refetch();
     } finally {
       setBusy(false);
     }
@@ -195,6 +207,48 @@ export function StartForm(props: {
                 ? t(manager.status === "running" ? "form.currentAgentBusyNote" : "form.currentAgentNote", { agent: manager.title ?? manager.id.slice(0, 8) })
                 : t("form.noAgent")}
         </Text>
+        {canOverrideExecution && (executionChoices.length > 0 || execution) ? (
+          <View style={{ gap: 4 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>{t("form.executionIsolation")}</Text>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`${t("form.executionIsolation")}, ${execution?.label ?? t("form.executionDefault")}`}
+              accessibilityState={{ expanded: executionOpen }}
+              disabled={busy}
+              onPress={() => {
+                if (!executionOpen) void executions.refetch();
+                setExecutionOpen(!executionOpen);
+              }}
+              style={{ ...fieldStyle, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, flexShrink: 1 }}>{execution?.label ?? t("form.executionDefault")}</Text>
+              <Icon name="ChevronDown" size={14} color={theme.colors.foregroundMuted} />
+            </Pressable>
+            {executionOpen ? (
+              <View accessibilityRole="menu" style={{ ...fieldStyle, padding: 4 }}>
+                {[null, ...executionChoices].map((choice) => {
+                  const selected = choice?.id === execution?.id;
+                  return (
+                    <Pressable
+                      key={choice?.id ?? ""}
+                      accessibilityRole="menuitem"
+                      accessibilityState={{ selected }}
+                      disabled={busy}
+                      onPress={() => {
+                        setExecution(choice);
+                        setExecutionOpen(false);
+                      }}
+                      style={{ paddingHorizontal: 10, paddingVertical: 8, borderRadius: 6, backgroundColor: selected ? theme.colors.surface1 : "transparent" }}
+                    >
+                      <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>{choice?.label ?? t("form.executionDefault")}</Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : null}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{t("form.executionHint")}</Text>
+          </View>
+        ) : null}
         {playbook.description ? <DescriptionToggle theme={theme} description={playbook.description} /> : null}
         {Object.keys(playbook.inputs).length > 0 ? (
           <View style={{ borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border }}>

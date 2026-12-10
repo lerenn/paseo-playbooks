@@ -251,13 +251,13 @@ export function diffFindings(
   return { next, report };
 }
 
-/** The one message a ProjectPlaybooksManager gets per pass: only what is new or changed, per run. */
+/** The affected Playbook Manager gets only the new or changed findings. */
 export function wardenSummary(items: Array<{ runId: string; playbook: string; runName: string | null; findings: WardenFinding[] }>): string {
   const lines = items.flatMap((item) => item.findings.map((finding) => `- ${item.runId} (${item.playbook}${item.runName ? `, ${item.runName}` : ""}) ${finding.check}: ${finding.detail}`));
   return `[playbooks] The warden found ${lines.length} thing${lines.length === 1 ? "" : "s"} that may need action:\n${lines.join("\n")}\nRead each with get_run (its \`warden\` field) before acting; the warden will not repeat a finding until its cooldown passes and it has grown (a count doubled) or the run changed state, or it changes.`;
 }
 
-/** The one message a ProjectPlaybooksManager gets per PR pass: each finding with its run (when any), PR, cause and proposed action. */
+/** Each PR finding includes its run (when any), PR, cause and proposed action. */
 export function wardenPrSummary(findings: WardenFinding[]): string {
   const lines = findings.map((finding) => `- ${finding.runId ? `run ${finding.runId}` : "no run"}, ${finding.check}: ${finding.detail}. Proposed: ${finding.proposed ?? "look at it"}.`);
   return `[playbooks] The warden found ${lines.length} thing${lines.length === 1 ? "" : "s"} that may need action on open pull requests:\n${lines.join("\n")}\nThe warden only proposes: check the PR and the run (get_run) before acting, and put to the human what needs them. It will not repeat a finding until its cooldown passes or it changes.`;

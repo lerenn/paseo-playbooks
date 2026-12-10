@@ -257,7 +257,7 @@ function fakePaseo(roots: Record<string, string>) {
   });
   const paseo = {
     projects: { list: async () => ({ projects: Object.entries(roots).map(([projectId, projectRootPath]) => ({ projectId, projectRootPath, projectDisplayName: projectId.toUpperCase() })) }) },
-    providers: { listUsage: async () => usageData, listAvailable: async () => ({ providers: [{ provider: "codex", available: true }] }), listModels: async (_provider: string) => ({ models: [{ id: "test-model" }] }) },
+    providers: { listUsage: async () => usageData, listAvailable: async () => ({ providers: [{ provider: "codex", available: true }] }), listModels: async (provider: string): Promise<{ models: Array<{ id: string; aliases?: string[]; isSelectable?: boolean }> }> => ({ models: [{ id: "test-model" }, { id: ({ claude: "first", codex: "second", backup: "third" } as Record<string, string>)[provider] ?? "other" }] }) },
     agents: { ref, list: async () => ({ pageInfo: { nextCursor: null }, entries: Object.keys(labels).map((id) => ({ agent: { id, labels: labels[id], archivedAt: archivedAt[id], createdAt: `2026-01-01T00:00:${String(id.replace(/\D/g, "") || 0).padStart(2, "0")}Z` } })) }) },
     workspaces: {
       ref: (id: string) => workspace(id),
@@ -803,7 +803,7 @@ providers: { usage: { check: false }, exhausted_for: 2h }
       return made;
     };
 
-    it("skips a disabled provider of the configured chain before the first start", async () => {
+    it.each(["disabled", "missing model", "unselectable model"])("skips an unavailable target before startup (%s)", async (reason) => {
       const made = await setup({ shop: true });
       await write(made.roots.shop!, `${PLAYBOOKS}/defaults/main.yaml`, `tiers:
   worker:
@@ -813,12 +813,28 @@ providers: { usage: { check: false } }
 `);
       await write(made.roots.shop!, `${PLAYBOOKS}/project_manager/project_manager.yaml`, "project_manager: { tier: worker, subagents: { tier: worker } }");
       made.paseo.providers.listModels = async (provider: string) => {
-        if (provider === "claude") throw new Error("Provider 'claude' is disabled");
-        return { models: [{ id: "test-model" }] };
+        if (provider === "codex") return { models: [{ id: "current", aliases: ["second"] }] };
+        if (reason === "disabled") throw new Error("Provider 'claude' is disabled");
+        return { models: reason === "missing model" ? [{ id: "other" }] : [{ id: "first", isSelectable: false }] };
       };
       await made.runtime.openProjectPlaybooksManager("ws-shop");
       expect(made.created.agents[0]!.options.config.provider).toBe("codex/second");
       expect(made.created.agents[0]!.options.prompt).toContain("provider codex, model second");
+    });
+
+    it.each(["manager", "subagent"])("reports an unusable %s chain before creating an agent", async (kind) => {
+      const { runtime, paseo, roots, created } = await setup({ shop: true });
+      await write(roots.shop!, `${PLAYBOOKS}/defaults/main.yaml`, `tiers:
+  worker:
+    - { provider: claude, model: missing }
+    - { provider: codex, model: disabled }
+`);
+      const target = kind === "manager" ? "tier: worker" : "subagents: { tier: worker }";
+      await write(roots.shop!, `${PLAYBOOKS}/project_manager/project_manager.yaml`, `project_manager: { ${target} }`);
+      paseo.providers.listModels = async () => ({ models: [{ id: "test-model" }, { id: "disabled", isSelectable: false }] });
+
+      await expect(runtime.openProjectPlaybooksManager("ws-shop")).rejects.toThrow(/No usable Project Playbooks Manager.*target/);
+      expect(created.agents).toHaveLength(0);
     });
 
     it("moves through the ordered chain on quota failures, preserves the ledger, and keeps the target on restart", async () => {

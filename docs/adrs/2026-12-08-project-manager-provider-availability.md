@@ -12,7 +12,7 @@ A host can list a provider as present while the daemon cannot use it (disabled, 
 
 When no provider, model or tier is configured, foreground and background Project Playbooks Managers use the same target selection: prefer the built-in Claude model only when its provider is usable and exposes that model; otherwise use the default selectable model of the first available usable provider.
 
-A configured Project Playbooks Manager or subagent chain treats a provider whose model catalog cannot be read as unusable and skips that target before quota and usage-limit selection. Explicit single-provider configuration is not rewritten; it still fails when that provider cannot be used.
+A configured Project Playbooks Manager or subagent chain skips targets whose provider catalog cannot be read or whose model ID or alias is missing or unselectable. Quota and usage limits further restrict the remaining targets. If a chain has no usable target, startup reports the configuration error before creating an agent. Explicit single-target settings still go to the daemon as configured.
 
 Unless `project_manager.subagents` sets a target, subagents use `claude` / `claude-sonnet-5-5` when the manager itself runs on Claude, and the manager's selected provider and model otherwise. This supersedes the fixed subagent default in `2026-11-11-project_manager-runtime.md` and extends the availability rule of `2026-12-04-project-playbooks-manager-config.md`.
 
