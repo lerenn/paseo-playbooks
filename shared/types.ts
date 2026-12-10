@@ -801,6 +801,14 @@ export const AttemptAgentSchema = z.object({
   why: z.enum(["chain", "model", "failover", "resumed", "pace_fallback", "reentry"]),
 });
 
+/** Structured script progress, separate from the step's completion report. */
+export const ScriptProgressSchema = z.object({
+  done: z.number().min(0),
+  total: z.number().positive(),
+  label: z.string().optional(),
+});
+export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
+
 export const AttemptSchema = z.object({
   n: z.number().int().positive(),
   agentId: z.string(),
@@ -837,6 +845,8 @@ export const AttemptSchema = z.object({
   checks: z.number().int().min(0).default(0),
   /** Script steps: when the next check runs, while the script says "not yet". */
   nextCheckAt: z.string().nullable().default(null),
+  /** Script steps: the last valid progress report in this attempt, retained after completion. */
+  progress: ScriptProgressSchema.nullable().default(null),
   /** Script steps with `script.wait`: set while the last check said "not yet" (the blockers it reported); null otherwise. */
   dependencyWait: DependencyWaitSchema.nullable().default(null),
   /** Script steps with `script.wait`: ms this attempt spent in dependency waits that are over (the open one is `dependencyWait.since` to now). Timers and durations leave it out. */
@@ -1491,7 +1501,7 @@ export const RunSummarySchema = z.object({
   /** Pacing warning (a used provider reports no usage), when there is one. */
   rateNote: z.string().nullable().default(null),
   /** Each step's status, and when its work started and ended (for the slow-step warning). */
-  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null), dependencyWait: z.boolean().default(false), waitedMs: z.number().min(0).default(0) })),
+  steps: z.record(z.string(), z.object({ status: StepStatusSchema, startedAt: z.string().nullable().default(null), endedAt: z.string().nullable().default(null), dependencyWait: z.boolean().default(false), waitedMs: z.number().min(0).default(0), progress: ScriptProgressSchema.nullable().optional() })),
   /** Set while the run only waits on other PRs or runs (see `runDependencyWait`); null otherwise. */
   dependencyWait: RunDependencyWaitSchema.nullable().default(null),
   /** Open gates only (the decided ones are in the full run). */
@@ -1555,7 +1565,7 @@ export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = n
     pausedAt: run.pausedAt,
     rateHold: run.rateHold,
     rateNote: run.rateNote,
-    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts?.at(-1)?.dependencyWait != null && step.status === "running", waitedMs: stepWaitedMs(step) }])),
+    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts?.at(-1)?.dependencyWait != null && step.status === "running", waitedMs: stepWaitedMs(step), progress: step.attempts.at(-1)?.progress ?? null }])),
     dependencyWait: runDependencyWait(run),
     gates: run.gates.filter((gate) => gate.status === "pending"),
     after: Object.fromEntries(Object.entries(run.after).map(([taskId, task]) => [taskId, { status: task.status }])),

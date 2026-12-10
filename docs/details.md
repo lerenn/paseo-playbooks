@@ -170,10 +170,35 @@ ends or the daemon restarts, after which the run's recorded last-check output is
 anyone who can see the panel sees what the script prints. Each check says what started it: the first run, the poll,
 or an event ("woken by job.settled").
 
+**Structured script progress.** The last non-empty stdout line may contain the usual JSON report
+(`outcome`, `summary`, `outputs`) plus optional `progress: { done, total, label? }`. This also works on
+exit **75** with `script.poll`: the check updates progress, but does not complete the step or commit
+`outcome`, `summary` or `outputs`. Emit one compact JSON object on one line, after any plain-text logs:
+
+```bash
+printf '%s\n' '{"progress":{"done":3,"total":8,"label":"Deploying"}}'
+exit 75
+```
+
+```python
+print(json.dumps({"progress": {"done": 3, "total": 8, "label": "Deploying"}}))
+```
+
+`done` and `total` must be finite JSON numbers, `done >= 0` and `total > 0`; fractional counts are
+allowed. `done` is capped at `total`. `label`, if present, must be a string and is cut to 80 UTF-16
+code units. Invalid progress is ignored without failing the check. The latest valid value wins within
+an attempt; missing or invalid values do not clear it. A retry or loop starts a fresh attempt.
+Progress is saved in the run state, survives a daemon restart and stays visible in the graph and step
+sheet after completion (not automatically changed to 100%). Active scripts also show a thin bar and
+`done/total · label` in the overview; parallel scripts get separate bars. Progress is sampled when each
+check exits, not streamed from a long-running process. Existing reports, plain text, output tails and
+exit-code handling are unchanged. Keep the final report within the existing 4000-character stdout tail.
+
 A script step that only waits for other PRs or runs can say so: `script: { run: wait_deps.sh, poll: 1m, wait: { kind: dependency } }`.
 While it exits 75 ("not yet") the step and its run show as waiting (teal, with the blockers named: sidebar and panel), not running: it
 counts as not running for the step limit and is never reported slow. The script names the blockers on each check, as the last stdout
 lines: `blocked_on: pr:67`, `blocked_on: run:run_6b4d20`; a listed run that ends triggers a check at once.
+When reporting progress too, print its JSON report after the blocker lines.
 
 **Where a script runs.** Script steps, a stage's admit script and their polls run **on the daemon**, even in a sandbox
 (kubernetes-sandbox) workspace: only agents and terminals run in the pod. `script: { run: x.sh, where: workspace }` (and

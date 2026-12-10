@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
+import { AttemptSchema, summarizeRun } from "../shared/types";
 import { RunStore } from "./store";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
@@ -130,6 +131,9 @@ steps:
     expect(state.outputs).toEqual({ merged_sha: "abc123" });
     expect(state.attempts).toHaveLength(1);
     expect(state.attempts[0]!.checks).toBe(2);
+    expect(state.attempts[0]!.progress).toBeNull();
+    const { progress: _progress, ...legacyAttempt } = state.attempts[0]!;
+    expect(AttemptSchema.parse(legacyAttempt).progress).toBeNull();
     expect(state.attempts[0]!.lastMessage).toMatch(/checking https:\/\/x\/pull\/7 \(check 2\)/);
     expect(store.get(run.id)!.steps.deploy!.status).toBe("ready");
     await until(() => sent.some((entry) => entry.agentId === "m"));
@@ -138,6 +142,50 @@ steps:
     expect(wake).toMatch(/do not call complete_step/);
     expect(wake).toMatch(/Ready: deploy/);
     expect(wake).not.toMatch(/starts by itself/);
+  });
+
+  it("persists poll progress across a restart, keeps the latest valid value, and retains it after completion", async () => {
+    const script = `#!/bin/sh
+case "$PLAYBOOK_CHECK" in
+  1) echo '{"progress":{"done":1,"total":4,"label":"Starting"}}' ;;
+  2) echo '{"progress":{"done":3,"total":4,"label":"Deploying"}}' ;;
+  3) echo '{"progress":{"done":-1,"total":4}}' ;;
+  4) echo 'plain polling output' ;;
+  *) echo '{"summary":"merged","outputs":{"merged_sha":"abc123"}}'; exit 0 ;;
+esac
+exit 75
+`;
+    const { loaded, store, runtime } = await setup(POLLING, { "wait.sh": script });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", { pr: "synthetic" }, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.wait_merge!.attempts[0]!.checks === 1);
+    const first = store.get(run.id)!.steps.wait_merge!.attempts[0]!;
+    expect(first.progress).toEqual({ done: 1, total: 4, label: "Starting" });
+    expect(first.report).toBeNull();
+    expect(first.lastMessage).toBe('{"progress":{"done":1,"total":4,"label":"Starting"}}');
+    await runtime.dispose();
+
+    const restored = new RunStore(store.dir);
+    await restored.init();
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(first.progress);
+    const resumed = new Runtime(restored, { autoStartAgents: false });
+    runtimes.push(resumed);
+    const fake = fakePaseo();
+    fake.workspace.workspaceDirectory = run.workspaceDir;
+    await resumed.attach(fake.paseo as never);
+    await until(() => restored.get(run.id)!.steps.wait_merge!.attempts[0]!.checks === 2);
+    const latest = { done: 3, total: 4, label: "Deploying" };
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
+    expect(summarizeRun(restored.get(run.id)!).steps.wait_merge!.progress).toEqual(latest);
+    await until(() => restored.get(run.id)!.steps.wait_merge!.attempts[0]!.checks === 4);
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.lastMessage).toBe("plain polling output");
+    await until(() => restored.get(run.id)!.steps.wait_merge!.status === "completed");
+    expect(restored.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
+    expect(restored.get(run.id)!.steps.wait_merge!.outputs).toEqual({ merged_sha: "abc123" });
+    await resumed.dispose();
+    const completed = new RunStore(store.dir);
+    await completed.init();
+    expect(completed.get(run.id)!.steps.wait_merge!.attempts[0]!.progress).toEqual(latest);
   });
 
   it("fail fast, naming the missing path and the workspace head, when the script file is not in the checkout", async () => {
