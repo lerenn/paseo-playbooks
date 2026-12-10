@@ -486,6 +486,9 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .string()
           .optional()
           .describe("An existing workspace of this project to use as an explicit base (or to host an isolated run). A Project Playbooks Manager should omit this for a normal launch: the plugin verifies the project's origin default branch and creates one run workspace."),
+        managerAgentId: z.string().min(1).optional().describe("Use the caller or one of its direct subagents as manager in the caller's workspace. Pass the agent ID."),
+        attachToCaller: z.boolean().optional().describe("Create a Playbook Manager as a direct subagent of the caller in the caller's workspace."),
+        notifyOnCompletion: z.boolean().optional().describe("With an attached manager, subscribe the caller to this new run's completion, failure and cancellation before kickoff. The returned subscriptionId can be removed with unsubscribe_events."),
         workspaceName: z
           .string()
           .max(200)
@@ -531,9 +534,29 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .default(true)
           .describe("Start the run's ready agent steps right away, as start_step would with no brief (default true). false: leave them ready; with workspaceId or a ProjectPlaybooksManager, the new manager then waits to be told to start them"),
       }),
-      execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, allow_duplicate: allowDuplicate, request_id: requestId }, { agent }) =>
+      execute: ({ playbook, inputs, name, newWorkspace: requested, workspaceId, autoStart, workspaceName, forJob, replaces, replaceReason, priority, quota, managerAgentId, attachToCaller, notifyOnCompletion, allow_duplicate: allowDuplicate, request_id: requestId }, { agent }) =>
         guard(async () => {
           const quotaExempt = quota?.exempt === true;
+          if (managerAgentId || attachToCaller) {
+            if (managerAgentId && attachToCaller) throw new UserError("Choose managerAgentId or attachToCaller.");
+            if (workspaceId || requested === true || workspaceName || forJob || replaces || name) {
+              throw new UserError("Attached managers start in the caller's workspace. Omit workspaceId, newWorkspace: true, workspaceName, forJob, replaces and name.");
+            }
+            const attached = { playbook, inputs, managerAgentId, autoStart, priority, quotaExempt, notifyOnCompletion, allowDuplicate: allowDuplicate === true };
+            const launch = async () => {
+              const result = await runtime.startAttachedPlaybook(agent, attached);
+              if (result.status === "duplicate") {
+                return ok(result.message, { runId: result.runId, status: result.runStatus, workspaceId: result.workspaceId, reused: true, reason: "same_inputs" });
+              }
+              return ok(`Run ${result.runId} is starting with attached manager ${result.managerAgentId}.`, { ...result, reused: false });
+            };
+            if (!requestId) return launch();
+            const once = await runtime.startOnce(agent.id, requestId, canonicalJson({ attachToCaller: attachToCaller === true, ...attached }), launch);
+            return once.reused
+              ? ok(once.result.text ?? "", { ...(once.result.structuredContent as Record<string, unknown> | undefined), reused: true, reason: "request_id" })
+              : once.result;
+          }
+          if (notifyOnCompletion) throw new UserError("notifyOnCompletion requires an attached manager.");
           const project_manager = await runtime.isProjectPlaybooksManager(agent.id);
           // New workspace by default. Exceptions: a Playbook Manager the plugin created for a reserved workspace creates its run there;
           // an isolated playbook (isolation.mode: worktree) starts in the caller's workspace (workspaceId), unless newWorkspace: true.
