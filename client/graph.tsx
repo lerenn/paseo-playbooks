@@ -2,7 +2,7 @@ import { openExternalUrl, useAgent, useRpc, useTranslation } from "@getpaseo/plu
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AccessibilityInfo, Animated, Pressable, Text, View } from "react-native";
+import { AccessibilityInfo, Animated, Easing, Pressable, Text, View } from "react-native";
 import { Button, GateActions } from "./sheet";
 import { startAfterTaskRpc } from "../shared/contracts";
 import { askChoices, waitsForHuman } from "../shared/gates";
@@ -906,6 +906,18 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
   const isGate = step.kind === "gate";
   const pendingGate = run?.gates.find((gate) => gate.status === "pending" && gate.stepId === step.id);
   const decidingRole = pendingGate && !waitsForHuman(pendingGate) && pendingGate.decider?.by === "role" ? pendingGate.decider.role : null;
+  const spin = useRef(new Animated.Value(0)).current;
+  useEffect(() => {
+    if (!decidingRole || reduceMotion) {
+      spin.setValue(0);
+      return;
+    }
+    const loop = Animated.loop(
+      Animated.timing(spin, { toValue: 1, duration: 1000, easing: Easing.linear, useNativeDriver: false, isInteraction: false }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [decidingRole, reduceMotion, spin]);
   // A script step in a dependency wait (`script.wait`): teal, still, with its blockers named, not the blue pulsing "running".
   const dependency = nodeState === "running" ? latest?.dependencyWait ?? null : null;
   const color = decidingRole ? theme.colors.foregroundMuted : dependency ? semanticColor(theme, "dependency") : nodeColor(theme, nodeState);
@@ -993,7 +1005,13 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
             </Text>
           ) : null}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-            <Icon name={isGate ? "Diamond" : nodeIcon(nodeState)} size={13} color={nodeState === "definition" ? theme.colors.foregroundMuted : color} />
+            {decidingRole ? (
+              <Animated.View style={{ transform: [{ rotate: spin.interpolate({ inputRange: [0, 1], outputRange: ["0deg", "360deg"] }) }] }}>
+                <Icon name="LoaderCircle" size={13} color={color} />
+              </Animated.View>
+            ) : (
+              <Icon name={isGate ? "Diamond" : nodeIcon(nodeState)} size={13} color={nodeState === "definition" ? theme.colors.foregroundMuted : color} />
+            )}
             <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
               {stepTitle(step)}
             </Text>
