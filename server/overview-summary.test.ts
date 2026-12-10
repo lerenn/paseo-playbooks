@@ -128,7 +128,7 @@ describe("summarizeRun", () => {
   });
 
   it("fits the overview.state output contract", () => {
-    const output = { runs: [summarizeRun(heavyRun())] };
+    const output = { runs: [summarizeRun(heavyRun())], launches: [] };
     expect(overviewStateRpc.output.parse(output)).toEqual(output);
   });
 });
