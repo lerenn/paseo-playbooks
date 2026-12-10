@@ -6,7 +6,7 @@ import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
-import { managerTools, runTools } from "./tools";
+import { managerTools, runTools, validateTool } from "./tools";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
 const temps: string[] = [];
@@ -28,7 +28,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   await writeFile(path.join(root, "plain.yaml"), `title: Plain\ninputs:\n  n: { type: string, default: x }\n${STEPS}`);
   const store = new RunStore(path.join(dir, "runs"));
   await store.init();
-  const managers: Array<{ workspaceId: string; title: string }> = [];
+  const managers: Array<{ workspaceId: string; title: string; parent?: string | undefined }> = [];
   const newWorkspaces: string[] = [];
   const archived: string[] = [];
   const send = vi.fn(async (_text: string, _options: { activeTurnBehavior: string }) => undefined);
@@ -49,8 +49,8 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
       }),
     },
     agents: {
-      create: async (input: { title: string }) => {
-        managers.push({ workspaceId: id, title: input.title });
+      create: async (input: { title: string; parent?: string }) => {
+        managers.push({ workspaceId: id, title: input.title, parent: input.parent });
         return { id: `mgr-${managers.length}`, send: async () => undefined };
       },
     },
@@ -58,7 +58,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   const paseo = {
     agents: {
       list: async () => ({ entries: [] }),
-      ref: (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: opts.managerWaiting && agentId.startsWith("mgr-") ? [{ id: "request" }] : [] } }), send, archive: async () => undefined }),
+      ref: (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, workspaceId: "ws-user", cwd: dir, parentAgentId: agentId === "child" ? "agent" : null, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: opts.managerWaiting && agentId.startsWith("mgr-") ? [{ id: "request" }] : [] } }), send, reload: async () => undefined, archive: async () => undefined }),
     },
     workspaces: {
       ref: (id: string) => ({ ...workspaceFor(id), refresh: async () => workspaceFor(id) }),
@@ -105,6 +105,51 @@ describe("start_playbook and isolation: worktree", () => {
     expect(b.text).toMatch(/starting/);
     expect(managers).toHaveLength(2);
     expect(managers.every((m) => m.workspaceId === "ws-user")).toBe(true);
+  });
+
+  it.each([EXAMPLES, path.resolve(__dirname, "..")])("validates the routed playbook through MCP in %s", async (dir) => {
+    const { runtime } = await setup();
+    const tool = validateTool(runtime);
+    const result = await tool.execute(tool.input.parse({ path: dir, playbookId: "route-model" }), { agent: { workspaceId: null } } as never);
+    expect(result.structuredContent).toMatchObject({ results: [{ id: "route-model", valid: true, errors: [] }] });
+  });
+
+  it("starts a child manager under the caller and subscribes the caller before kickoff", async () => {
+    const { call, dir, managers, newWorkspaces, runtime, store, send } = await setup();
+    await runtime.watchEvents();
+    const result = await call("agent", "ws-user", { playbook: "plain", attachToCaller: true, notifyOnCompletion: true });
+    expect(result.isError).toBeFalsy();
+    const runId = result.structuredContent!.runId!;
+    expect(managers).toEqual([{ workspaceId: "ws-user", title: "Playbook Manager · Plain", parent: "agent" }]);
+    expect(newWorkspaces).toEqual([]);
+    expect(await runtime.bus.list("agent")).toMatchObject([{ filter: { runId }, types: expect.arrayContaining(["run.completed", "run.failed", "run.canceled"]) }]);
+    const run = await runtime.startPlaybook({ id: "mgr-1", workspaceId: "ws-user", cwd: dir }, "plain", {});
+    expect(run).toMatchObject({ id: runId, managerAgentId: "mgr-1" });
+    await store.mutate(runId, (current) => {
+      const now = new Date().toISOString();
+      engine.startAttempt(current, "a", { agentId: "worker", brief: "", now, readonlySnapshot: null });
+      engine.completeStep(current, "a", { outcome: "success", summary: "Done", now });
+    });
+    await vi.waitFor(async () => {
+      await runtime.watchEvents(Date.now() + 60_000);
+      expect(send.mock.calls.some(([message]) => message.includes("run.completed") && message.includes(runId))).toBe(true);
+    });
+  });
+
+  it.each(["agent", "child"])("can use %s as the existing manager", async (managerAgentId) => {
+    const { call, managers, store } = await setup();
+    const result = await call("agent", "ws-user", { playbook: "plain", managerAgentId, autoStart: false });
+    expect(result.isError).toBeFalsy();
+    expect(store.get(result.structuredContent!.runId!)).toMatchObject({ managerAgentId, held: ["a"] });
+    expect(managers).toEqual([]);
+  });
+
+  it("refuses an agent outside the caller's tree", async () => {
+    const { call, managers } = await setup();
+    const result = await call("agent", "ws-user", { playbook: "plain", managerAgentId: "unrelated" });
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("direct subagents");
+    expect(managers).toEqual([]);
   });
 
   it("uses workspaceId instead of the caller's workspace", async () => {

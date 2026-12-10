@@ -63,6 +63,7 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 - **Playbook:** the versioned workflow graph.
 - **Role:** reusable instructions and agent settings.
 - **Step:** a role agent, a script, a gate, or a nested playbook.
+- Use `role.route` to select a step's provider, model and optional thinking setting from its declared inputs, including outputs wired from a prior step.
 - **Outcome:** a declared result that routes to a permitted step. Loops are bounded.
 - **Gate:** an explicit decision point; a person decides it in the panel or in chat.
 - **Run:** durable state, history, outputs, workspaces and recovery data; a failed step can be restarted without replaying the rest.

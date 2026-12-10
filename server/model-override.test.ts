@@ -2,7 +2,7 @@ import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { newRun, restartRun as engineRestart, startAttempt } from "./engine";
+import { completeStep, newRun, restartRun as engineRestart, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
@@ -57,14 +57,14 @@ function fakePaseo(lastText: string) {
   return { paseo: { agents: { ref }, workspaces: { ref: () => workspace }, providers }, sent, created, archived };
 }
 
-async function setup(options: { agent?: string; defaults?: string; lastText?: string; started?: boolean } = {}) {
+async function setup(options: { source?: string; agent?: string; defaults?: string; lastText?: string; started?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "model-override-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/playbooks");
   await mkdir(path.join(root, "defaults"), { recursive: true });
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
   await writeFile(path.join(root, "defaults/main.yaml"), options.defaults ?? "");
-  await writeFile(path.join(root, "release.yaml"), playbook(options.agent ?? "{ provider: claude, model: claude-haiku-5-5, mode: bypassPermissions }"));
+  await writeFile(path.join(root, "release.yaml"), options.source ?? playbook(options.agent ?? "{ provider: claude, model: claude-haiku-5-5, mode: bypassPermissions }"));
   const entry = (await loadPlaybooks(dir)).entries.find((candidate) => candidate.id === "release")!;
   expect(entry.errors).toEqual([]);
   const store = new RunStore(path.join(dir, "runs"));
@@ -84,6 +84,30 @@ async function setup(options: { agent?: string; defaults?: string; lastText?: st
   await runtime.attach(fake.paseo as never);
   return { store, runtime, ...fake };
 }
+
+describe("role routing", () => {
+  it("selects the provider, model and thinking option reported by an earlier step", async () => {
+    const { store, runtime, created } = await setup({
+      started: false,
+      source: `steps:
+  - id: select
+    role: { name: implementer }
+    outputs: { provider: {}, model: {}, thinking: {} }
+  - id: release
+    needs: [select]
+    inputs: [provider, model, thinking]
+    role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}", thinking: "{{ inputs.thinking }}" } }
+`,
+    });
+    await store.mutate("run_x", (run) => {
+      const now = new Date().toISOString();
+      startAttempt(run, "select", { agentId: "router", brief: "", now, readonlySnapshot: null });
+      completeStep(run, "select", { outcome: "success", summary: "", outputs: { provider: "claude", model: "claude-opus-5-5", thinking: "high" }, now });
+    });
+    await runtime.startStep("m", "run_x", "release", "");
+    expect(created[0]?.config).toMatchObject({ provider: "claude/claude-opus-5-5", thinkingOptionId: "high" });
+  });
+});
 
 describe("out of tokens on a completed turn", () => {
   it("fails over when the turn ends on the provider's limit notice (no reminder sent)", async () => {

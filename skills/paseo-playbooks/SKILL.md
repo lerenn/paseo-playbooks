@@ -146,6 +146,15 @@ Agent settings (`provider`, `model`, `mode`, `thinking`) merge field by field. P
 step > role > playbook > `defaults/main.yaml` > the manager's own provider and model.
 Any mode is allowed; an unset mode uses the provider's default.
 
+To use a model chosen by an earlier step, wire its outputs as step inputs and use a
+`role.route` block. The plugin checks the resolved provider, model and optional thinking option
+when the step starts. An explicit `start_step` override takes precedence.
+
+```yaml
+inputs: [provider, model]
+role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}" } }
+```
+
 A tier is a block of `provider`, `model`, `mode` and `thinking` (all optional) defined once under `tiers:`.
 Any `agent` block (in `defaults/main.yaml`, its `manager`, a playbook, a role's `role.yaml`, a step's
 `role: { agent }`, a role decider's `decider: { agent }`) may name one: `agent: { tier: cheap }`. The tier's
@@ -603,6 +612,10 @@ workspace** with its own Playbook Manager, keeps at most `max_active` going, and
   no `newWorkspace` (or `false`): an isolated run starts in the caller's workspace (or `workspaceId`), a playbook without
   isolation always in a new one (`newWorkspace: false` is refused for it). `newWorkspace: true` forces a new workspace.
   A Project Playbooks Manager always gets a new workspace unless it passes `workspaceId` of an existing one.
+- Use `attachToCaller: true` to create a Playbook Manager as a direct subagent in your workspace. Use
+  `managerAgentId` to hand the run to yourself or an existing direct subagent in that workspace.
+  With either option, `notifyOnCompletion: true` subscribes you to the new run's terminal events before
+  kickoff. Remove the subscription with `unsubscribe_events` and the returned `subscriptionId`.
 - `start_playbook` is idempotent: same playbook + identical inputs (canonical JSON, defaults applied) as a still-active or still-starting run returns that run (`reused: true`) instead of a second one; `allow_duplicate: true` overrides; `request_id` (caller's key, 10 min) makes a retry return the first call's outcome. After a tool timeout the run was probably created: `list_runs` before retrying.
 - `start_playbook` takes `priority` (quota queue order) and a `quota` block: `quota: { exempt: true }` starts a run that is not subject
 - `reset_burn_rate { playbook?, step?, all? }` is a HARD reset of the learned burn rate: it deletes learned data, and the runs are not paced by cost until it is measured again (held runs are released at once). Give exactly one of `playbook` (all its learned rows and step durations), `playbook` + `step` (only that step's duration) or `all: true` (every playbook). Idempotent; emits `quota.burn_rate_reset` per playbook with who did it. Use it when a playbook or step changed so much that the history misleads the pacing, not as a routine.

@@ -77,6 +77,7 @@ import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDecid
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
 import { DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
+import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
 import { StaleSessions } from "./stale-sessions";
 import { fetchAllWorkspaces, WorkspaceLookup } from "./workspace-lookup";
@@ -2124,7 +2125,7 @@ export class Runtime {
     manager: { id: string; workspaceId: string | null; cwd: string },
     playbookId: string,
     inputs: Record<string, unknown>,
-    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; pauseForKickoffRecovery?: boolean } = {},
+    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; pauseForKickoffRecovery?: boolean; beforeCreate?: (runId: string) => Promise<void> } = {},
   ): Promise<Run> {
     if (!manager.workspaceId) throw new UserError("this agent has no workspace");
     const workspaceId = manager.workspaceId;
@@ -2236,6 +2237,7 @@ export class Runtime {
         run.managerRecoveryPrompt = options.hold ? `${kickoff}\nLeave the ready steps unstarted until asked to start them.` : kickoff;
       }
       if (options.pauseForKickoffRecovery && isActive(run)) engine.pauseRun(run, nowIso());
+      await options.beforeCreate?.(run.id);
       await this.store.create(run);
     } catch (error) {
       if (worktree) await this.dropWorktree(runId, worktree, workspaceDir, true).catch(() => undefined);
@@ -2936,8 +2938,16 @@ export class Runtime {
     const step = engine.stepDef(run, stepId);
     const state = run.steps[stepId];
     const attempt = state?.status === "running" || state?.status === "reported" ? state.attempts.at(-1) : undefined;
-    if (attempt?.target && attempt.agents[0]?.why === "pace_fallback") return splitTarget(attempt.target)[0];
-    return step.kind === "agent" ? step.agent.provider ?? DEFAULT_PROVIDER : DEFAULT_PROVIDER;
+    if (attempt?.target && (step.route || attempt.agents[0]?.why === "pace_fallback")) return splitTarget(attempt.target)[0];
+    if (step.kind !== "agent") return DEFAULT_PROVIDER;
+    if (step.route) {
+      try {
+        return splitTarget(this.routedStepModel(run, step)!.target)[0];
+      } catch {
+        // Inputs of future steps may be unset until their producers finish.
+      }
+    }
+    return step.agent.provider ?? DEFAULT_PROVIDER;
   }
 
   /** A run is admitted once an agent step of it has started, or its quota is reserved. */
@@ -5229,6 +5239,24 @@ export class Runtime {
     return { started, failed };
   }
 
+  private routedStepModel(run: Run, step: Step): ModelChoice | undefined {
+    if (!step.route) return undefined;
+    const values = engine.stepInputs(run, step);
+    const inputs = Object.fromEntries(Object.entries(values).map(([name, { value }]) => [name, value]));
+    const render = (field: string, value: string) => {
+      for (const ref of templateRefs(value)) {
+        const input = inputs[ref.slice("inputs.".length)];
+        if (typeof input !== "string" || !input.trim()) throw new UserError(`step "${step.id}" role.route.${field} needs a non-empty string for ${ref}`);
+      }
+      const rendered = renderTemplate(value, { inputs }).trim();
+      if (!rendered) throw new UserError(`step "${step.id}" role.route.${field} resolved to an empty value`);
+      return rendered;
+    };
+    const provider = render("provider", step.route.provider);
+    const model = render("model", step.route.model);
+    return { target: `${provider}/${model}`, ...(step.route.thinking ? { thinking: render("thinking", step.route.thinking) } : {}) };
+  }
+
   async startStep(managerId: string, runId: string, stepId: string, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
     // managerId "": the plugin itself, for a run with no manager (manager.mode: none); its step agents are top-level agents of the workspace.
     let run = managerId === "" ? this.store.get(runId)! : this.ownedRun(managerId, runId);
@@ -5245,10 +5273,11 @@ export class Runtime {
     if (this.startingSteps.has(startKey)) throw new UserError(`step "${stepId}" is being started right now (the plugin starts ready agent steps by itself)`);
     this.startingSteps.add(startKey);
     try {
-      const start: PaceStart = { stepId, pinned: model !== undefined };
+      const chosen = model ?? run.steps[stepId]?.nextModel ?? this.routedStepModel(run, step);
+      const start: PaceStart = { stepId, pinned: chosen !== undefined };
       const held = await this.rateCheck(run, startKey, true, start);
       if (held) throw new RateHeldError(held);
-      return await this.startStepNow(managerId, run, step, brief, model, start.fallback);
+      return await this.startStepNow(managerId, run, step, brief, chosen, start.fallback);
     } finally {
       this.reservedQuota.delete(`pace-start:${startKey}`);
       this.startingSteps.delete(startKey);
@@ -7387,7 +7416,7 @@ export class Runtime {
   }
 
   /** Makes an existing agent of the workspace the manager: creates the run here, reloads the agent for the tools, sends the kickoff. */
-  private async startWithAgent(workspaceId: string, agentId: string, playbook: Playbook, inputs: Record<string, VarValue>) {
+  private async startWithAgent(workspaceId: string, agentId: string, playbook: Playbook, inputs: Record<string, VarValue>, options: { autoStart?: boolean | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; subscribeToCompletion?: ((runId: string) => Promise<void>) | undefined } = {}) {
     const handle = this.api().agents.ref(agentId);
     const agent = (await handle.refresh())?.agent;
     if (!agent || agent.archivedAt) throw new UserError("that agent no longer exists");
@@ -7395,7 +7424,7 @@ export class Runtime {
     if (agent.labels?.[STEP_LABEL]) throw new UserError("a step agent cannot manage a run");
     const managing = this.activeRunOfManager(agentId);
     if (managing) throw new UserError(`that agent already manages run ${managing.id}`);
-    const run = await this.startPlaybook({ id: agentId, workspaceId, cwd: agent.cwd }, playbook.id, inputs, { playbook });
+    const run = await this.startPlaybook({ id: agentId, workspaceId, cwd: agent.cwd }, playbook.id, inputs, { playbook, hold: options.autoStart === false, ...(options.priority !== undefined ? { priority: options.priority } : {}), ...(options.quotaExempt ? { quotaExempt: true } : {}), ...(options.subscribeToCompletion ? { beforeCreate: options.subscribeToCompletion } : {}) });
     // A busy agent is never interrupted: the kickoff waits for the end of its current turn.
     if (agent.status === "running" || this.busyManagers.has(agentId)) {
       this.pendingHandoffs.set(agentId, run.id);
@@ -7485,6 +7514,51 @@ export class Runtime {
     return (await this.projectManagerRegistry.findByAgent(agentId)) !== null;
   }
 
+  async startAttachedPlaybook(caller: { id: string; workspaceId: string | null }, input: {
+    playbook: string;
+    inputs: Record<string, VarValue>;
+    managerAgentId?: string | undefined;
+    autoStart: boolean;
+    priority?: number | undefined;
+    quotaExempt: boolean;
+    allowDuplicate: boolean;
+    notifyOnCompletion?: boolean | undefined;
+  }) {
+    if (!caller.workspaceId) throw new UserError("An attached manager needs the caller's workspace.");
+    if (await this.isProjectPlaybooksManager(caller.id)) throw new UserError("A Project Playbooks Manager launches runs outside its hidden workspace.");
+    if (input.managerAgentId && input.managerAgentId !== caller.id) {
+      const manager = (await this.api().agents.ref(input.managerAgentId).refresh())?.agent;
+      if (!manager || manager.archivedAt || manager.workspaceId !== caller.workspaceId || (manager as { parentAgentId?: string | null }).parentAgentId !== caller.id) {
+        throw new UserError("managerAgentId must identify the caller or one of its active direct subagents in this workspace.");
+      }
+    }
+    let subscriptionId: string | undefined;
+    const subscribeToCompletion = input.notifyOnCompletion ? async (runId: string) => {
+      const subscription = await this.bus.subscribe(caller.id, { kind: "agent", target: caller.id },
+        ["run.completed", "run.failed", "run.canceled", "run.manager_lost"], { runId });
+      subscriptionId = subscription.id;
+    } : undefined;
+    try {
+      const result = await this.startFromPanel({
+        workspaceId: caller.workspaceId,
+        playbook: input.playbook,
+        inputs: input.inputs,
+        force: input.allowDuplicate,
+        sameWorkspace: true,
+        agentId: input.managerAgentId,
+        managerParentId: input.managerAgentId ? undefined : caller.id,
+        autoStart: input.autoStart,
+        priority: input.priority,
+        quotaExempt: input.quotaExempt,
+        subscribeToCompletion,
+      });
+      return { ...result, ...(subscriptionId ? { subscriptionId } : {}) };
+    } catch (error) {
+      if (subscriptionId) await this.unsubscribeEvents(caller.id, subscriptionId).catch(() => undefined);
+      throw error;
+    }
+  }
+
   async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined }, background?: BackgroundLaunch) {
     if (background) await this.loadLaunchJobs();
     const isProjectPlaybooksManager = await this.isProjectPlaybooksManager(caller.id);
@@ -7522,6 +7596,8 @@ export class Runtime {
     inputs: Record<string, VarValue>;
     force: boolean;
     agentId?: string | undefined;
+    managerParentId?: string | undefined;
+    subscribeToCompletion?: ((runId: string) => Promise<void>) | undefined;
     sameWorkspace?: boolean | undefined;
     /** false: the new manager creates the run and leaves its ready steps unstarted (default true). */
     autoStart?: boolean | undefined;
@@ -7553,6 +7629,9 @@ export class Runtime {
     if (input.executionId && (input.agentId || input.sameWorkspace || input.child || playbook.singleton)) {
       throw new UserError("Execution isolation can only be overridden when starting a standalone playbook in a new workspace.");
     }
+    if ((input.managerParentId || (input.agentId && input.sameWorkspace)) && (playbook.singleton || playbook.managerMode === "none")) {
+      throw new UserError("Only a playbook with its own manager can use an attached manager.");
+    }
     if (playbook.singleton) {
       const run = await this.startPipeline(workspaceDir, workspace.projectId, playbook);
       return { status: "started" as const, workspaceId: run.workspaceId, managerAgentId: run.managerAgentId, runId: run.id, queued: false };
@@ -7566,7 +7645,7 @@ export class Runtime {
     this.checkConcurrency(playbook, workspace.projectId);
     if ((input.agentId || input.sameWorkspace) && this.recoveringLaunches.has(workspace.id)) throw new UserError("a launch recovery is in progress in this workspace");
     if (input.agentId && playbook.managerMode === "none") throw new UserError(`"${playbook.id}" has no Playbook Manager (manager.mode: none): no agent manages it; start it without choosing one`);
-    if (input.agentId) return this.startWithAgent(workspace.id, input.agentId, playbook, resolved.inputs);
+    if (input.agentId) return this.startWithAgent(workspace.id, input.agentId, playbook, resolved.inputs, input);
     if (input.sameWorkspace && playbook.managerMode === "none") {
       const busy = this.workspaceConflict(workspace.id, playbook.isolation.mode === "worktree");
       if (busy) throw new UserError(`this workspace already has an active run (${busy.id}); use "Start in a new workspace"${playbook.isolation.mode === "worktree" ? "" : ", or give the playbook `isolation: worktree` so runs can share a workspace"}`);
@@ -7580,14 +7659,21 @@ export class Runtime {
       const runId = `run_${shortId()}`;
       const reservation: Reservation = { runId, projectId: workspace.projectId, branch: null, playbook, inputs: resolved.inputs, ...(input.priority !== undefined ? { priority: input.priority } : {}), ...(input.quotaExempt ? { quotaExempt: true } : {}) };
       this.addReservation(workspace.id, reservation);
-      const manager = await this.api().workspaces.ref(workspace.id).agents.create({
-        config: this.managerConfig(playbook, await this.managerSkips(playbook)),
-        title: `Playbook Manager · ${playbook.title}`,
-        labels: { [MANAGER_LABEL]: "true" },
-        prompt: managerKickoff(playbook, resolved.inputs, input.autoStart !== false),
-      });
-      reservation.managerAgentId = manager.id;
-      return { status: "started" as const, workspaceId: workspace.id, managerAgentId: manager.id, runId, queued: false };
+      try {
+        await input.subscribeToCompletion?.(runId);
+        const manager = await this.api().workspaces.ref(workspace.id).agents.create({
+          ...(input.managerParentId ? { parent: input.managerParentId } : {}),
+          config: this.managerConfig(playbook, await this.managerSkips(playbook)),
+          title: `Playbook Manager · ${playbook.title}`,
+          labels: { [MANAGER_LABEL]: "true" },
+          prompt: managerKickoff(playbook, resolved.inputs, input.autoStart !== false),
+        });
+        reservation.managerAgentId = manager.id;
+        return { status: "started" as const, workspaceId: workspace.id, managerAgentId: manager.id, runId, queued: false };
+      } catch (error) {
+        this.dropReservation(workspace.id, reservation);
+        throw error;
+      }
     }
     if (input.child) {
       const parent = this.store.get(input.child.parent.runId);

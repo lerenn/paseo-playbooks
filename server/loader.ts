@@ -27,7 +27,7 @@ import type {
   VarValue,
   When,
 } from "../shared/types";
-import { AgentSettingsSchema, type AgentTarget, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
+import { AgentSettingsSchema, StepRouteSchema, type AgentTarget, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
 import { BusError, checkTypes, FilterValueSchema } from "./bus";
 import { JOB_TYPES } from "./job-events";
 import { OVERSIGHT_TYPES } from "./oversight-events";
@@ -175,6 +175,7 @@ const RawRoleStepSchema = z
     /** Archive the step's agents once it completes or its flow ends, and each attempt's once the next starts. Default true. */
     archive_agents: z.boolean().optional(),
     agent: RawAgentSchema.optional(),
+    route: StepRouteSchema.optional(),
     pacing: RawPacingSchema.optional(),
     /** How the step's reported outcome is applied. */
     completion: z
@@ -391,6 +392,7 @@ const RawStepSchema = z.object({
     needs: z.array(z.string()).default([]),
     role: kindBlock(RawRoleStepSchema).optional(),
     pacing: z.unknown().refine((value) => value === undefined, "step pacing belongs under role.pacing").optional(),
+    route: z.unknown().refine((value) => value === undefined, "step route belongs under role.route").optional(),
     gate: kindBlock(RawGateStepSchema).optional(),
     playbook: kindBlock(RawPlaybookStepSchema).optional(),
     script: kindBlock(RawScriptStepSchema).optional(),
@@ -2593,6 +2595,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (rawStep.short_title !== undefined) step.shortTitle = rawStep.short_title;
     if (roleStep) {
       step.role = roleStep.name;
+      if (roleStep.route) step.route = roleStep.route;
       if (roleStep.pacing) step.paceOnHold = roleStep.pacing.on_hold;
     }
     if (autoOutcomes) step.autoComplete = [...new Set(autoOutcomes)];
@@ -3158,6 +3161,12 @@ function wireStep(
     }
     else if (ref.startsWith("inputs.") && !(ref.slice("inputs.".length) in declared)) {
       err(`${where}: prompt uses "{{ ${ref} }}" but the step declares no such input`);
+    }
+  }
+  for (const [field, template] of Object.entries(step.route ?? {})) {
+    for (const ref of templateRefs(template)) {
+      const match = /^inputs\.([A-Za-z_][\w-]*)$/.exec(ref);
+      if (!match || !(match[1]! in declared)) err(`${where}: role.route.${field} uses "{{ ${ref} }}"; routes may only use declared step inputs`);
     }
   }
   for (const ref of templateRefs(step.timeout ?? "")) {
