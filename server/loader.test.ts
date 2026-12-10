@@ -47,6 +47,17 @@ describe("loadPlaybooks", () => {
     expect(entry!.errors.join("\n")).toContain("pacing");
   });
 
+  it.each([
+    'role: { name: implementer, route: { provider: claude, model: "{{ inputs.missing }}" } }',
+    'role: { name: implementer, route: { provider: claude, model: opus, mode: auto } }',
+    'gate: { question: OK?, route: { provider: claude, model: opus } }',
+    'role: { name: implementer }, route: { provider: claude, model: opus }',
+  ])("rejects malformed or misplaced role routing", async (step) => {
+    const dir = await workspace({ "route.yaml": `steps: [{ id: route, ${step} }]\n` });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.errors.join("\n")).toContain("route");
+  });
+
   it("loads the example PR playbook with wiring resolved", async () => {
     const result = await loadPlaybooks(EXAMPLES);
     expect(result.exists).toBe(true);

@@ -146,6 +146,15 @@ Agent settings (`provider`, `model`, `mode`, `thinking`) merge field by field. P
 step > role > playbook > `defaults/main.yaml` > the manager's own provider and model.
 Any mode is allowed; an unset mode uses the provider's default.
 
+To use a model chosen by an earlier step, wire its outputs as step inputs and use a
+`role.route` block. The plugin checks the resolved provider, model and optional thinking option
+when the step starts. An explicit `start_step` override takes precedence.
+
+```yaml
+inputs: [provider, model]
+role: { name: implementer, route: { provider: "{{ inputs.provider }}", model: "{{ inputs.model }}" } }
+```
+
 A tier is a block of `provider`, `model`, `mode` and `thinking` (all optional) defined once under `tiers:`.
 Any `agent` block (in `defaults/main.yaml`, its `manager`, a playbook, a role's `role.yaml`, a step's
 `role: { agent }`, a role decider's `decider: { agent }`) may name one: `agent: { tier: cheap }`. The tier's

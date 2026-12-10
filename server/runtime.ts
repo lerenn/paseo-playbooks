@@ -77,6 +77,7 @@ import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDecid
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
 import { DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
+import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
 import { StaleSessions } from "./stale-sessions";
 import { fetchAllWorkspaces, WorkspaceLookup } from "./workspace-lookup";
@@ -2937,8 +2938,16 @@ export class Runtime {
     const step = engine.stepDef(run, stepId);
     const state = run.steps[stepId];
     const attempt = state?.status === "running" || state?.status === "reported" ? state.attempts.at(-1) : undefined;
-    if (attempt?.target && attempt.agents[0]?.why === "pace_fallback") return splitTarget(attempt.target)[0];
-    return step.kind === "agent" ? step.agent.provider ?? DEFAULT_PROVIDER : DEFAULT_PROVIDER;
+    if (attempt?.target && (step.route || attempt.agents[0]?.why === "pace_fallback")) return splitTarget(attempt.target)[0];
+    if (step.kind !== "agent") return DEFAULT_PROVIDER;
+    if (step.route) {
+      try {
+        return splitTarget(this.routedStepModel(run, step)!.target)[0];
+      } catch {
+        // Inputs of future steps may be unset until their producers finish.
+      }
+    }
+    return step.agent.provider ?? DEFAULT_PROVIDER;
   }
 
   /** A run is admitted once an agent step of it has started, or its quota is reserved. */
@@ -5219,6 +5228,24 @@ export class Runtime {
     return { started, failed };
   }
 
+  private routedStepModel(run: Run, step: Step): ModelChoice | undefined {
+    if (!step.route) return undefined;
+    const values = engine.stepInputs(run, step);
+    const inputs = Object.fromEntries(Object.entries(values).map(([name, { value }]) => [name, value]));
+    const render = (field: string, value: string) => {
+      for (const ref of templateRefs(value)) {
+        const input = inputs[ref.slice("inputs.".length)];
+        if (typeof input !== "string" || !input.trim()) throw new UserError(`step "${step.id}" role.route.${field} needs a non-empty string for ${ref}`);
+      }
+      const rendered = renderTemplate(value, { inputs }).trim();
+      if (!rendered) throw new UserError(`step "${step.id}" role.route.${field} resolved to an empty value`);
+      return rendered;
+    };
+    const provider = render("provider", step.route.provider);
+    const model = render("model", step.route.model);
+    return { target: `${provider}/${model}`, ...(step.route.thinking ? { thinking: render("thinking", step.route.thinking) } : {}) };
+  }
+
   async startStep(managerId: string, runId: string, stepId: string, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
     // managerId "": the plugin itself, for a run with no manager (manager.mode: none); its step agents are top-level agents of the workspace.
     let run = managerId === "" ? this.store.get(runId)! : this.ownedRun(managerId, runId);
@@ -5235,10 +5262,11 @@ export class Runtime {
     if (this.startingSteps.has(startKey)) throw new UserError(`step "${stepId}" is being started right now (the plugin starts ready agent steps by itself)`);
     this.startingSteps.add(startKey);
     try {
-      const start: PaceStart = { stepId, pinned: model !== undefined };
+      const chosen = model ?? run.steps[stepId]?.nextModel ?? this.routedStepModel(run, step);
+      const start: PaceStart = { stepId, pinned: chosen !== undefined };
       const held = await this.rateCheck(run, startKey, true, start);
       if (held) throw new RateHeldError(held);
-      return await this.startStepNow(managerId, run, step, brief, model, start.fallback);
+      return await this.startStepNow(managerId, run, step, brief, chosen, start.fallback);
     } finally {
       this.reservedQuota.delete(`pace-start:${startKey}`);
       this.startingSteps.delete(startKey);

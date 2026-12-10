@@ -329,6 +329,15 @@ export const DependencyWaitSchema = z.object({
 });
 export type DependencyWait = z.infer<typeof DependencyWaitSchema>;
 
+export const StepRouteSchema = z.object({
+  /** Provider ID or a template over declared step inputs. */
+  provider: z.string().min(1),
+  /** Model ID or a template over declared step inputs. */
+  model: z.string().min(1),
+  /** Thinking option ID or a template over declared step inputs. */
+  thinking: z.string().min(1).optional(),
+}).strict();
+
 export const StepSchema = z.object({
   paceOnHold: z.enum(["wait", "fallback"]).optional(),
   id: z.string(),
@@ -340,6 +349,7 @@ export const StepSchema = z.object({
   description: z.string().optional(),
   kind: z.enum(["agent", "gate", "script", "handoff", "branch", "fanout"]),
   role: z.string().optional(),
+  route: StepRouteSchema.optional(),
   gate: z.string().optional(),
   /** Script steps: the executable, relative to the workspace (`<playbooks folder>/scripts/<name>`). */
   script: z.string().optional(),

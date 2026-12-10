@@ -6,7 +6,7 @@ import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
-import { managerTools, runTools } from "./tools";
+import { managerTools, runTools, validateTool } from "./tools";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
 const temps: string[] = [];
@@ -107,8 +107,16 @@ describe("start_playbook and isolation: worktree", () => {
     expect(managers.every((m) => m.workspaceId === "ws-user")).toBe(true);
   });
 
+  it.each([EXAMPLES, path.resolve(__dirname, "..")])("validates the routed playbook through MCP in %s", async (dir) => {
+    const { runtime } = await setup();
+    const tool = validateTool(runtime);
+    const result = await tool.execute(tool.input.parse({ path: dir, playbookId: "route-model" }), { agent: { workspaceId: null } } as never);
+    expect(result.structuredContent).toMatchObject({ results: [{ id: "route-model", valid: true, errors: [] }] });
+  });
+
   it("starts a child manager under the caller and subscribes the caller before kickoff", async () => {
-    const { call, dir, managers, newWorkspaces, runtime } = await setup();
+    const { call, dir, managers, newWorkspaces, runtime, store, send } = await setup();
+    await runtime.watchEvents();
     const result = await call("agent", "ws-user", { playbook: "plain", attachToCaller: true, notifyOnCompletion: true });
     expect(result.isError).toBeFalsy();
     const runId = result.structuredContent!.runId!;
@@ -117,6 +125,15 @@ describe("start_playbook and isolation: worktree", () => {
     expect(await runtime.bus.list("agent")).toMatchObject([{ filter: { runId }, types: expect.arrayContaining(["run.completed", "run.failed", "run.canceled"]) }]);
     const run = await runtime.startPlaybook({ id: "mgr-1", workspaceId: "ws-user", cwd: dir }, "plain", {});
     expect(run).toMatchObject({ id: runId, managerAgentId: "mgr-1" });
+    await store.mutate(runId, (current) => {
+      const now = new Date().toISOString();
+      engine.startAttempt(current, "a", { agentId: "worker", brief: "", now, readonlySnapshot: null });
+      engine.completeStep(current, "a", { outcome: "success", summary: "Done", now });
+    });
+    await vi.waitFor(async () => {
+      await runtime.watchEvents(Date.now() + 60_000);
+      expect(send.mock.calls.some(([message]) => message.includes("run.completed") && message.includes(runId))).toBe(true);
+    });
   });
 
   it.each(["agent", "child"])("can use %s as the existing manager", async (managerAgentId) => {
