@@ -6,7 +6,7 @@ import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
-import { managerTools } from "./tools";
+import { managerTools, runTools } from "./tools";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
 const temps: string[] = [];
@@ -30,12 +30,18 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   await store.init();
   const managers: Array<{ workspaceId: string; title: string }> = [];
   const newWorkspaces: string[] = [];
+  const archived: string[] = [];
+  const send = vi.fn(async (_text: string, _options: { activeTurnBehavior: string }) => undefined);
   const workspaceFor = (id: string) => ({
     id,
     projectId: "p",
     workspaceDirectory: dir,
     projectRootPath: dir,
     setMetadata: async () => undefined,
+    archive: async () => {
+      archived.push(id);
+      await runtime.onWorkspaceArchived(id);
+    },
     terminals: {
       create: async ({ args }: { args: string[] }) => ({
         capture: async () => ({ lines: [args.at(-1)] }),
@@ -50,7 +56,10 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
     },
   });
   const paseo = {
-    agents: { ref: (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: [] } }), send: async () => undefined, archive: async () => undefined }) },
+    agents: {
+      list: async () => ({ entries: [] }),
+      ref: (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: [] } }), send, archive: async () => undefined }),
+    },
     workspaces: {
       ref: (id: string) => ({ ...workspaceFor(id), refresh: async () => workspaceFor(id) }),
       create: async () => {
@@ -63,7 +72,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
     },
     providers: { listModels: async (provider: string) => ({ provider, models: [{ id: "claude-haiku-5-5" }] }) },
   };
-  const runtime = new Runtime(store);
+  const runtime = new Runtime(store, { autoStartAgents: false, debounceMs: 0 });
   runtimes.push(runtime);
   await runtime.attach(paseo as never);
   vi.spyOn(runtime, "isProjectPlaybooksManager").mockImplementation(async (id: string) => id === "project_manager");
@@ -73,7 +82,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
       { inputs: {}, autoStart: true, ...input },
       { agent: { id: agentId, workspaceId, cwd: dir } },
     );
-  return { call, managers, newWorkspaces, store, dir, runtime, paseo };
+  return { call, managers, newWorkspaces, store, dir, runtime, paseo, archived, send };
 }
 
 describe("start_playbook and isolation: worktree", () => {
@@ -193,6 +202,49 @@ describe("start_playbook right after another start with the same inputs", () => 
     await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "manager-started", workspaceId: "new-1" }));
     expect(managers).toHaveLength(1);
     await vi.waitFor(() => expect(newWorkspaces).toHaveLength(1));
+  });
+
+  it("delivers completion to a launch subscriber and keeps the outcome readable after workspace archive", async () => {
+    let release!: () => void;
+    const createGate = new Promise<void>((resolve) => { release = resolve; });
+    const { call, store, dir, runtime, archived, send } = await setup({ createGate });
+    await writeFile(path.join(dir, ".paseo/plugins/playbooks/plain.yaml"), `title: Plain\nworkspace: { archive: on_end }\n${STEPS}`);
+    const invoke = async (target: Runtime, name: string, input: unknown) => {
+      const tool = runTools(target).find((candidate) => candidate.name === name)!;
+      return tool.execute(tool.input.parse(input), { agent: { id: "hub", workspaceId: null } } as never);
+    };
+    const accepted = await call("project_manager", "ws-hidden", { playbook: "plain" });
+    expect(accepted.structuredContent).toMatchObject({ status: "preparing" });
+    const runId = accepted.structuredContent!.runId!;
+    const subscribe = (id: string) => invoke(runtime, "subscribe_events", { types: ["run.completed"], filter: { runId: id } });
+    expect((await subscribe("run_000000")).isError).toBe(true);
+    expect((await subscribe(runId)).structuredContent).toMatchObject({ subscription: { filter: { runId } } });
+    await runtime.watchEvents();
+
+    release();
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "manager-started" }));
+    const run = await runtime.startPlaybook({ id: "mgr-1", workspaceId: "new-1", cwd: dir }, "plain", {});
+    expect(run.id).toBe(runId);
+    await store.mutate(runId, (current) => {
+      const now = new Date().toISOString();
+      engine.startAttempt(current, "a", { agentId: "step-agent", brief: "", now, readonlySnapshot: null });
+      engine.completeStep(current, "a", { outcome: "success", summary: "Filed both issues", now });
+    });
+    await runtime.tick();
+    await runtime.archivesSettled();
+    expect(archived).toEqual(["new-1"]);
+    expect(store.get(runId)?.workspaceArchive).toBe("done");
+    await runtime.watchEvents();
+    expect(send).toHaveBeenCalledWith(expect.stringContaining("run.completed"), expect.anything());
+
+    const reloaded = new RunStore(store.dir);
+    await reloaded.init();
+    const reader = new Runtime(reloaded);
+    runtimes.push(reader);
+    // The restarted reader has no agent API, so reading the outcome cannot reopen the manager.
+    const final = { status: "completed", steps: { a: { outcome: "success", summary: "Filed both issues" } } };
+    expect((await invoke(runtime, "get_run", { runId })).structuredContent).toMatchObject(final);
+    expect((await invoke(reader, "get_run", { runId })).structuredContent).toMatchObject(final);
   });
 
   it("reports a failed launch through its original request id", async () => {

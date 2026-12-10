@@ -1245,7 +1245,13 @@ export class Runtime {
 
   async subscribeEvents(agentId: string, types: string[], filter: Record<string, string | number | boolean>, delivery: "idle" | "steer" = "idle"): Promise<Subscription> {
     try {
-      if (typeof filter.runId === "string" && !this.store.get(filter.runId)) throw new UserError(`unknown run "${filter.runId}"`);
+      const { runId } = filter;
+      if (typeof runId === "string" && !this.store.get(runId) && !this.isReservedRun(runId)) {
+        await this.loadLaunchJobs();
+        if (!this.store.get(runId) && !this.launchJobs.has(runId) && !this.isReservedRun(runId)) {
+          throw new UserError(`unknown run "${runId}"`);
+        }
+      }
       return await this.bus.subscribe(agentId, { kind: "agent", target: agentId }, types, filter, delivery);
     } catch (error) {
       throw error instanceof BusError ? new UserError(error.message) : error;
@@ -7201,7 +7207,8 @@ export class Runtime {
       const wt = this.store.get(run.id)?.worktree;
       if (wt && wt.state !== "removed") await this.dropWorktree(run.id, wt, await this.repoOf(run, wt), true).catch((error: unknown) => console.error(`[playbooks] could not remove the worktree of ${run.id}:`, errorText(error)));
       await this.dropRunScripts(run.id);
-      await this.store.delete(run.id);
+      // Keep finished runs readable after the workspace and manager are gone.
+      if (!isTerminal(run.status)) await this.store.delete(run.id);
     }
     this.reservations.delete(workspaceId);
     await this.admitQueued();
