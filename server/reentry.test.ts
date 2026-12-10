@@ -17,7 +17,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function setup({ reuse, reuseReviewer = false, gate = false } = {}) {
+async function setup({ reuse, reuseReviewer = false, gate = false }: { reuse?: boolean; reuseReviewer?: boolean; gate?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "reentry-"));
   dirs.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
