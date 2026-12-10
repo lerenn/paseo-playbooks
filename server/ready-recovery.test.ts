@@ -17,6 +17,7 @@ afterEach(async () => {
 
 function fakePaseo(dir: string) {
   let agents = 0;
+  let workspaces = 0;
   const ref = (agentId: string) => ({
     refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: [] } }),
     send: async () => undefined,
@@ -24,12 +25,25 @@ function fakePaseo(dir: string) {
     archive: async () => undefined,
   });
   const createAgent = async () => ({ id: `mgr${++agents}`, send: async () => undefined });
-  const workspace = (id: string) => ({ id, projectId: "p", workspaceDirectory: dir });
+  const workspace = (id: string) => ({
+    id,
+    projectId: "p",
+    workspaceDirectory: dir,
+    setMetadata: async () => undefined,
+    agents: { create: createAgent },
+    archive: async () => undefined,
+    terminals: {
+      create: async ({ args }: { args: string[] }) => ({
+        capture: async () => ({ lines: [args.at(-1)] }),
+        kill: async () => undefined,
+      }),
+    },
+  });
   return {
     agents: { ref },
     workspaces: {
-      ref: (id: string) => ({ refresh: async () => workspace(id), agents: { create: createAgent }, archive: async () => undefined }),
-      create: async () => ({ id: "wt", agents: { create: createAgent } }),
+      ref: (id: string) => ({ ...workspace(id), refresh: async () => workspace(id) }),
+      create: async () => workspace(`wt${++workspaces}`),
     },
   };
 }
