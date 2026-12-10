@@ -430,6 +430,7 @@ export const StepSchema = z.object({
   silenceMs: z.number().int().min(0).optional(),
   /** Agent steps: archive the step's agents once it completes, and each attempt's once the next starts. Unset = true. */
   archiveAgents: z.boolean().optional(),
+  reuseAgentOnReentry: z.boolean().optional(),
   /** Agent steps: `false` (`manage.auto_start: false`) keeps the step `ready` until the manager starts it with a brief. Unset = the plugin starts it. */
   autoStart: z.boolean().optional(),
   /** `true` (`manage.notify`): the step's normal completion wakes the manager. Unset = only failures, gates and judgment calls do. */
@@ -797,7 +798,7 @@ export const AttemptAgentSchema = z.object({
   agentId: z.string(),
   target: z.string(),
   at: z.string(),
-  why: z.enum(["chain", "model", "failover", "resumed", "pace_fallback"]),
+  why: z.enum(["chain", "model", "failover", "resumed", "pace_fallback", "reentry"]),
 });
 
 export const AttemptSchema = z.object({
@@ -808,6 +809,12 @@ export const AttemptSchema = z.object({
   brief: z.string(),
   inputs: z.record(z.string(), z.object({ value: z.string(), source: z.string() })),
   report: ReportSchema.nullable(),
+  /** Accepted outputs, including overrides supplied by the manager or a gate. */
+  savedOutputs: z.record(z.string(), VarValueSchema).optional(),
+  /** Reports from a reused session must identify the attempt that requested them. */
+  reportToken: z.string().optional(),
+  /** Workspace and launch configuration of the session eligible for re-entry. */
+  reentryContext: z.string().optional(),
   /** Last assistant text when the agent ended without reporting. */
   lastMessage: z.string().nullable(),
   outcome: z.string().nullable(),

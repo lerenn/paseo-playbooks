@@ -28,6 +28,28 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
+  it("loads agent re-entry as a step opt-in", async () => {
+    const dir = await workspace({
+      "reentry.yaml": "steps: [{ id: draft, role: { name: implementer, reentry: { reuse_agent: true } } }]\n",
+    });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.errors).toEqual([]);
+    expect(entry!.playbook?.steps[0]?.reuseAgentOnReentry).toBe(true);
+  });
+
+  it.each([
+    "role: { name: implementer, reentry: { reuse_agent: true, typo: true } }",
+    "role: { name: implementer, reentry: { reuse_agent: 'true' } }",
+    "role: { name: implementer }, reentry: { reuse_agent: true }",
+    "role: { name: implementer }, reuse_agent: true",
+    "gate: { question: OK?, reentry: { reuse_agent: true } }",
+  ])("rejects malformed or misplaced agent re-entry settings", async (step) => {
+    const dir = await workspace({ "reentry.yaml": `steps: [{ id: draft, ${step} }]\n` });
+    const [entry] = (await loadPlaybooks(dir)).entries;
+    expect(entry!.playbook).toBeNull();
+    expect(entry!.errors.join("\n")).toMatch(/reentry|reuse_agent/);
+  });
+
   it("loads playbook pacing with an explicit role step override", async () => {
     const dir = await workspace({
       "pacing.yaml": "pacing: { on_hold: fallback }\nsteps: [{ id: a, role: { name: implementer, pacing: { on_hold: wait } } }]\n",

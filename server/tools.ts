@@ -1391,6 +1391,7 @@ export function stepTool(runtime: Runtime): AgentToolDefinition {
     description: "Report this playbook step's result. Call exactly once, as your last action. Refused (with the reason) if outputs are missing or mistyped.",
     input: z.object({
       outcome: z.string().describe("One of the outcomes listed in your instructions"),
+      attemptToken: z.string().optional().describe("Copy the token from your current attempt instructions when provided"),
       // Optional in the schema so a call that lost it gets a specific error rather than a generic one.
       summary: z.string().optional().describe("What you did and found (required)"),
       outputs: z.record(z.string(), VarValueSchema).default({}).describe("Declared outputs by name"),
@@ -1399,7 +1400,7 @@ export function stepTool(runtime: Runtime): AgentToolDefinition {
       guard(async () => {
         const repaired = repairReport(input, runtime.outcomesOf(agent.id));
         if (!repaired.report) throw new UserError(repaired.error!);
-        const stepId = await runtime.report(agent.id, repaired.report, repaired.note);
+        const stepId = await runtime.report(agent.id, repaired.report, repaired.note, input.attemptToken);
         return ok(`Report for "${stepId}" recorded${repaired.note ? ` (${repaired.note})` : ""}. Stop here: end your turn.`);
       }),
   });
