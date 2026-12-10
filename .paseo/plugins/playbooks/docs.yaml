@@ -33,6 +33,7 @@ steps:
   - id: write
     role:
       name: doc_writer
+      reentry: { reuse_agent: true }
       agent: { mode: acceptEdits }
       prompt: |
         Fix these gaps in {{ inputs.focus }}:

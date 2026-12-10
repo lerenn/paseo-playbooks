@@ -38,6 +38,7 @@ steps:
   - id: implement
     role:
       name: implementer
+      reentry: { reuse_agent: true }
       prompt: |
         Request: {{ inputs.request }}
 
