@@ -368,7 +368,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const { t, locale } = useTranslation(messages);
   const { theme, layout, navigation, store } = props;
   const workspaces = useWorkspaces();
-  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [projectFilter, setProjectFilter] = useState<string | null | undefined>(undefined);
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
   // The order of the playbooks: kept by the host (default Name, which never jumps); a pick shows at once, before the save lands.
@@ -419,14 +419,21 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const names = useMemo(() => new Map(workspaces.map((workspace) => [workspace.id, workspace.label])), [workspaces]);
   const allRuns = overview.runs ?? [];
   const projectOf = (run: RunSummary) => byId.get(run.workspaceId)?.projectId ?? run.projectId;
-  // Two levels of chips, from every run not archived (working, waiting, failed or done): a project
-  // or workspace without one is not listed.
-  const projects = chipsOf(allRuns, projectOf, (run) => byId.get(run.workspaceId)?.projectLabel ?? run.projectId);
-  const project = projectFilter && projects.some((chip) => chip.id === projectFilter) ? projectFilter : null;
+  const projectChips = chipsOf(allRuns, projectOf, (run) => byId.get(run.workspaceId)?.projectLabel ?? run.projectId);
+  const projects = [
+    ...projectChips,
+    ...runProjects.filter((candidate) => !projectChips.some((chip) => chip.id === candidate.projectId))
+      .map((candidate) => ({ id: candidate.projectId, label: candidate.label, needsYou: 0 })),
+  ];
+  const project = projectFilter === undefined
+    ? props.params.projectId ?? byId.get(props.params.workspaceId ?? "")?.projectId ?? null
+    : projectFilter;
   const inProject = allRuns.filter((run) => !project || projectOf(run) === project);
   const workspaceChips = project ? chipsOf(inProject, (run) => run.workspaceId, (run) => names.get(run.workspaceId) ?? run.workspaceId) : [];
   const scope = workspaceFilter && workspaceChips.some((chip) => chip.id === workspaceFilter) ? workspaceFilter : null;
   const inScope = inProject.filter((run) => !scope || run.workspaceId === scope);
+  const launches = (overview.launches ?? []).filter((launch) =>
+    (!project || launch.projectId === project) && (!scope || launch.workspaceId === scope));
   const isDone = (run: RunSummary) => run.status === "completed" && !isActive(run);
   // Done runs, opened or not, are listed with Show done; everything else (working, waiting, failed) always.
   const runs = inScope.filter((run) => showDone || !isDone(run)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -642,6 +649,20 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           </Raised>
         ) : null}
 
+        {launches.map((launch) => (
+          <View key={launch.runId} style={{ flexDirection: "row", alignItems: "center", gap: 8, padding: 12, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10 }}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ color: theme.colors.foreground, fontWeight: "600" }}>{launch.playbook}</Text>
+              <Text style={{ color: theme.colors.foregroundMuted }}>
+                {launch.runId} · {launch.error ?? t(launch.waiting ? "cards.launch.permission" : "cards.launch.starting")}
+              </Text>
+            </View>
+            {launch.managerAgentId && onOpenAgent ? (
+              <Button theme={theme} label={t("cards.launch.openManager")} onPress={() => onOpenAgent(launch.managerAgentId!)} />
+            ) : null}
+          </View>
+        ))}
+
         {/* Earlier groups stack above later ones, so a group's sort menu is not covered by the groups below it. */}
         {grouped
           ? sections.map((section, sectionIndex) => {
@@ -699,7 +720,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           />
         ))}
 
-        {overview.runs && groups.length === 0 ? (
+        {overview.runs && groups.length === 0 && launches.length === 0 ? (
           <View style={{ alignItems: "center", gap: 8, paddingVertical: 32 }}>
             <Icon name="Workflow" size={28} color={theme.colors.foregroundMuted} />
             {overview.runs.length === 0 ? (
@@ -740,6 +761,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           onClose={() => setRunForm(false)}
           onStarted={() => {
             setRunForm(false);
+            store.refresh();
             void queryClient.invalidateQueries({ queryKey: ["playbooks"] });
           }}
         />
@@ -1201,7 +1223,10 @@ function PlaybookGroup(props: {
   // older runs of an edited playbook keep their own steps.
   const playbook = props.pipeline?.playbook ?? props.runs[0]!.playbook;
   const rows = useMemo(() => props.runs.filter((run) => !isPipeline(run)), [props.runs]);
-  const open = props.expanded.playbooks.includes(playbook.id);
+  const [mobileOpen, setMobileOpen] = useState<boolean | null>(null);
+  const expanded = props.expanded.playbooks.includes(playbook.id);
+  const hasFailed = rows.some((run) => run.status === "failed" && !isActive(run));
+  const open = props.compact ? mobileOpen ?? (expanded || hasFailed) : expanded;
   const openBlocks = useMemo(() => expandedBlocksOf(props.expanded, playbook.id), [props.expanded, playbook.id]);
   const shape = useMemo(() => {
     const steps = rows[0] ? mainSteps(rows[0]) : [];
@@ -1222,7 +1247,7 @@ function PlaybookGroup(props: {
         accessibilityRole="button"
         accessibilityLabel={t(open ? "cards.collapse.collapsePlaybook" : "cards.collapse.expandPlaybook", { title: playbook.title })}
         accessibilityState={{ expanded: open }}
-        onPress={() => props.onToggle("playbooks", playbook.id)}
+        onPress={() => props.compact ? setMobileOpen(!open) : props.onToggle("playbooks", playbook.id)}
         style={{ gap: 4 }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>

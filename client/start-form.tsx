@@ -207,6 +207,9 @@ export function StartForm(props: {
                 ? t(manager.status === "running" ? "form.currentAgentBusyNote" : "form.currentAgentNote", { agent: manager.title ?? manager.id.slice(0, 8) })
                 : t("form.noAgent")}
         </Text>
+        {!current && !managerless && (!playbook.manager.mode || ["default", "acceptEdits", "plan"].includes(playbook.manager.mode)) ? (
+          <Text style={{ color: semanticColor(theme, "waiting"), fontSize: 12 }}>{t("cards.launch.modeWarning")}</Text>
+        ) : null}
         {canOverrideExecution && (executionChoices.length > 0 || execution) ? (
           <View style={{ gap: 4 }}>
             <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>{t("form.executionIsolation")}</Text>

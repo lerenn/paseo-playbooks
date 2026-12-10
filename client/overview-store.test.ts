@@ -25,7 +25,7 @@ describe("overview store", () => {
     expect(calls.map((call) => call.name)).toEqual(["overview.needs-you"]);
     calls[0]!.resolve({ count: 3 });
     await tick();
-    expect(store.get()).toEqual({ count: 3, runs: null, badges: null, error: null });
+    expect(store.get()).toEqual({ count: 3, runs: null, launches: [], badges: null, error: null });
     release();
     store.refresh();
     expect(calls).toHaveLength(1);
