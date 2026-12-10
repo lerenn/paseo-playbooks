@@ -3430,9 +3430,20 @@ export class Runtime {
       return false;
     }
     const nextAt = Date.now() + delay;
-    const timer = setTimeout(() => {
-      if (!this.disposed) void this.tick().catch((error) => console.error("[playbooks] sandbox retry tick failed:", errorText(error)));
-    }, delay);
+    const retry = () => {
+      if (this.disposed) return;
+      const pending = this.sandboxHandoffRetries.get(key);
+      if (!pending || pending.nextAt !== nextAt) return;
+      const remaining = nextAt - Date.now();
+      if (remaining > 0) {
+        // A timer can wake before the wall-clock deadline checked by startReadyAgents.
+        pending.timer = setTimeout(retry, remaining);
+        (pending.timer as unknown as { unref?: () => void }).unref?.();
+        return;
+      }
+      void this.tick().catch((error) => console.error("[playbooks] sandbox retry tick failed:", errorText(error)));
+    };
+    const timer = setTimeout(retry, delay);
     (timer as unknown as { unref?: () => void }).unref?.();
     this.sandboxHandoffRetries.set(key, { count: count + 1, nextAt, timer });
     await this.store.mutate(runId, (run) => {
