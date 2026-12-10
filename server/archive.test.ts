@@ -70,7 +70,7 @@ async function attempt(runtime: Runtime, outcome: "success" | "failure"): Promis
 
 describe("step agents the run no longer needs", () => {
   it("are archived when the next attempt starts and when the step completes", async () => {
-    const { store, runtime, archived } = await setup();
+    const { store, runtime, archived } = await setup(", reentry: { reuse_agent: false }");
     const first = await attempt(runtime, "failure");
     expect(archived).toEqual([]);
     const second = await attempt(runtime, "success");

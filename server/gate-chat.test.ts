@@ -18,7 +18,7 @@ title: Chat
 manager: { mode: ${mode} }
 steps:
   - id: build
-    role: { name: implementer, archive_agents: ${archive} }
+    role: { name: implementer, archive_agents: ${archive}${archive ? ", reentry: { reuse_agent: false }" : ""} }
   - id: approve
     needs: [build]
     gate: { question: Ship it? }
