@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
+import { git } from "./git";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
 import { managerTools, runTools, validateTool } from "./tools";
@@ -79,7 +80,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   const start = managerTools(runtime).find((tool) => tool.name === "start_playbook")!;
   const call = (agentId: string, workspaceId: string | null, input: Record<string, unknown>) =>
     (start.execute as (input: unknown, ctx: unknown) => Promise<{ isError?: boolean; text: string; structuredContent?: { workspaceId: string; runId?: string; reused?: boolean; reason?: string; status?: string } }>)(
-      { inputs: {}, autoStart: true, ...input },
+      { inputs: {}, autoStart: true, waitForPreflightMs: 0, ...input },
       { agent: { id: agentId, workspaceId, cwd: dir } },
     );
   return { call, managers, newWorkspaces, store, dir, runtime, paseo, archived, send };
@@ -229,6 +230,39 @@ describe("start_playbook right after another start with the same inputs", () => 
     expect(second.structuredContent?.reused).toBe(false);
     expect(second.structuredContent?.runId).not.toBe(first.structuredContent?.runId);
     await vi.waitFor(() => expect(newWorkspaces).toHaveLength(2));
+  });
+
+  it("creates the run workspace from its configured origin branch while on a feature branch", async () => {
+    const { call, dir, paseo } = await setup();
+    await git(dir, ["init", "-b", "main"]);
+    await git(dir, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "main"]);
+    await git(dir, ["remote", "add", "origin", dir]);
+    await git(dir, ["switch", "-c", "feature"]);
+    await writeFile(path.join(dir, ".paseo/plugins/playbooks/plain.yaml"), `workspace: { base: origin/main }\n${STEPS}`);
+    const create = vi.spyOn(paseo.workspaces, "create");
+    const result = await call("agent", "ws-user", { playbook: "plain", waitForPreflightMs: 1_000 });
+    expect(result.structuredContent).toMatchObject({ status: "manager-started" });
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      source: expect.objectContaining({ refName: "refs/remotes/origin/main" }),
+    }));
+    expect((await git(dir, ["branch", "--show-current"])).trim()).toBe("feature");
+  });
+
+  it("returns successful preflight only after dispatching the manager", async () => {
+    const { call, managers } = await setup();
+    const result = await call("agent", "ws-user", { playbook: "plain", waitForPreflightMs: 1_000 });
+    expect(result.structuredContent).toMatchObject({ status: "manager-started", workspaceId: "new-1" });
+    expect(managers).toHaveLength(1);
+  });
+
+  it("returns the failed launch and its cause within the wait budget", async () => {
+    const { call, managers } = await setup({ createFails: { value: true } });
+    const result = await call("agent", "ws-user", { playbook: "plain", waitForPreflightMs: 1_000 });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: { status: "failed", error: "pod did not start" },
+    });
+    expect(managers).toHaveLength(0);
   });
 
   it("acknowledges and persists the run ID before workspace creation completes", async () => {

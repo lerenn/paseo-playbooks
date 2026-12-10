@@ -356,7 +356,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     Object.assign(paseo.workspaces, {
       list: async () => ({ entries: (await Promise.all([ref(manager.workspaceId).refresh(), (terminal.hideWorkspace ? undefined : target?.refresh())])).filter(Boolean), pageInfo: { nextCursor: null } }),
     });
-    const call = (request_id?: string, service = runtime) => projectManagerStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", inputs: { issue: "T-1" }, autoStart: true, request_id }, {
+    const call = (request_id?: string, service = runtime) => projectManagerStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", inputs: { issue: "T-1" }, autoStart: true, waitForPreflightMs: 0, request_id }, {
       agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root },
     } as never);
     const recover = (service: Runtime, runId: string) => runTools(service).find(({ name }) => name === "recover_launch")!.execute({

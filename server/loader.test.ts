@@ -138,6 +138,23 @@ describe("loadPlaybooks", () => {
     expect(entries.find((entry) => entry.id === "bad")?.errors.join("\n")).toMatch(/workspace\.title uses "\{tickt\}" but the playbook declares no such input/);
   });
 
+  it("loads a per-playbook workspace base and validates origin branch syntax", async () => {
+    const step = "steps: [{ id: a, role: { name: investigator, prompt: go } }]\n";
+    const dir = await workspace({
+      "defaults/main.yaml": "workspace: { base: origin/main }\n",
+      "inherited.yaml": step,
+      "override.yaml": `workspace: { base: origin/release/stable }\n${step}`,
+      "unsafe.yaml": `workspace: { base: origin/--upload-pack=bad }\n${step}`,
+      "local.yaml": `workspace: { base: main }\n${step}`,
+    });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(({ id }) => id === "inherited")?.playbook?.workspace.base).toBe("origin/main");
+    expect(entries.find(({ id }) => id === "override")?.playbook?.workspace.base).toBe("origin/release/stable");
+    for (const id of ["unsafe", "local"]) {
+      expect(entries.find((entry) => entry.id === id)?.errors.join("\n")).toContain("workspace.base must be an origin branch");
+    }
+  });
+
   it("reads workspace.metadata (defaults merged under the playbook's keys) and refuses a non-JSON, a non-string key or an oversized one", async () => {
     const step = "steps:\n  - id: a\n    role: { name: investigator, prompt: go }\n";
     const big = Array.from({ length: 21 }, (_, i) => `k${i}: 1`).join(", ");
