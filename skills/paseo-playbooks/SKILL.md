@@ -128,6 +128,7 @@ role:                  # defaults for agent steps, in the shape of a step's `rol
   silence: 30m         # remind a step agent after this long without activity (default 30m; off to disable)
   archive_agents: true # archive step agents once the run no longer needs them (default true)
 workspace:             # what happens to the workspace a run created with newWorkspace
+  base: origin/main     # optional origin branch for ordinary new workspaces
   archive: on_end      # never (default) | on_end: archive it when the run completes or is canceled
   keep_failed: true    # keep it when the run failed or lost its manager (default true)
   archive_with_run: true   # archiving a run also archives the workspace it created, when safe: no uncommitted changes (default true)

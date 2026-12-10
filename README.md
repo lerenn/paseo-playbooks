@@ -22,6 +22,8 @@ The Playbooks panel makes the entire process visible across every workspace:
 
 ![The Playbooks panel showing a running Docs check playbook as a graph](assets/panel.png)
 
+For a playbook that creates a new run workspace, use `workspace: { base: origin/main }` to fetch and branch from that origin branch. Verified launches use their pinned commit. `start_playbook` waits up to five seconds for background preflight by default. A pending launch includes its run ID for `get_run`.
+
 ## Example
 
 This playbook implements a request, reviews and tests in parallel, and asks a human before

@@ -7903,6 +7903,21 @@ export class Runtime {
       : this.launchJobSummary(job);
   }
 
+  async waitForLaunch(initial: LaunchAcknowledgment, waitMs: number): Promise<LaunchAcknowledgment> {
+    if (waitMs === 0) return initial;
+    const running = this.runningLaunchJobs.get(initial.runId);
+    if (running) {
+      const timer = new AbortController();
+      try {
+        await Promise.race([running.catch(() => undefined), sleep(waitMs, undefined, { signal: timer.signal })]);
+      } finally {
+        timer.abort();
+      }
+    }
+    const job = this.launchJobs.get(initial.runId);
+    return job ? this.launchJobSummary(job) : initial;
+  }
+
   private runLaunchJob(job: LaunchJob): Promise<StartedWorkspace> {
     const running = this.runningLaunchJobs.get(job.runId);
     if (running) return running;
@@ -9088,7 +9103,16 @@ export class Runtime {
   private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean; attemptId?: string }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch, autoStart = true, executionId?: string) {
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
-    const base = verified?.sha ?? await freshWorktreeBase(workspaceDir);
+    let base = verified?.sha;
+    if (!base && playbook.workspace.base) {
+      const branch = playbook.workspace.base.slice("origin/".length);
+      const { ref, fetchError } = await freshRefInfo(workspaceDir, branch);
+      if (fetchError || ref !== playbook.workspace.base) {
+        throw new UserError(`Could not fetch the configured workspace base ${playbook.workspace.base}${fetchError ? `: ${fetchError}` : ""}`);
+      }
+      base = `refs/remotes/${ref}`;
+    }
+    base ??= await freshWorktreeBase(workspaceDir);
     const execution = executionId ? (await workspaceExecutions()).find(({ id }) => id === executionId) : undefined;
     if (executionId && !execution) throw new UserError("This execution choice expired or is no longer available. Choose an available option and try again.");
     const configured = workspaceMetadata(playbook);

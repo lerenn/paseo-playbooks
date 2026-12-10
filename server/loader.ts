@@ -496,6 +496,10 @@ const RawWorkspaceSchema = z
     /** Archive the workspace of a run that completed or was canceled this long after it ended (a duration such as 6h), or `never`. Default 6h. */
     /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. Without it: `<playbook title>: <first input>`. */
     title: z.string().min(1).optional(),
+    /** Origin branch used to create an ordinary run workspace. */
+    base: z.string().refine((value) => value.startsWith("origin/") && branchNameProblem(value.slice("origin/".length)) === null, {
+      message: "workspace.base must be an origin branch such as origin/main",
+    }).optional(),
     /** Metadata passed to the workspace creation (`metadata` of `workspaces.create`), for plugins that read it, e.g. `kubernetes-sandbox.execution`. String keys, JSON values, static (no templates). At most 20 keys and 4 KB of JSON. */
     metadata: z
       .record(z.string().min(1), z.json())
@@ -2821,6 +2825,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     }
   }
 
+  if (singleton && pb.workspace?.base) err("workspace.base does not apply to a singleton: use singleton.branch");
   let isolation = resolveIsolation(pb.isolation, defaults.isolation);
   if (isolation.mode === "worktree" && singleton) {
     // The repository default never reaches a singleton (its batches share one pipeline workspace); asking for it there is an error.
@@ -2892,6 +2897,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       archiveWithRun: pb.workspace?.archive_with_run ?? defaults.workspace?.archive_with_run ?? true,
       archiveAfterMs: archiveAfterMs(pb.workspace?.archive_after ?? defaults.workspace?.archive_after),
       title: pb.workspace?.title ?? defaults.workspace?.title ?? null,
+      ...(singleton ? {} : { base: pb.workspace?.base ?? defaults.workspace?.base }),
       metadata: { ...(defaults.workspace?.metadata ?? {}), ...(pb.workspace?.metadata ?? {}) },
     },
     isolation,
