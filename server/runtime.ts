@@ -357,6 +357,7 @@ interface Reservation {
   priority?: number;
   /** `start_playbook`'s `quota.exempt` for the run. */
   quotaExempt?: boolean;
+  managerAgentId?: string;
   verifiedLaunch?: { sha: string; ref?: string; phase: "preflight" | "manager"; autoStart: boolean };
 }
 
@@ -611,7 +612,7 @@ export class Runtime {
   /** Start reserves a run id and playbook snapshot for the worktree it creates. */
   private readonly reservations = new Map<string, Reservation[]>();
   /** Starts in a new workspace whose reservation does not exist yet (the workspace is still being created): key (project, playbook, canonical inputs) -> the run id it will have. */
-  private readonly startsInFlight = new Map<string, { runId: string }>();
+  private readonly startsInFlight = new Map<string, { runId: string; projectId?: string | null; playbook?: Playbook }>();
   private readonly launchShutdown = new AbortController();
   private readonly launchJobs = new Map<string, LaunchJob>();
   private loadingLaunchJobs?: Promise<void>;
@@ -3835,9 +3836,9 @@ export class Runtime {
   }
 
   /** Runs a start in a new workspace with its run id known and registered up front, so an identical start made while the (slow) workspace creation runs finds it. */
-  private async trackNewStart<T>(projectId: string | null, playbookId: string, inputs: Record<string, VarValue>, start: (runId: string) => Promise<T>): Promise<T> {
-    const key = this.inFlightKey(projectId, playbookId, inputs);
-    const entry = { runId: `run_${shortId()}` };
+  private async trackNewStart<T>(projectId: string | null, playbook: Playbook, inputs: Record<string, VarValue>, start: (runId: string) => Promise<T>): Promise<T> {
+    const key = this.inFlightKey(projectId, playbook.id, inputs);
+    const entry = { runId: `run_${shortId()}`, projectId, playbook };
     this.startsInFlight.set(key, entry);
     try {
       return await start(entry.runId);
@@ -7566,13 +7567,15 @@ export class Runtime {
       if (busy) throw new UserError(`this workspace already has an active run (${busy.id}); use "Start in a new workspace"${playbook.isolation.mode === "worktree" ? "" : ", or give the playbook `isolation: worktree` so runs can share a workspace"}`);
       // The new agent creates the run itself with start_playbook, which takes this reserved id.
       const runId = `run_${shortId()}`;
-      this.addReservation(workspace.id, { runId, projectId: workspace.projectId, branch: null, playbook, inputs: resolved.inputs, ...(input.priority !== undefined ? { priority: input.priority } : {}), ...(input.quotaExempt ? { quotaExempt: true } : {}) });
+      const reservation: Reservation = { runId, projectId: workspace.projectId, branch: null, playbook, inputs: resolved.inputs, ...(input.priority !== undefined ? { priority: input.priority } : {}), ...(input.quotaExempt ? { quotaExempt: true } : {}) };
+      this.addReservation(workspace.id, reservation);
       const manager = await this.api().workspaces.ref(workspace.id).agents.create({
         config: this.managerConfig(playbook, await this.managerSkips(playbook)),
         title: `Playbook Manager · ${playbook.title}`,
         labels: { [MANAGER_LABEL]: "true" },
         prompt: managerKickoff(playbook, resolved.inputs, input.autoStart !== false),
       });
+      reservation.managerAgentId = manager.id;
       return { status: "started" as const, workspaceId: workspace.id, managerAgentId: manager.id, runId, queued: false };
     }
     if (input.child) {
@@ -7581,7 +7584,7 @@ export class Runtime {
       const background = fanout?.background === true || ("background" in workspace && workspace.background === true);
       return this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, { ...input.child, background }, input.priority, input.quotaExempt);
     }
-    return this.trackNewStart(workspace.projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force, reportWorkspace, background, input.autoStart !== false, input.executionId));
+    return this.trackNewStart(workspace.projectId, playbook, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force, reportWorkspace, background, input.autoStart !== false, input.executionId));
   }
 
   private async verifiedProjectPlaybooks(projectId: string, root: string) {
@@ -7650,6 +7653,36 @@ export class Runtime {
 
   private launchJobSummary({ runId, workspaceId, status, error, managerAgentId }: LaunchJob): LaunchAcknowledgment {
     return { runId, workspaceId, status, ...(error ? { error } : {}), ...(managerAgentId ? { managerAgentId } : {}) };
+  }
+
+  async overviewLaunches() {
+    await this.loadLaunchJobs();
+    const launches = new Map<string, { reservation: Pick<Reservation, "runId" | "playbook" | "projectId">; workspaceId: string | null; managerAgentId?: string; error?: string }>();
+    for (const { runId, projectId, playbook } of this.startsInFlight.values()) {
+      if (playbook) launches.set(runId, { reservation: { runId, playbook, projectId: projectId ?? null }, workspaceId: null });
+    }
+    for (const [workspaceId, reservations] of this.reservations) {
+      for (const reservation of reservations) {
+        launches.set(reservation.runId, { reservation, workspaceId, managerAgentId: reservation.managerAgentId });
+      }
+    }
+    for (const job of this.launchJobs.values()) {
+      launches.set(job.runId, { reservation: job.reservation, workspaceId: job.workspaceId, managerAgentId: job.managerAgentId ?? launches.get(job.runId)?.managerAgentId, error: job.error });
+    }
+    const pending = await Promise.all([...launches.values()].filter(({ reservation }) => !this.store.get(reservation.runId)).map(async ({ reservation, workspaceId, managerAgentId, error }) => {
+      const current = managerAgentId ? await this.api().agents.ref(managerAgentId).refresh().catch(() => null) : null;
+      const waiting = Boolean(current?.agent.pendingPermissions?.length || current?.agent.attentionReason === "permission");
+      return {
+        runId: reservation.runId,
+        playbook: reservation.playbook.title,
+        projectId: reservation.projectId,
+        workspaceId,
+        managerAgentId: managerAgentId ?? null,
+        waiting,
+        error: error ?? null,
+      };
+    }));
+    return pending.filter(({ runId }) => !this.store.get(runId));
   }
 
   async pendingLaunch(runId: string): Promise<LaunchAcknowledgment | undefined> {
@@ -7905,7 +7938,7 @@ export class Runtime {
       }
     }
     this.checkConcurrency(playbook, projectId);
-    return this.trackNewStart(projectId, playbook.id, resolved.inputs, (runId) =>
+    return this.trackNewStart(projectId, playbook, resolved.inputs, (runId) =>
       this.startInNewWorkspace(projectId, root, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, { sha, ref, autoStart: input.autoStart !== false, requestFingerprint }, input.allowDuplicate, undefined, background),
     );
   }
@@ -8999,6 +9032,7 @@ export class Runtime {
         },
         prompt: managerKickoff(playbook, inputs),
       });
+      reservation.managerAgentId = manager.id;
       if (reportWorkspace) await setStartup(null);
       return { status: "started" as const, workspaceId: created.id, managerAgentId: manager.id, runId };
     } catch (error) {
@@ -9038,7 +9072,7 @@ export class Runtime {
       if (duplicate) return duplicate;
     }
     if (projectId) this.checkConcurrency(playbook, projectId);
-    return this.trackNewStart(projectId, playbook.id, resolved.inputs, (runId) => this.startInNewWorkspace(projectId, workspaceDir, playbook, resolved.inputs, workspaceName, undefined, priority, quotaExempt, runId, undefined, allowDuplicate, undefined, background, autoStart));
+    return this.trackNewStart(projectId, playbook, resolved.inputs, (runId) => this.startInNewWorkspace(projectId, workspaceDir, playbook, resolved.inputs, workspaceName, undefined, priority, quotaExempt, runId, undefined, allowDuplicate, undefined, background, autoStart));
   }
 
   /** Whether the playbook, as the workspace has it, declares `isolation: { mode: worktree }` (false when the workspace or playbook is missing or invalid). */

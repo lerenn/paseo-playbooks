@@ -18,7 +18,7 @@ afterEach(async () => {
 
 const STEPS = "steps:\n  - id: a\n    role: { name: implementer, agent: { provider: claude, model: claude-haiku-5-5 } }\n";
 
-async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean } } = {}) {
+async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "start-iso-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -58,7 +58,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   const paseo = {
     agents: {
       list: async () => ({ entries: [] }),
-      ref: (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: [] } }), send, archive: async () => undefined }),
+      ref: (agentId: string) => ({ refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null, pendingPermissions: opts.managerWaiting && agentId.startsWith("mgr-") ? [{ id: "request" }] : [] } }), send, archive: async () => undefined }),
     },
     workspaces: {
       ref: (id: string) => ({ ...workspaceFor(id), refresh: async () => workspaceFor(id) }),
@@ -202,6 +202,24 @@ describe("start_playbook right after another start with the same inputs", () => 
     await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "manager-started", workspaceId: "new-1" }));
     expect(managers).toHaveLength(1);
     await vi.waitFor(() => expect(newWorkspaces).toHaveLength(1));
+  });
+
+  it("shows a reserved launch, links the manager waiting for permission, and gives way to the run record", async () => {
+    let release!: () => void;
+    const createGate = new Promise<void>((resolve) => { release = resolve; });
+    const { call, dir, runtime } = await setup({ createGate, managerWaiting: true });
+    const accepted = await call("project_manager", "ws-hidden", { playbook: "plain" });
+    const runId = accepted.structuredContent!.runId!;
+    try {
+      expect(await runtime.overviewLaunches()).toEqual([expect.objectContaining({ runId, workspaceId: null, waiting: false })]);
+    } finally {
+      release();
+    }
+    await vi.waitFor(async () => expect(await runtime.overviewLaunches()).toEqual([
+      expect.objectContaining({ runId, workspaceId: "new-1", managerAgentId: "mgr-1", waiting: true }),
+    ]));
+    expect((await runtime.startPlaybook({ id: "mgr-1", workspaceId: "new-1", cwd: dir }, "plain", {})).id).toBe(runId);
+    expect(await runtime.overviewLaunches()).toEqual([]);
   });
 
   it("delivers completion to a launch subscriber and keeps the outcome readable after workspace archive", async () => {

@@ -288,7 +288,18 @@ export const recoverManagerRpc = defineRpc({
 export const overviewStateRpc = defineRpc({
   name: "overview.state",
   input: z.object({}),
-  output: z.object({ runs: z.array(RunSummarySchema) }),
+  output: z.object({
+    runs: z.array(RunSummarySchema),
+    launches: z.array(z.object({
+      runId: z.string(),
+      playbook: z.string(),
+      projectId: z.string().nullable(),
+      workspaceId: z.string().nullable(),
+      managerAgentId: z.string().nullable(),
+      waiting: z.boolean(),
+      error: z.string().nullable(),
+    })).default([]),
+  }),
 });
 
 /** Marks a finished run as seen (opened from the Playbooks screen). */

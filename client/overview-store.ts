@@ -2,6 +2,7 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
 import { needsYouRpc, overviewBadgesRpc, overviewStateRpc } from "../shared/contracts";
 import { needsReview } from "../shared/gates";
+import type { z } from "zod";
 import type { RunSummary } from "../shared/types";
 import { indexBadges, type WorkspaceBadges } from "../shared/workspace-badges";
 import { watchAgents } from "./events";
@@ -19,6 +20,7 @@ export interface OverviewSnapshot {
   count: number;
   /** Runs not archived, while a Playbooks screen is open; null before the first load or when none is. */
   runs: RunSummary[] | null;
+  launches?: z.output<typeof overviewStateRpc.output>["launches"];
   /** Workspace badges while sidebar rows are mounted. */
   badges: BadgeIndex | null;
   error: string | null;
@@ -66,8 +68,9 @@ export function createOverviewStore(client: PluginClientContext): OverviewStore 
     inFlight = true;
     const withRuns = screens > 0;
     const request: Promise<Partial<OverviewSnapshot>> = withRuns
-      ? client.rpc(overviewStateRpc, {}).then(({ runs }) => ({
+      ? client.rpc(overviewStateRpc, {}).then(({ runs, launches }) => ({
           runs,
+          launches,
           count: runs.reduce((count, run) => count + run.gates.filter(needsReview).length, 0),
           badges: badgeWatchers > 0 ? indexBadges(runs, Date.now()) : null,
         }))
@@ -79,7 +82,7 @@ export function createOverviewStore(client: PluginClientContext): OverviewStore 
         if (!stop) return;
         set({
           ...result,
-          ...(screens === 0 ? { runs: null } : {}),
+          ...(screens === 0 ? { runs: null, launches: [] } : {}),
           ...(badgeWatchers === 0 ? { badges: null } : {}),
           error: null,
         });
@@ -133,7 +136,7 @@ export function createOverviewStore(client: PluginClientContext): OverviewStore 
       refresh();
       return () => {
         screens -= 1;
-        if (screens === 0) set({ runs: null });
+        if (screens === 0) set({ runs: null, launches: [] });
       };
     },
     watchBadges() {

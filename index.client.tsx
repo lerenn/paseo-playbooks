@@ -20,8 +20,8 @@ export default function contribute(client: PluginClientContext) {
     icon: "Workflow",
     keywords: ["playbook", "run", "gate"],
     context: "workspace",
-    onSelect({ openPanel }) {
-      openPanel("playbooks", { location: "explorer" });
+    onSelect({ openScreen, workspace }) {
+      openScreen({ screenId: SCREEN_ID, params: { projectId: workspace.projectId } });
     },
   });
   // Every workspace's runs on one screen, opened from a sidebar row badged with the gates waiting.
