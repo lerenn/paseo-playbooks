@@ -1,6 +1,6 @@
 # Project Playbooks Manager runtime: relay, subagent notices, ledger and session restart
 
-Status: Accepted (its "Session hygiene" rule is superseded by `2026-11-19-project_manager-compaction.md`)
+Status: Accepted (its "Session hygiene" rule is superseded by `2026-11-19-project_manager-compaction.md`; its fixed subagent default by `2026-12-08-project-manager-provider-availability.md`)
 
 Extends `2026-11-10-project_manager-per-project.md` (it stays the definition of a Project Playbooks Manager).
 

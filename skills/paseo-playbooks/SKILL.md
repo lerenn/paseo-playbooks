@@ -58,14 +58,16 @@ runs and asks subagents to propose playbook changes in pull requests.
 
 Use the optional `project_manager/project_manager.yaml` and `project_manager/instructions.md` files to configure the manager
 and append repository instructions. Use `project_playbooks_manager:` in new YAML. Existing `project_manager:`
-blocks work with the same options. Projects without configuration use the built-in defaults.
+blocks work with the same options. Projects without configuration use the built-in defaults. With no configured provider, model or tier,
+the manager prefers the built-in Claude default when usable; otherwise it uses the default selectable model of an available provider, in foreground
+and background workspaces alike.
 
 A Project Playbooks Manager may also live in `profiles/<id>/project_manager/`. Only active profiles participate; the first
 alphabetically wins, ahead of the top-level folder, with warnings for ignored folders. Use
 `project_playbooks_manager: { tier: worker, subagents: { tier: worker } }` to resolve targets from the containing
 repository/profile's `defaults/main.yaml`. Multi-entry tiers cannot have inline agent overrides.
-Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets at
-the configured provider usage threshold and, on quota failure, moves through its tier followed by
+Profile `agent_rules` apply to the Project Playbooks Manager and its subagent briefs. The Project Playbooks Manager skips targets whose provider the daemon cannot use
+(disabled or unavailable), targets at the configured provider usage threshold and, on quota failure, moves through its tier followed by
 `providers.fallback`, preserving its saved ledger and archiving the old agent first. Exhaustion is
 remembered for `providers.exhausted_for` until plugin reload. Restarts and compaction replacements
 use the same selection. When every target is exhausted, the failed agent remains visible without
@@ -77,7 +79,7 @@ not automatically replace those subagents.
 project_playbooks_manager:
   model: claude-opus-5-5        # provider, model, mode, thinking: as an agent block
   watch: [gate.escalated, run.failed, run.manager_lost, step.waiting_manager_stuck, manager.question_pending, run.held, run.released]   # event types or globs, for this project's runs
-  subagents: { provider: claude, model: claude-sonnet-5-5, mode: acceptEdits, archive_workspace: true, archive_after: 10m }   # what it creates for jobs (default claude / claude-sonnet-5-5; mode defaults to its own); archive_* : the hidden workspace of a finished subagent is archived after the grace period (default true / 10m)
+  subagents: { provider: claude, model: claude-sonnet-5-5, mode: acceptEdits, archive_workspace: true, archive_after: 10m }   # what it creates for jobs (default claude / claude-sonnet-5-5 on Claude, otherwise the manager's target; mode defaults to its own); archive_* : the hidden workspace of a finished subagent is archived after the grace period (default true / 10m)
   session: { compact_above_tokens: 300000, hard_limit_tokens: 450000 }   # compact its conversation (same agent) past the first; replace it by a new agent only when compaction fails or it stays above the second (defaults 300000 and 1.5x; restart_above_tokens is the old name of the first)
   runs: { max_concurrent: 5, confirm_bulk: true }   # rules for the runs it starts; max_concurrent unset means unlimited, confirm_bulk defaults to false
 ```

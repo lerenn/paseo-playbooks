@@ -1345,7 +1345,7 @@ const ProjectManagerBlock = z
     thinking: z.string().optional(),
     /** Event types (or globs such as `gate.*`) it is subscribed to, for this project's runs. */
     watch: z.array(z.string().min(1)).min(1).optional(),
-    /** Provider and model of the subagents the ProjectPlaybooksManager creates (default: claude / claude-sonnet-5-5). */
+    /** Provider and model of the subagents the ProjectPlaybooksManager creates (default: claude / claude-sonnet-5-5 on Claude, otherwise the manager's target). */
     subagents: z
       .object({
         /** A tier of the profile's `defaults/main.yaml`; the subagents start on its first available target and move down its chain. */
