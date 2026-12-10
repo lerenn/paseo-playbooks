@@ -138,6 +138,26 @@ describe("archiving the workspace of a ProjectPlaybooksManager subagent", () => 
     expect(ctx.archivedWorkspaces).toEqual(["wt-1"]);
   });
 
+  it("sends no notice and schedules no archive for a flowly=summarizer subagent", async () => {
+    const ctx = await setup({ afterMs: 10 });
+    ctx.agents["sub-1"] = { ...ctx.idle("wt-1", "agent-1"), labels: { flowly: "summarizer" } } as never;
+    await ctx.finish();
+    ctx.agents["agent-1"]!.status = "running";
+    await ctx.finish();
+    ctx.agents["agent-1"]!.status = "idle";
+    await ctx.runtime.onTurnEnded("agent-1", "completed");
+    await sleep(80);
+    expect(ctx.sent).toEqual([]);
+    expect(ctx.archivedWorkspaces).toEqual([]);
+  });
+
+  it("still skips a flowly=summarizer subagent deleted before its turn-ended hook ran", async () => {
+    const ctx = await setup({ afterMs: 10 });
+    ctx.runtime.noteAgentLabels("sub-gone", { flowly: "summarizer" });
+    await ctx.runtime.onTurnEnded("sub-gone", "completed", "agent-1");
+    expect(ctx.sent).toEqual([]);
+  });
+
   it("uses the grace period of project_manager.subagents.archive_after", async () => {
     const ctx = await setup({ projectManagerYaml: "project_manager:\n  subagents: { archive_after: 1h }\n", afterMs: 10 });
     await ctx.finish();
