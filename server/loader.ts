@@ -176,6 +176,10 @@ const RawRoleStepSchema = z
     archive_agents: z.boolean().optional(),
     agent: RawAgentSchema.optional(),
     route: StepRouteSchema.optional(),
+    reentry: z.object({
+      /** Resume this step's previous idle agent on a loopback or gate-answer re-entry. */
+      reuse_agent: z.boolean(),
+    }).strict().optional(),
     pacing: RawPacingSchema.optional(),
     /** How the step's reported outcome is applied. */
     completion: z
@@ -393,6 +397,8 @@ const RawStepSchema = z.object({
     role: kindBlock(RawRoleStepSchema).optional(),
     pacing: z.unknown().refine((value) => value === undefined, "step pacing belongs under role.pacing").optional(),
     route: z.unknown().refine((value) => value === undefined, "step route belongs under role.route").optional(),
+    reentry: z.unknown().refine((value) => value === undefined, "agent re-entry belongs under role.reentry").optional(),
+    reuse_agent: z.unknown().refine((value) => value === undefined, "reuse_agent belongs under role.reentry").optional(),
     gate: kindBlock(RawGateStepSchema).optional(),
     playbook: kindBlock(RawPlaybookStepSchema).optional(),
     script: kindBlock(RawScriptStepSchema).optional(),
@@ -2625,6 +2631,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (autoStartResolved === false) step.autoStart = false;
     const notify = rawStep.manage?.notify ?? defaults.manage?.notify;
     if (notify === true && step.kind !== "gate") step.notify = true;
+    if (roleStep?.reentry?.reuse_agent) step.reuseAgentOnReentry = true;
     const archiveAgents = roleStep?.archive_agents ?? defaults.role?.archive_agents;
     if (archiveAgents !== undefined && !isGate && !isScript) step.archiveAgents = archiveAgents;
     steps.push(step);

@@ -587,7 +587,7 @@ export interface StartedStep {
 export function startAttempt(
   run: Run,
   stepId: string,
-  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean },
+  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean; reportToken?: string },
 ): StartedStep {
   assertLive(run, stepId);
   const step = stepDef(run, stepId);
@@ -611,6 +611,7 @@ export function startAttempt(
     brief: input.brief,
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, { value: formatValue(entry.value), source: entry.source }])),
     report: null,
+    ...(input.reportToken ? { reportToken: input.reportToken } : {}),
     lastMessage: null,
     outcome: null,
     turnEnd: null,
@@ -634,7 +635,6 @@ export function startAttempt(
     waiting: null,
     agents: [],
   };
-  state.nextRetry = null;
   const context = {
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, entry.value])),
     run: { id: run.id, status: run.status, failure: run.failure, jobs: jobsText(run) },
@@ -645,9 +645,16 @@ export function startAttempt(
   const sections: string[] = [];
   const rendered = renderTemplate(step.prompt, context).trim();
   if (rendered) sections.push(rendered);
-  if (Object.keys(values).length > 0 && !step.prompt.includes("{{")) {
+  const reentry = step.reuseAgentOnReentry && n > 1 && state.nextRetry !== null;
+  if (Object.keys(values).length > 0 && (reentry || !step.prompt.includes("{{"))) {
     sections.push(["Inputs:", ...Object.entries(values).map(([name, entry]) => `- ${name}: ${formatValue(entry.value)}`)].join("\n"));
   }
+  if (reentry) {
+    const saved = state.attempts.findLast((prior) => prior.savedOutputs && Object.keys(prior.savedOutputs).length > 0)?.savedOutputs;
+    if (saved) sections.push(["Latest saved outputs for this step:", ...Object.entries(saved).map(([name, value]) => `- ${name}: ${formatValue(value)}`)].join("\n"));
+  }
+  if (input.reportToken) sections.push(`This is attempt ${n}. Include attemptToken="${input.reportToken}" when you call report_step_result for this attempt.`);
+  state.nextRetry = null;
   if (state.feedback) sections.push(`Feedback to address (from the previous round):\n${state.feedback}`);
   if (input.brief.trim()) sections.push(`Brief from the Playbook Manager:\n${input.brief.trim()}`);
   state.attempts.push(attempt);
@@ -681,6 +688,7 @@ export function failOverAttempt(run: Run, stepId: string, input: { target: strin
 
 /** Records the agent an attempt now runs on (its first one, or one replacing the previous agent). */
 export function setAttemptAgent(attempt: Attempt, agent: AttemptAgent): void {
+  if (attempt.agentId !== agent.agentId) delete attempt.reentryContext;
   attempt.agentId = agent.agentId;
   attempt.target = agent.target;
   attempt.agents.push(agent);
@@ -814,10 +822,18 @@ export function recordReport(
   agentId: string,
   report: { outcome: string; summary: string; outputs: Record<string, unknown> },
   now: string,
+  attemptToken?: string,
 ): { stepId: string } {
   const found = findAttemptByAgent(run, agentId);
   if (!found) throw new EngineError("this agent is not the current attempt of any step");
   const { stepId, attempt } = found;
+  if (attempt.reportToken) {
+    if (attempt.reportToken !== attemptToken) {
+      throw new EngineError("report refused: use the attemptToken from your current attempt's instructions");
+    }
+    const status = runStep(run, stepId).status;
+    if (status !== "running" && status !== "reported") throw new EngineError("this attempt is no longer accepting reports");
+  }
   assertLive(run, stepId);
   const step = stepDef(run, stepId);
   if (attempt.endedAt !== null && attempt.report !== null) throw new EngineError("this attempt already reported");
@@ -1071,13 +1087,13 @@ function setCompleted(run: Run, stepId: string, now: string, fx: Effects): void 
   state.status = "completed";
   state.completedSeq = run.seq + 1;
   log(run, now, "step_completed", stepId, state.attempts.at(-1)?.outcome ?? "approved");
-  archiveDone(run, stepId, fx);
+  if (!stepDef(run, stepId).reuseAgentOnReentry) archiveDone(run, stepId, fx);
 }
 
 /** A completed step's agents are no longer needed. */
 function archiveDone(run: Run, stepId: string, fx: Effects): void {
   if (stepDef(run, stepId).archiveAgents === false) return;
-  fx.archiveAgents.push(...run.steps[stepId]!.attempts.map((attempt) => attempt.agentId).filter((agentId) => !isAgentlessAttempt(agentId)));
+  fx.archiveAgents.push(...new Set(run.steps[stepId]!.attempts.map((attempt) => attempt.agentId).filter((agentId) => !isAgentlessAttempt(agentId))));
 }
 
 /**
@@ -1087,7 +1103,7 @@ function archiveDone(run: Run, stepId: string, fx: Effects): void {
  */
 function archiveEnded(run: Run, stepIds: readonly string[], fx: Effects): void {
   for (const stepId of stepIds) {
-    if (run.steps[stepId]!.status !== "completed") archiveDone(run, stepId, fx);
+    if (run.steps[stepId]!.status !== "completed" || stepDef(run, stepId).reuseAgentOnReentry) archiveDone(run, stepId, fx);
   }
 }
 
@@ -1125,7 +1141,7 @@ function endFrom(run: Run, stepId: string, outcome: string | undefined, now: str
   const prefix = scopeOf(run, step, stepId);
   if (prefix === null) {
     run.steps[stepId]!.status = "completed";
-    archiveDone(run, stepId, fx);
+    if (!step.reuseAgentOnReentry) archiveDone(run, stepId, fx);
     if (outcome) log(run, now, "run_outcome", stepId, outcome);
     endFlow(run, step, "completed", "", now, fx);
     return;
@@ -1228,6 +1244,7 @@ function performGoto(run: Run, source: string, target: string, feedback: string,
     state.branch = null;
     state.completedSeq = null;
     state.loop += 1;
+    if (stepDef(run, stepId).reuseAgentOnReentry) state.nextRetry = null;
     state.waitUntil = null;
   }
   // The target is held back until the delay is over (refreshReady); the plugin releases it then.
@@ -1346,6 +1363,9 @@ export function completeStep(
       if (!checked.ok) throw new EngineError(`cannot complete "${stepId}": ${checked.errors.join("; ")}`);
       state.outputs = checked.outputs;
     }
+  }
+  if (step.reuseAgentOnReentry && (transition.kind === "complete" || transition.kind === "end" || transition.kind === "goto")) {
+    attempt.savedOutputs = state.outputs;
   }
   if (state.status === "running") {
     fx.cancelAgents.push(attempt.agentId);
@@ -1659,7 +1679,10 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
     const state = run.steps[gate.stepId]!;
     if (outputs) state.outputs = outputs;
     const attempt = state.attempts.at(-1);
-    if (attempt) attempt.outcome = picked.outcome;
+    if (attempt) {
+      attempt.outcome = picked.outcome;
+      if (step.reuseAgentOnReentry && outputs) attempt.savedOutputs = outputs;
+    }
     log(run, decision.now, "step_outcome", gate.stepId, `${picked.outcome} (${gate.id}: ${choice.id})`);
     fx.notes.push(`Gate ${gate.id}: the human chose "${choice.id}", so "${gate.stepId}" ends with "${picked.outcome}" without running again.`);
     followOutcome(run, step, picked.outcome, state.summary ?? "", decision.now, fx);

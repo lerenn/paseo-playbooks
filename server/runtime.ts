@@ -2,7 +2,7 @@ import { workspaceExecutions, type WorkspaceExecution } from "./workspace-execut
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { scriptLaunch } from "./script-launch";
 import { runInWorkspace, workspaceScriptFile } from "./workspace-exec";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -1047,7 +1047,9 @@ export class Runtime {
   /** Asks a step agent whose turn a daemon restart cut to carry on. Returns false if it could not be sent. */
   private async resumeStep(runId: string, stepId: string, agentId: string): Promise<boolean> {
     try {
-      await this.api().agents.ref(agentId).send(resumeAfterRestart(stepId));
+      const attempt = this.store.get(runId)?.steps[stepId]?.attempts.at(-1);
+      const message = resumeAfterRestart(stepId);
+      await this.api().agents.ref(agentId).send(attempt?.reportToken ? `${message}\n\n${attempt.prompt}` : message);
     } catch (error) {
       console.error(`[playbooks] could not resume step "${stepId}" of ${runId}:`, errorText(error));
       return false;
@@ -5294,18 +5296,21 @@ export class Runtime {
     const config = fallback
       ? this.configForStepTarget(step.id, fallback, tools)
       : await this.stepAgentConfig(run, step, tools, chosen ? await this.checkModel(chosen) : undefined, skips);
-    if (run.worktree && (run.worktree.state !== "active" || !existsSync(run.worktree.path))) {
+    const restoredWorktree = Boolean(run.worktree && (run.worktree.state !== "active" || !existsSync(run.worktree.path)));
+    if (restoredWorktree) {
       // An after-task or a late step of an ended run: its worktree was deleted or kept; work needs it back.
       const worktree = await this.ensureWorktree(run, run.workspaceDir);
       await this.store.mutate(run.id, (current) => void (current.worktree = worktree));
       run = this.store.get(run.id)!;
     }
     const snapshot = role.readonly ? await checkoutSnapshot(engine.workDir(run)) : null;
-    // The read was retried; if it still failed the guard is not armed for this attempt (recorded in the history).
     const guardUnarmed = role.readonly && snapshot === null;
-    const attemptNo = run.steps[stepId]!.attempts.length + 1;
-    const previous = run.steps[stepId]!.attempts.at(-1);
-    const agent = await this.api()
+    const state = run.steps[stepId]!;
+    const attemptNo = state.attempts.length + 1;
+    const previous = state.attempts.at(-1);
+    const reentry = step.reuseAgentOnReentry && previous && state.nextRetry !== null;
+    const reentryContext = step.reuseAgentOnReentry ? await this.stepReentryContext(run, config) : undefined;
+    const createAgent = () => this.api()
       .workspaces.ref(run.workspaceId)
       .agents.create({
         config: withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
@@ -5318,24 +5323,57 @@ export class Runtime {
         }
         throw error;
       });
+    const resumeRef = reentry ? this.api().agents.ref(previous.agentId) : null;
+    let fallbackReason: string | null = null;
+    if (resumeRef && previous) {
+      if (previous.turnEnd !== "completed" || previous.infraFailure) {
+        fallbackReason = "the previous turn did not finish normally";
+      } else if (restoredWorktree || !reentryContext || previous.reentryContext !== reentryContext || previous.target !== config.provider) {
+        fallbackReason = "the workspace, worktree or agent configuration could not be matched";
+      } else {
+        const prior = (await resumeRef.refresh().catch(() => null))?.agent;
+        if (!prior || prior.archivedAt || prior.status !== "idle" || prior.activeTurn || prior.pendingPermissions?.length || prior.backgroundWork?.count) {
+          fallbackReason = "the previous session is unavailable or busy";
+        } else if (prior.workspaceId !== run.workspaceId
+          || prior.labels?.[RUN_LABEL] !== run.id || prior.labels?.[STEP_LABEL] !== stepId
+          || `${prior.provider}/${prior.model}` !== config.provider
+          || (config.modeId !== undefined && prior.currentModeId !== config.modeId)
+          || (config.thinkingOptionId !== undefined && prior.thinkingOptionId !== config.thinkingOptionId)) {
+          fallbackReason = "the previous session's ownership or configuration changed";
+        }
+      }
+    }
+    const reused = resumeRef !== null && fallbackReason === null;
+    let agent = reused ? resumeRef : await createAgent();
     let started: ReturnType<typeof engine.startAttempt>;
+    const why = fallback ? "pace_fallback" : chosen ? "model" : "chain";
     try {
       started = await this.store.mutate(run.id, (current) => {
-        const begun = engine.startAttempt(current, stepId, { agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot, guardUnarmed });
+        if (current.workspaceId !== run.workspaceId || current.managerAgentId !== run.managerAgentId
+          || engine.workDir(current) !== engine.workDir(run)
+          || current.steps[stepId]!.attempts.length + 1 !== attemptNo
+          || current.steps[stepId]!.loop !== state.loop) {
+          throw new UserError(`step "${stepId}" changed while its agent was starting`);
+        }
+        const begun = engine.startAttempt(current, stepId, {
+          agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot, guardUnarmed,
+          reportToken: step.reuseAgentOnReentry ? randomBytes(16).toString("hex") : undefined,
+        });
         current.held = (current.held ?? []).filter((id) => id !== stepId);
         const attempt = begun.attempt;
-        attempt.target = config.provider ?? "";
-        attempt.agents.push({ agentId: agent.id, target: attempt.target, at: attempt.startedAt, why: fallback ? "pace_fallback" : chosen ? "model" : "chain" });
+        attempt.target = config.provider;
+        if (reentryContext) attempt.reentryContext = reentryContext;
+        attempt.agents.push({ agentId: agent.id, target: attempt.target, at: attempt.startedAt, why: reused ? "reentry" : why });
         current.steps[stepId]!.nextModel = null;
         if (fallback) {
           const note = `Started on ${attempt.target} after ${fallback.reason}`;
           engine.noteEvent(current, "provider_pace_fallback", stepId, note, attempt.startedAt);
         }
+        if (fallbackReason) engine.noteEvent(current, "step_reentry_fallback", stepId, `attempt ${attemptNo}: ${fallbackReason}`, attempt.startedAt);
         return begun;
       });
     } catch (error) {
-      // The step was started by someone else meanwhile: this agent has no step.
-      await this.archiveStepAgent(agent.id).catch(() => undefined);
+      if (!reused) await this.archiveStepAgent(agent.id).catch(() => undefined);
       throw error;
     }
     if (fallback) {
@@ -5343,11 +5381,68 @@ export class Runtime {
       this.refreshAdmittedNeeds();
     }
     this.clearSandboxHandoffRetry(`${run.id}/${stepId}`);
-    await agent.send(withPreamble(started.prompt, run));
+    const prompt = withPreamble(started.prompt, run);
+    if (reused) {
+      // A transport error may arrive after acceptance. Replace the session only while the
+      // attempt still belongs to it and has no report.
+      const refused = await agent.send(prompt).then(() => null, (error: unknown) => errorText(error));
+      if (refused === null) {
+        await this.store.mutate(run.id, (current) => engine.noteEvent(current, "step_reentry_resumed", stepId, `attempt ${attemptNo}, agent ${agent.id}`, nowIso()));
+      } else {
+        const oldId = agent.id;
+        const awaitingReport = (current: Run) => {
+          const state = current.steps[stepId]!;
+          const attempt = state.attempts.at(-1);
+          return state.status === "running" && attempt?.n === attemptNo && attempt.agentId === oldId && !attempt.report ? attempt : null;
+        };
+        const shouldReplace = await this.store.mutate(run.id, (current) => {
+          if (!awaitingReport(current)) return false;
+          engine.noteEvent(current, "step_reentry_fallback", stepId, `the previous session rejected the prompt: ${refused.slice(0, 200)}`, nowIso());
+          return true;
+        });
+        if (shouldReplace) {
+          const fresh = await createAgent().catch(async (error: unknown) => {
+            await this.onStepTurnEnded(run.id, oldId, "lost");
+            throw error;
+          });
+          const replaced = await this.store.mutate(run.id, (current) => {
+            const attempt = awaitingReport(current);
+            if (!attempt) return false;
+            attempt.agentId = fresh.id;
+            attempt.agents.push({ agentId: fresh.id, target: config.provider, at: nowIso(), why });
+            return true;
+          });
+          if (replaced) {
+            agent = fresh;
+            if (step.archiveAgents !== false) await this.archiveStepAgent(oldId);
+            await agent.send(prompt).catch(async (error: unknown) => {
+              await this.onStepTurnEnded(run.id, fresh.id, "lost");
+              throw error;
+            });
+          } else {
+            await this.archiveStepAgent(fresh.id);
+          }
+        }
+      }
+    } else {
+      await agent.send(prompt);
+    }
     this.armTimeout(this.store.get(run.id)!, stepId);
-    // The previous attempt's agent is done: the step's history keeps its outcome.
-    if (previous && step.archiveAgents !== false) await this.archiveStepAgent(previous.agentId);
-    return { agentId: agent.id, attempt: started.attempt.n, target: config.provider ?? "", ...(skips.length > 0 ? { skipped: skips } : {}) };
+    if (!reused && previous && step.archiveAgents !== false) await this.archiveStepAgent(previous.agentId);
+    return { agentId: agent.id, attempt: started.attempt.n, target: config.provider, ...(skips.length > 0 ? { skipped: skips } : {}) };
+  }
+
+  private async stepReentryContext(run: Run, config: AgentConfig): Promise<string | undefined> {
+    // Read the workspace's current execution binding, without the workspace list cache.
+    const workspace = await this.api().workspaces.ref(run.workspaceId).refresh().catch(() => null);
+    if (!workspace || workspace.id !== run.workspaceId) return undefined;
+    const checkout = run.worktree ? await stat(run.worktree.path).catch(() => null) : null;
+    if (run.worktree && !checkout) return undefined;
+    const metadata = Object.fromEntries(Object.entries(workspace.metadata ?? {}).filter(([key]) => !key.startsWith("playbooks.")));
+    return createHash("sha256").update(canonicalJson([
+      run.workspaceId, workspace.projectId, workspace.workspaceDirectory, run.managerAgentId,
+      run.workspaceDir, engine.workDir(run), run.worktree?.baseSha, checkout?.dev, checkout?.ino, metadata, config,
+    ])).digest("hex");
   }
 
   /** The targets of a step's chain (primary first) with their resolved provider and model. */
@@ -6672,15 +6767,16 @@ export class Runtime {
     return found ? engine.stepDef(found.run, found.stepId).outcomes : [];
   }
 
-  async report(agentId: string, report: { outcome: string; summary: string; outputs: Record<string, unknown> }, repairNote: string | null = null): Promise<string> {
+  async report(agentId: string, report: { outcome: string; summary: string; outputs: Record<string, unknown> }, repairNote: string | null = null, attemptToken?: string): Promise<string> {
     const found = this.stepRunOf(agentId);
     if (!found) throw new UserError("you are not the current attempt of any playbook step");
     this.checkReportedOutcomes(found.run, found.stepId, report.outputs);
-    await this.store.mutate(found.run.id, (current) => {
-      engine.recordReport(current, agentId, report, nowIso());
+    const attemptNo = await this.store.mutate(found.run.id, (current) => {
+      engine.recordReport(current, agentId, report, nowIso(), attemptToken);
       if (repairNote) engine.noteEvent(current, "report_repaired", found.stepId, repairNote, nowIso());
+      return engine.currentAttempt(current, found.stepId)!.n;
     });
-    await this.onLateReport(found.run.id, found.stepId, agentId);
+    await this.onLateReport(found.run.id, found.stepId, agentId, attemptNo);
     return found.stepId;
   }
 
@@ -6756,10 +6852,10 @@ export class Runtime {
    * turn waiting, then a background task woke it). Its next turn end is ignored as the step is no
    * longer running, so the manager is woken here, as if the turn had ended with the report.
    */
-  private async onLateReport(runId: string, stepId: string, agentId: string): Promise<void> {
+  private async onLateReport(runId: string, stepId: string, agentId: string, attemptNo: number): Promise<void> {
     const run = this.store.get(runId)!;
     const attempt = run.steps[stepId]!.attempts.at(-1)!;
-    if (run.steps[stepId]!.status !== "reported" || attempt.agentId !== agentId || !attempt.report) return;
+    if (run.steps[stepId]!.status !== "reported" || attempt.n !== attemptNo || attempt.agentId !== agentId || !attempt.report) return;
     if (isManagerless(run)) {
       const found = await this.checkoutViolation(run, attempt);
       if (found) await this.store.mutate(runId, (current) => engine.markReadonlyViolation(current, stepId, found.detail, nowIso(), found.kind));
@@ -6845,6 +6941,7 @@ export class Runtime {
     }
     const violation = await this.checkoutViolation(run, found.attempt);
     const ended = await this.store.mutate(runId, (current) => {
+      if (engine.currentAttempt(current, found.stepId)?.n !== found.attempt.n) return null;
       const result = engine.endTurn(current, agentId, { turnEnd, lastMessage, now: nowIso() });
       if (result && violation) engine.markReadonlyViolation(current, result.stepId, violation.detail, nowIso(), violation.kind);
       return result;
@@ -7072,6 +7169,8 @@ export class Runtime {
 
   /** Lifecycle hook: any agent's turn ended. */
   async onTurnEnded(agentId: string, outcome: "completed" | "failed" | "canceled", parentAgentId: string | null = null): Promise<void> {
+    const initialStep = this.stepRunOf(agentId);
+    const initialAttempt = initialStep?.run.steps[initialStep.stepId]?.attempts.at(-1)?.n;
     // First, while the agent is idle: what follows may send it a new turn.
     await this.sessions.reloadIfStale(this.api(), agentId, { known: this.isRunAgent(agentId) });
     await this.recordUsage(agentId);
@@ -7079,7 +7178,10 @@ export class Runtime {
     const decider = this.deciderOf(agentId);
     if (decider) return this.onDeciderTurnEnded(decider.run.id, decider.gate.id, agentId, outcome);
     const step = this.stepRunOf(agentId);
-    if (step) await this.onStepTurnEnded(step.run.id, agentId, outcome);
+    if (step && (!engine.stepDef(step.run, step.stepId).reuseAgentOnReentry
+      || (initialStep?.run.id === step.run.id && initialStep.stepId === step.stepId && initialAttempt === step.run.steps[step.stepId]!.attempts.at(-1)?.n))) {
+      await this.onStepTurnEnded(step.run.id, agentId, outcome);
+    }
     const handoff = this.pendingHandoffs.get(agentId);
     if (handoff) {
       this.pendingHandoffs.delete(agentId);
@@ -7281,7 +7383,7 @@ export class Runtime {
     // Waiting on other PRs or runs is not the step taking long: no timer while it waits, and the waits that are over push the deadline back.
     if (attempt.dependencyWait) return;
     const due = Date.parse(attempt.reopenedAt ?? attempt.startedAt) + timeoutMs + attemptWaitedMs(attempt) - Date.now();
-    const timer = setTimeout(() => void this.onTimeout(run.id, stepId, attempt.agentId, timeoutMs), Math.max(0, due));
+    const timer = setTimeout(() => void this.onTimeout(run.id, stepId, attempt.agentId, timeoutMs, attempt.n), Math.max(0, due));
     (timer as unknown as { unref?: () => void }).unref?.();
     this.timers.set(attempt.agentId, timer);
   }
@@ -7343,7 +7445,7 @@ export class Runtime {
     const leftMin = deadline !== null && deadline - now <= timeoutLead(timeoutMs!) ? Math.max(1, Math.round((deadline - now) / 60_000)) : null;
     const marked = await this.store.mutate(runId, (current) => {
       const last = current.steps[stepId]!.attempts.at(-1)!;
-      if (last.agentId !== agentId || last.silenceReminded || current.steps[stepId]!.status !== "running") return false;
+      if (last.n !== attempt.n || last.agentId !== agentId || last.silenceReminded || current.steps[stepId]!.status !== "running") return false;
       last.silenceReminded = true;
       return true;
     });
@@ -7361,11 +7463,11 @@ export class Runtime {
     await this.deliver(runId);
   }
 
-  private async onTimeout(runId: string, stepId: string, agentId: string, timeoutMs: number): Promise<void> {
-    this.timers.delete(agentId);
+  private async onTimeout(runId: string, stepId: string, agentId: string, timeoutMs: number, attemptNo?: number): Promise<void> {
     const run = this.store.get(runId);
     const attempt = run?.steps[stepId]?.attempts.at(-1);
-    if (!run || attempt?.agentId !== agentId || run.steps[stepId]!.status !== "running") return;
+    if (!run || attempt?.agentId !== agentId || run.steps[stepId]!.status !== "running" || (attemptNo !== undefined && attempt.n !== attemptNo)) return;
+    this.timers.delete(agentId);
     // In a dependency wait: not timed out (the wait's end arms the timeout again, later by what was waited).
     if (attempt.dependencyWait) return;
     if (isHandoffAttempt(agentId)) {
@@ -7385,11 +7487,13 @@ export class Runtime {
       await this.finishScript(runId, stepId, agentId, { outcome: "failure", summary: `timed out after ${Math.round(timeoutMs / 60000)} min (${checks} check(s))${lastLine ? `; last output: ${lastLine.slice(0, 300)}` : ""}`, outputs: {} }, "timeout");
       return;
     }
-    await this.store.mutate(runId, (current) => {
+    const timedOut = await this.store.mutate(runId, (current) => {
       const last = current.steps[stepId]!.attempts.at(-1)!;
-      last.report ??= { outcome: "failure", summary: `timed out after ${Math.round(timeoutMs / 60000)} min`, outputs: {} };
-      if (last.report.outcome !== "failure") last.report = { outcome: "failure", summary: `timed out after ${Math.round(timeoutMs / 60000)} min`, outputs: {} };
+      if (last.n !== attempt.n || last.agentId !== agentId || current.steps[stepId]!.status !== "running") return false;
+      if (last.report?.outcome !== "failure") last.report = { outcome: "failure", summary: `timed out after ${Math.round(timeoutMs / 60000)} min`, outputs: {} };
+      return true;
     });
+    if (!timedOut) return;
     await this.onStepTurnEnded(runId, agentId, "timeout");
     await this.api().agents.ref(agentId).reload().catch(() => undefined);
   }
