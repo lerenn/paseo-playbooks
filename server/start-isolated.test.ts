@@ -230,7 +230,7 @@ describe("start_playbook right after another start with the same inputs", () => 
       engine.startAttempt(current, "a", { agentId: "step-agent", brief: "", now, readonlySnapshot: null });
       engine.completeStep(current, "a", { outcome: "success", summary: "Filed both issues", now });
     });
-    await runtime.tick();
+    await runtime.onTurnEnded("hub", "completed");
     await runtime.archivesSettled();
     expect(archived).toEqual(["new-1"]);
     expect(store.get(runId)?.workspaceArchive).toBe("done");
