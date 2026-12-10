@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by 2026-12-10-default-agent-reuse.md
 
 ## Context
 

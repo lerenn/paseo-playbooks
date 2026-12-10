@@ -645,7 +645,7 @@ export function startAttempt(
   const sections: string[] = [];
   const rendered = renderTemplate(step.prompt, context).trim();
   if (rendered) sections.push(rendered);
-  const reentry = step.reuseAgentOnReentry && n > 1 && state.nextRetry !== null;
+  const reentry = step.reuseAgentOnReentry && n > 1;
   if (Object.keys(values).length > 0 && (reentry || !step.prompt.includes("{{"))) {
     sections.push(["Inputs:", ...Object.entries(values).map(([name, entry]) => `- ${name}: ${formatValue(entry.value)}`)].join("\n"));
   }

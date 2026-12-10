@@ -35,7 +35,7 @@ inputs:
 
 steps:
   - id: implement
-    role: { name: implementer, reentry: { reuse_agent: true }, prompt: "Implement {{ inputs.request }}." }
+    role: { name: implementer, prompt: "Implement {{ inputs.request }}." }
     inputs: [request]
 
   - id: review
@@ -65,7 +65,7 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 - **Step:** a role agent, a script, a gate, or a nested playbook.
 - Use `role.route` to select a step's provider, model and optional thinking setting from its declared inputs, including outputs wired from a prior step.
 - **Outcome:** a declared result that routes to a permitted step. Loops are bounded.
-- Set `role.reentry: { reuse_agent: true }` on a step to resume its own idle session when a loop or gate sends work back to it. Each visit has a new attempt. If the session is unavailable or its execution context changed, the step starts a fresh agent with its saved outputs and the new feedback.
+- Each agent step resumes its own idle session on subsequent attempts within a run. Set `role.reentry: { reuse_agent: false }` to start a fresh agent each time. Each visit has a new attempt. If the session is unavailable or its execution context changed, the step starts a fresh agent with its saved outputs and the new feedback.
 - **Gate:** an explicit decision point; a person decides it in the panel or in chat.
 - **Run:** durable state, history, outputs, workspaces and recovery data; a failed step can be restarted without replaying the rest.
 - **Project Playbooks Manager** opens a project’s coordinator conversation from the Playbooks screen. It watches runs and proposes workflow changes in pull requests. Configure it with `project_playbooks_manager:` in `project_manager/project_manager.yaml`. Existing `project_manager:` blocks still work.

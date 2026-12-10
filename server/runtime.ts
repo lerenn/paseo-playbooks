@@ -5308,7 +5308,7 @@ export class Runtime {
     const state = run.steps[stepId]!;
     const attemptNo = state.attempts.length + 1;
     const previous = state.attempts.at(-1);
-    const reentry = step.reuseAgentOnReentry && previous && state.nextRetry !== null;
+    const reentry = step.reuseAgentOnReentry && previous;
     const reentryContext = step.reuseAgentOnReentry ? await this.stepReentryContext(run, config) : undefined;
     const createAgent = () => this.api()
       .workspaces.ref(run.workspaceId)
@@ -5357,7 +5357,7 @@ export class Runtime {
         }
         const begun = engine.startAttempt(current, stepId, {
           agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot, guardUnarmed,
-          reportToken: step.reuseAgentOnReentry ? randomBytes(16).toString("hex") : undefined,
+          reportToken: reused ? randomBytes(16).toString("hex") : undefined,
         });
         current.held = (current.held ?? []).filter((id) => id !== stepId);
         const attempt = begun.attempt;
@@ -5434,7 +5434,7 @@ export class Runtime {
 
   private async stepReentryContext(run: Run, config: AgentConfig): Promise<string | undefined> {
     // Read the workspace's current execution binding, without the workspace list cache.
-    const workspace = await this.api().workspaces.ref(run.workspaceId).refresh().catch(() => null);
+    const workspace = await Promise.resolve().then(() => this.api().workspaces.ref(run.workspaceId).refresh()).catch(() => null);
     if (!workspace || workspace.id !== run.workspaceId) return undefined;
     const checkout = run.worktree ? await stat(run.worktree.path).catch(() => null) : null;
     if (run.worktree && !checkout) return undefined;

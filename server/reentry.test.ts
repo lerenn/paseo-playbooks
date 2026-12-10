@@ -17,7 +17,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function setup({ reuse = true, gate = false } = {}) {
+async function setup({ reuse, reuseReviewer = false, gate = false } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "reentry-"));
   dirs.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -31,14 +31,15 @@ steps:
     role:
       name: implementer
       prompt: "Plan the change for {{ inputs.request }}."
-      ${reuse ? "reentry: { reuse_agent: true }" : ""}
+      ${reuse === undefined ? "" : `reentry: { reuse_agent: ${reuse} }`}
+    retries: 1
     inputs: [request]
     outputs:
       plan: { type: string }
   - id: review
     needs: [draft]
 ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approve }, changes: { label: Changes, comment: required } } }`
-    : `    role: { name: reviewer }
+    : `    role: { name: reviewer${reuseReviewer ? "" : ", reentry: { reuse_agent: false }"} }
     outcomes: [approved, changes]`}
     on:
       changes: { goto: draft }
@@ -109,12 +110,11 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
 }
 
 describe("agent step re-entry", () => {
-  it("reuses the author on a reviewer loopback with a new and independently reported attempt", async () => {
-    const run = await setup();
+  it.each([false, true])("reuses the author on a reviewer loopback (reviewer reuse: %s)", async (reuseReviewer) => {
+    const run = await setup({ reuseReviewer });
     const author = (await run.start("draft")).agentId;
-    const token = run.draft().reportToken!;
-    expect(run.sent.get(author)![0]).toContain(token);
-    expect(await run.submit(author, token)).toMatchObject({ text: expect.stringContaining("recorded") });
+    expect(run.draft().reportToken).toBeUndefined();
+    expect(await run.submit(author)).toMatchObject({ text: expect.stringContaining("recorded") });
     await run.runtime.onTurnEnded(author, "completed");
     await run.runtime.completeStep(run.managerId, run.runId, "draft", { outcome: "success", outputs: { plan: "Saved plan" } });
     expect(run.archived).toEqual([]);
@@ -127,8 +127,8 @@ describe("agent step re-entry", () => {
     expect(run.sent.get(author)![1]).toContain("Saved plan");
     expect(run.sent.get(author)![1]).toContain("Add a rollback test");
     expect(run.draft()).toMatchObject({ n: 2, endedAt: null, report: null, turnEnd: null });
-    expect(run.draft().reportToken).not.toBe(token);
-    expect(await run.submit(author, token)).toMatchObject({ isError: true });
+    expect(run.sent.get(author)![1]).toContain(run.draft().reportToken!);
+    expect(await run.submit(author, "stale-token")).toMatchObject({ isError: true });
     expect(await run.submit(author)).toMatchObject({ isError: true });
     expect(run.draft().report).toBeNull();
 
@@ -137,13 +137,29 @@ describe("agent step re-entry", () => {
       { n: 1, endedAt: expect.any(String), report: { outputs: { plan: "Original plan" } }, savedOutputs: { plan: "Saved plan" } },
       { n: 2, endedAt: expect.any(String), report: { outputs: { plan: "Revised plan" } } },
     ]);
-    const nextReviewer = (await run.start("review")).agentId;
+    const { agentId: nextReviewer, attempt } = await run.start("review");
+    expect(attempt).toBe(2);
     expect(nextReviewer).not.toBe(author);
-    expect(nextReviewer).not.toBe(reviewer);
+    if (reuseReviewer) {
+      expect(nextReviewer).toBe(reviewer);
+      expect(run.getRun().history).toContainEqual(expect.objectContaining({ type: "step_reentry_resumed", stepId: "review" }));
+    } else {
+      expect(nextReviewer).not.toBe(reviewer);
+    }
     await run.finish("review", nextReviewer, "approved", "Accepted");
     expect(run.getRun().status).toBe("completed");
     expect(run.archived.filter((id) => id === author)).toHaveLength(1);
     expect(run.getRun().history).toContainEqual(expect.objectContaining({ type: "step_reentry_resumed", stepId: "draft" }));
+  });
+
+  it("resumes the same session on a failure retry after a normal turn", async () => {
+    const run = await setup();
+    const author = (await run.start("draft")).agentId;
+    await run.finish("draft", author, "failure", "Retry needed");
+    expect(await run.start("draft")).toMatchObject({ agentId: author, attempt: 2 });
+    expect(run.draft().reportToken).toBeDefined();
+    expect(await run.submit(author)).toMatchObject({ isError: true });
+    expect(await run.submit(author, run.draft().reportToken)).toMatchObject({ text: expect.stringContaining("recorded") });
   });
 
   it("passes a gate answer back to the same author", async () => {
@@ -179,7 +195,7 @@ describe("agent step re-entry", () => {
     expect(run.getRun().history).toContainEqual(expect.objectContaining({ type: "step_reentry_fallback", stepId: "draft" }));
   });
 
-  it("keeps the existing archive, fresh start and report contract without the opt-in", async () => {
+  it("keeps the existing archive, fresh start and report contract with the explicit opt-out", async () => {
     const run = await setup({ reuse: false });
     const author = (await run.start("draft")).agentId;
     expect(run.draft().reportToken).toBeUndefined();

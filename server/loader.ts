@@ -177,7 +177,7 @@ const RawRoleStepSchema = z
     agent: RawAgentSchema.optional(),
     route: StepRouteSchema.optional(),
     reentry: z.object({
-      /** Resume this step's previous idle agent on a loopback or gate-answer re-entry. */
+      /** Reuse this step's previous idle agent on subsequent attempts. Defaults to true. */
       reuse_agent: z.boolean(),
     }).strict().optional(),
     pacing: RawPacingSchema.optional(),
@@ -2631,7 +2631,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (autoStartResolved === false) step.autoStart = false;
     const notify = rawStep.manage?.notify ?? defaults.manage?.notify;
     if (notify === true && step.kind !== "gate") step.notify = true;
-    if (roleStep?.reentry?.reuse_agent) step.reuseAgentOnReentry = true;
+    if (step.kind === "agent") step.reuseAgentOnReentry = roleStep?.reentry?.reuse_agent ?? true;
     const archiveAgents = roleStep?.archive_agents ?? defaults.role?.archive_agents;
     if (archiveAgents !== undefined && !isGate && !isScript) step.archiveAgents = archiveAgents;
     steps.push(step);

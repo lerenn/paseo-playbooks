@@ -28,13 +28,17 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
-  it("loads agent re-entry as a step opt-in", async () => {
+  it.each([
+    ["", true],
+    [", reentry: { reuse_agent: true }", true],
+    [", reentry: { reuse_agent: false }", false],
+  ])("loads agent reuse with role suffix %j", async (reentry, expected) => {
     const dir = await workspace({
-      "reentry.yaml": "steps: [{ id: draft, role: { name: implementer, reentry: { reuse_agent: true } } }]\n",
+      "reentry.yaml": `steps: [{ id: draft, role: { name: implementer${reentry} } }]\n`,
     });
     const [entry] = (await loadPlaybooks(dir)).entries;
     expect(entry!.errors).toEqual([]);
-    expect(entry!.playbook?.steps[0]?.reuseAgentOnReentry).toBe(true);
+    expect(entry!.playbook?.steps[0]?.reuseAgentOnReentry).toBe(expected);
   });
 
   it.each([
