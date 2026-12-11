@@ -364,18 +364,49 @@ interface Reservation {
 
 /** Kept of a script's output: the end of stdout and stderr, shown in the panel and to the manager. */
 const SCRIPT_OUTPUT_MAX = 4000;
+const SCRIPT_RESULT_MAX_BYTES = 64 * 1024;
+
+/** Keeps the final nonblank stdout line, even when it spans multiple chunks. */
+class ScriptResultCapture {
+  private line = "";
+  private bytes = 0;
+  private nonblank = false;
+  private lastLine: string | null = "";
+
+  push(chunk: string): void {
+    const lines = chunk.split("\n");
+    for (const [index, part] of lines.entries()) {
+      if (index > 0) {
+        this.lastLine = this.result();
+        this.line = "";
+        this.bytes = 0;
+        this.nonblank = false;
+      }
+      this.nonblank ||= /\S/.test(part);
+      if (this.bytes > SCRIPT_RESULT_MAX_BYTES) continue;
+      this.bytes += Buffer.byteLength(part);
+      this.line = this.bytes <= SCRIPT_RESULT_MAX_BYTES ? this.line + part : "";
+    }
+  }
+
+  /** Null means the final line exceeded the limit. */
+  result(): string | null {
+    if (!this.nonblank) return this.lastLine;
+    return this.bytes > SCRIPT_RESULT_MAX_BYTES ? null : this.line.trim();
+  }
+}
 
 /** What a finished script check says, from its exit code and the JSON object on its last stdout line. */
 export function scriptResult(
   step: Step,
   exit: { code: number | null; signal: string | null },
-  stdout: string,
+  lastLine: string | null,
   stderr: string,
 ): { outcome: string; summary: string; outputs: Record<string, unknown> } | "not_yet" {
   if (exit.code === SCRIPT_NOT_YET && step.pollMs) return "not_yet";
-  const lastLine = stdout.trimEnd().split("\n").at(-1)?.trim() ?? "";
+  const sizeError = lastLine === null ? `stdout result line exceeds the ${SCRIPT_RESULT_MAX_BYTES / 1024} KiB limit` : null;
   let result: { outcome?: unknown; summary?: unknown; outputs?: unknown } = {};
-  if (lastLine.startsWith("{")) {
+  if (lastLine?.startsWith("{")) {
     try {
       const parsed: unknown = JSON.parse(lastLine);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) result = parsed as typeof result;
@@ -386,6 +417,7 @@ export function scriptResult(
   const summary = typeof result.summary === "string" ? result.summary : null;
   const outputs = result.outputs && typeof result.outputs === "object" && !Array.isArray(result.outputs) ? (result.outputs as Record<string, unknown>) : {};
   if (exit.code === 0) {
+    if (sizeError) return { outcome: "failure", summary: `${step.script}: ${sizeError}`, outputs: {} };
     const outcome = typeof result.outcome === "string" ? result.outcome : step.outcomes[0]!;
     return { outcome, summary: summary ?? `${step.script} exited 0`, outputs };
   }
@@ -396,7 +428,8 @@ export function scriptResult(
         ? `exit ${exit.code}`
         : `killed by ${exit.signal ?? "a signal"}`;
   const tail = stderr.trimEnd().split("\n").at(-1)?.trim();
-  return { outcome: "failure", summary: summary ?? `${step.script}: ${why}${tail ? `: ${tail}` : ""}`, outputs: {} };
+  const diagnostic = [why, tail, sizeError].filter(Boolean).join(": ");
+  return { outcome: "failure", summary: summary ?? `${step.script}: ${diagnostic}`, outputs: {} };
 }
 
 /**
@@ -4717,6 +4750,7 @@ export class Runtime {
     this.scripts.set(attemptId, slot);
     let stdout = "";
     let stderr = "";
+    const resultCapture = new ScriptResultCapture();
     /** The `where: workspace` fallback line, kept out of stdout (the script's result is read from it); shown in the check's tail. */
     let note = "";
     let settled = false;
@@ -4733,7 +4767,7 @@ export class Runtime {
       if (this.scripts.get(attemptId) !== slot) return;
       const result = spawnError
         ? { outcome: "failure", summary: `${step.script}: ${spawnError}`, outputs: {} }
-        : scriptResult(step, exit, stdout, stderr);
+        : scriptResult(step, exit, resultCapture.result(), stderr);
       live.checks.push({
         n: (attempt.checks ?? 0) + 1,
         startedAt: live.runningSince ?? nowIso(),
@@ -4782,9 +4816,10 @@ export class Runtime {
         live.tail = tailOf(`${note}\n${live.tail}`);
       }
       slot.child = child;
-      child.stdout!.on("data", (chunk: Buffer) => {
-        stdout = tailOf(stdout + chunk.toString());
-        live.tail = tailOf(live.tail + chunk.toString());
+      child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+        resultCapture.push(chunk);
+        stdout = tailOf(stdout + chunk);
+        live.tail = tailOf(live.tail + chunk);
       });
       child.stderr!.on("data", (chunk: Buffer) => {
         stderr = tailOf(stderr + chunk.toString());

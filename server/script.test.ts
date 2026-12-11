@@ -81,6 +81,63 @@ echo '{"summary": "merged", "outputs": {"merged_sha": "abc123"}}'
 `;
 
 describe("script steps", () => {
+  const RESULT_PLAYBOOK = `
+title: Result
+steps:
+  - id: check
+    script: { run: result.sh }
+    outputs: { snapshot: {} }
+`;
+
+  it("parses a result longer than the 4,000-character display tail", async () => {
+    const snapshot = "x".repeat(7400);
+    const line = JSON.stringify({ summary: "captured", outputs: { snapshot } });
+    const { loaded, store, runtime } = await setup(RESULT_PLAYBOOK, {
+      "result.sh": `#!/bin/sh
+printf '%s\n\n' '${line}'
+`,
+    });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.check!.status === "completed");
+    const state = store.get(run.id)!.steps.check!;
+    expect(state.outputs).toEqual({ snapshot });
+    expect(state.attempts[0]!.report!.summary).toBe("captured");
+    expect(state.attempts[0]!.lastMessage).toBe(line.slice(-4000));
+  });
+
+  it("assembles a result line across stdout chunks", async () => {
+    const { loaded, store, runtime, dir } = await setup(RESULT_PLAYBOOK, {
+      "result.sh": `#!/bin/sh
+printf '%s' '{"outputs":{"snapshot":"first'
+while [ ! -f "$PWD/go" ]; do sleep 0.05; done
+printf '%s' ' second"}}'
+`,
+    });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => runtime.scriptOutput(run.id, "check").tail.endsWith('"first'));
+    await writeFile(path.join(dir, "go"), "");
+    await until(() => store.get(run.id)!.steps.check!.status === "completed");
+    expect(store.get(run.id)!.steps.check!.outputs).toEqual({ snapshot: "first second" });
+  });
+
+  it("reports a size failure when the result exceeds 64 KiB in UTF-8", async () => {
+    const line = JSON.stringify({ outputs: { snapshot: "é".repeat(32 * 1024) } });
+    const { loaded, store, runtime } = await setup(RESULT_PLAYBOOK, {
+      "result.sh": `#!/bin/sh
+printf '%s\n' '${line}'
+`,
+    });
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.status === "failed");
+    const attempt = store.get(run.id)!.steps.check!.attempts[0]!;
+    expect(attempt.report).toMatchObject({
+      outcome: "failure",
+      summary: expect.stringMatching(/stdout result line exceeds the 64 KiB limit$/),
+      outputs: {},
+    });
+    expect(attempt.lastMessage).toBe(line.slice(-4000));
+  });
+
   it("load with their path and poll interval", async () => {
     const { loaded } = await setup(POLLING, { "wait.sh": WAIT_SH });
     expect(loaded.errors).toEqual([]);
