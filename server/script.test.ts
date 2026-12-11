@@ -102,7 +102,7 @@ printf '%s\n\n' '${line}'
     const state = store.get(run.id)!.steps.check!;
     expect(state.outputs).toEqual({ snapshot });
     expect(state.attempts[0]!.report!.summary).toBe("captured");
-    expect(state.attempts[0]!.lastMessage).toBe(line.slice(-4000));
+    expect(state.attempts[0]!.lastMessage).toBe(`${line}\n\n`.slice(-4000).trimEnd());
   });
 
   it("assembles a result line across stdout chunks", async () => {
@@ -135,7 +135,7 @@ printf '%s\n' '${line}'
       summary: expect.stringMatching(/stdout result line exceeds the 64 KiB limit$/),
       outputs: {},
     });
-    expect(attempt.lastMessage).toBe(line.slice(-4000));
+    expect(attempt.lastMessage).toBe(`${line}\n`.slice(-4000).trimEnd());
   });
 
   it("load with their path and poll interval", async () => {
