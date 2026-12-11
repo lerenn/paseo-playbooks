@@ -529,7 +529,13 @@ function baseContext(run: Run): Record<string, unknown> & { run: Record<string, 
   return {
     playbook: { inputs: run.inputs },
     steps: Object.fromEntries(
-      Object.entries(run.steps).map(([id, state]) => [id, { outputs: state.outputs, summary: state.summary, outcome: state.branch ?? state.attempts.at(-1)?.outcome ?? "" }]),
+      Object.entries(run.steps).map(([id, state]) => [id, {
+        outputs: state.outputs,
+        summary: state.summary,
+        outcome: state.branch ?? state.attempts.at(-1)?.outcome ?? "",
+        attempt: state.attempts.at(-1)?.n ?? 0,
+        attempt_outcome: state.attempts.at(-1)?.outcome ?? "",
+      }]),
     ),
     run: { id: run.id, status: run.status, failure: run.failure },
   };

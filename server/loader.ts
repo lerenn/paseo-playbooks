@@ -3040,7 +3040,7 @@ function runExample(name: string): string {
 /** For a prompt that uses a source form (`playbook.inputs.x`, `steps.s.outputs.y`), how to write it. */
 function promptHint(ref: string): string {
   const source = parseSourceRef(ref);
-  if (!source || source.kind === "run") return "";
+  if (!source || source.kind === "run" || source.kind === "attempt" || source.kind === "attempt_outcome") return "";
   const name = source.kind === "step" ? source.output : source.name;
   const how = source.kind === "playbook" ? `"${name}" (it matches the playbook input by name)` : `${name}: "{{ ${ref} }}"`;
   return `; that is the \`inputs\` form: declare the input in the step's \`inputs\`, e.g. ${how}, and write "{{ inputs.${name} }}" in the prompt`;
@@ -3055,6 +3055,8 @@ interface AfterContext {
 type SourceRef =
   | { kind: "playbook"; name: string }
   | { kind: "step"; step: string; output: string }
+  | { kind: "attempt"; step: string }
+  | { kind: "attempt_outcome"; step: string }
   | { kind: "run"; field: "id" | "status" | "failure" }
   | { kind: "output"; name: string };
 
@@ -3063,7 +3065,7 @@ function noOutputsHint(step: Step): string {
   return step.kind === "handoff" ? ` (a hand-off gives the job to another playbook and does not wait for it, so it has no outputs)` : "";
 }
 
-function parseSourceRef(ref: string): SourceRef | null {
+function parseSourceRef(ref: string, allowAttempt = false): SourceRef | null {
   const playbook = /^playbook\.inputs\.([A-Za-z_][\w-]*)$/.exec(ref);
   if (playbook) return { kind: "playbook", name: playbook[1]! };
   const run = /^run\.(id|status|failure)$/.exec(ref);
@@ -3072,6 +3074,12 @@ function parseSourceRef(ref: string): SourceRef | null {
   if (output) return { kind: "output", name: output[1]! };
   const step = /^steps\.([a-z][a-z0-9_.-]*)\.outputs\.([A-Za-z_][\w-]*)$/.exec(ref);
   if (step) return { kind: "step", step: step[1]!, output: step[2]! };
+  if (allowAttempt) {
+    const attempt = /^steps\.([a-z][a-z0-9_.-]*)\.attempt$/.exec(ref);
+    if (attempt) return { kind: "attempt", step: attempt[1]! };
+    const attemptOutcome = /^steps\.([a-z][a-z0-9_.-]*)\.attempt_outcome$/.exec(ref);
+    if (attemptOutcome) return { kind: "attempt_outcome", step: attemptOutcome[1]! };
+  }
   return null;
 }
 
@@ -3102,7 +3110,7 @@ function wireStep(
       let type: VarType | undefined = "string";
       let ok = true;
       for (const ref of refs) {
-        const source = parseSourceRef(ref);
+        const source = parseSourceRef(ref, true);
         if (!source || (!after && (source.kind === "run" || source.kind === "output"))) {
           const promptForm = /^inputs\.([A-Za-z_][\w-]*)$/.exec(ref);
           const hint = promptForm
@@ -3111,7 +3119,7 @@ function wireStep(
               ? "; run.* sources are only for after-tasks"
               : "";
           err(
-            `${where}: inputs.${name}: "{{ ${ref} }}" must be playbook.inputs.<name> or steps.<id>.outputs.<name>${after ? ", run.id, run.status, run.failure or run.outputs.<name>" : ""}${hint}`,
+            `${where}: inputs.${name}: "{{ ${ref} }}" must be playbook.inputs.<name>, steps.<id>.outputs.<name>, steps.<id>.attempt or steps.<id>.attempt_outcome${after ? ", run.id, run.status, run.failure or run.outputs.<name>" : ""}${hint}`,
           );
           ok = false;
         } else if (source.kind === "playbook" && !playbookInputs[source.name]) {
@@ -3120,6 +3128,14 @@ function wireStep(
         } else if (source.kind === "output" && !after!.outputs[source.name]) {
           err(`${where}: inputs.${name}: the playbook has no output "${source.name}"`);
           ok = false;
+        } else if (source.kind === "attempt" || source.kind === "attempt_outcome") {
+          if (!ancestors.has(source.step) && !after?.mainIds.has(source.step)) {
+            err(`${where}: inputs.${name}: step "${source.step}" is not one this step needs (directly or not)`);
+            ok = false;
+          } else if (!sameWhen(byId.get(source.step)!, step)) {
+            err(`${where}: inputs.${name}: step "${source.step}" has a \`when\` and may be skipped; read its attempt only from a step with the same \`when\``);
+            ok = false;
+          }
         } else if (source.kind === "step") {
           if (!ancestors.has(source.step) && !after?.mainIds.has(source.step)) {
             err(`${where}: inputs.${name}: step "${source.step}" is not one this step needs (directly or not)`);
@@ -3136,13 +3152,17 @@ function wireStep(
       if (!ok) continue;
       const single = singleRef(explicit);
       if (single) {
-        const source = parseSourceRef(single)!;
+        const source = parseSourceRef(single, true)!;
         type =
           source.kind === "playbook"
             ? playbookInputs[source.name]!.type
-            : source.kind === "step"
-              ? byId.get(source.step)!.outputs[source.output]!.type
-              : source.kind === "output"
+            : source.kind === "attempt"
+              ? "number"
+              : source.kind === "attempt_outcome"
+                ? "string"
+                : source.kind === "step"
+                ? byId.get(source.step)!.outputs[source.output]!.type
+                : source.kind === "output"
                 ? after!.outputs[source.name]!.type
                 : "string";
       }
