@@ -122,6 +122,7 @@ export default function contribute(server: PluginServerContext) {
   const tools = { manager: managerTools(runtime), common: [getProjectPlaybooksManagerTool(), validateTool(runtime), ...runTools(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)], step: (managerless: boolean) => stepTools(runtime, managerless), projectManager: projectManagerTool(runtime), projectManagerStart: projectManagerStartTools(runtime), gate: gateTool(runtime) };
   server.before("agent.session_open", async ({ request }, context) => {
     if (request.purpose === "history") return;
+    runtime.noteAgentLabels(request.agentId, request.labels);
     // Only the store is needed here. Do not wait for reconcile: its own sends (resume a step, wake a
     // manager) open sessions that land in this hook, and waiting would deadlock until the RPC timeout.
     await ready;

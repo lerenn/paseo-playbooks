@@ -712,6 +712,8 @@ export class Runtime {
   private readonly projectManagerHeld = new Map<string, string[]>();
   /** The subagents behind the finish notices held for each ProjectPlaybooksManager: their workspace archive starts once the notice is delivered. */
   private readonly projectManagerHeldAgents = new Map<string, string[]>();
+  /** Agents seen opening with the label `flowly=summarizer`: Flowly may delete one before its turn-ended hook can read it. */
+  private readonly flowlySummarizers = new Set<string>();
   private readonly subagentArchives: SubagentArchiveStore;
   private readonly subagentArchiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly projectManagerOpening = new Map<string, Promise<{ projectId: string; workspaceId: string; agentId: string; created: boolean }>>();
@@ -8761,6 +8763,8 @@ export class Runtime {
     if (parentAgentId) {
       const parent = await this.projectManagerRegistry.findByAgent(parentAgentId);
       if (!parent) return false;
+      // Flowly's temporary helper, not delegated work: a notice would start a ProjectPlaybooksManager turn, whose end makes Flowly create another one.
+      if (await this.isFlowlySummarizer(agentId)) return true;
       const notice = `[playbooks] Subagent ${agentId.slice(0, 8)} finished its turn (${outcome}); read its report with get_agent_activity (limit 1).`;
       const project_manager = await this.api().agents.ref(parentAgentId).refresh().catch(() => null);
       if (project_manager?.agent.status === "idle") {
@@ -8824,6 +8828,18 @@ export class Runtime {
       for (const subagentId of toldAbout) await this.scheduleSubagentArchive(subagentId, own.projectId, own.record).catch((error) => console.error("[playbooks] could not schedule the subagent workspace archive:", errorText(error)));
     } else await this.bus.flush();
     return true;
+  }
+
+  /** Called when an agent's session opens, the one hook that carries labels. */
+  noteAgentLabels(agentId: string, labels: Readonly<Record<string, string>>): void {
+    if (labels.flowly === "summarizer") this.flowlySummarizers.add(agentId);
+  }
+
+  /** The turn-ended hook has no labels: what was noted at session open, else (opened before a plugin reload) the agent's own. */
+  private async isFlowlySummarizer(agentId: string): Promise<boolean> {
+    if (this.flowlySummarizers.has(agentId)) return true;
+    const agent = (await this.api().agents.ref(agentId).refresh().catch(() => null))?.agent;
+    return agent?.labels?.flowly === "summarizer";
   }
 
   // ---------------------------------------------------------------- ProjectPlaybooksManager subagent workspaces
