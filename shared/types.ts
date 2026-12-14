@@ -1565,7 +1565,16 @@ export function summarizeRun(run: Run, quotaPriority: RunPriorityView | null = n
     pausedAt: run.pausedAt,
     rateHold: run.rateHold,
     rateNote: run.rateNote,
-    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => [stepId, { status: step.status, ...stepTiming(step), dependencyWait: step.attempts?.at(-1)?.dependencyWait != null && step.status === "running", waitedMs: stepWaitedMs(step), progress: step.attempts.at(-1)?.progress ?? null }])),
+    steps: Object.fromEntries(Object.entries(run.steps).map(([stepId, step]) => {
+      const progress = step.status === "running" ? step.attempts.at(-1)?.progress : null;
+      return [stepId, {
+        status: step.status,
+        ...stepTiming(step),
+        dependencyWait: step.attempts.at(-1)?.dependencyWait != null && step.status === "running",
+        waitedMs: stepWaitedMs(step),
+        ...(progress ? { progress } : {}),
+      }];
+    })),
     dependencyWait: runDependencyWait(run),
     gates: run.gates.filter((gate) => gate.status === "pending"),
     after: Object.fromEntries(Object.entries(run.after).map(([taskId, task]) => [taskId, { status: task.status }])),
