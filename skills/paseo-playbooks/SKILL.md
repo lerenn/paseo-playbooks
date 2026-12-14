@@ -472,6 +472,16 @@ The script contract:
   the attempt. On failure, `summary` (or the last stderr line) says why. `failure` is always an
   outcome of a script step, declared or not: a non-zero exit is retried per `retries`, then follows
   `on.failure` or fails the run, and the manager is woken only after the retries are used up.
+- **Progress:** the same final stdout JSON line can include
+  `"progress":{"done":3,"total":8,"label":"Deploying"}`, also on exit `75` with `script.poll`.
+  `done` and `total` must be finite numbers (`done >= 0`, `total > 0`); `done` is capped at `total`.
+  Optional `label` must be a string, cut to 80 UTF-16 code units. Invalid progress is ignored, not a
+  failure. Each finished check replaces the attempt's last valid value; absent/invalid progress keeps
+  it, including on completion and across daemon restarts. Poll reports do not commit outputs or
+  outcomes. The overview shows active scripts' bars and counts; graph and sheet keep the last bar
+  with its percentage. Plain text stays plain text. Put blocker lines before the final JSON line;
+  keep that line inside the last 4000 stdout characters. For example:
+  `printf '%s\n' '{"progress":{"done":3,"total":8,"label":"Deploying"}}'; exit 75`.
 - **Checks must be idempotent and short:** each check looks once and exits. The plugin does
   the waiting between checks, and it reruns the current check after a daemon restart.
   A script must not edit the checkout (the concurrency rule does not check scripts).

@@ -13,6 +13,7 @@ import { useNow } from "./now";
 import { conditionText } from "../shared/labels";
 import { attemptTimeoutMs, isPaused, isStepLive, restartBlocker, type Gate, type GateChoice, type Playbook, type Run, type RunSummary } from "../shared/types";
 import { SCRIPT_OUTPUT_POLL_MS, checkHeading, formatSeconds, lastLines, scriptActivity } from "./script-output";
+import { ScriptProgressBar } from "./script-progress";
 import { STEP_KINDS, stepTitle, stepTitleOf, type Theme } from "./theme";
 import { semanticColor } from "./semantic-colors";
 import { messages } from "./i18n";
@@ -432,6 +433,7 @@ export function StepSheet(props: {
                 {t("detail.sheet.checks", { count: latest.checks })}{latest.nextCheckAt && state?.status === "running" ? ` · ${t("detail.sheet.nextAt", { when: new Date(latest.nextCheckAt).toLocaleTimeString(locale) })}` : ""}
               </Line>
             ) : null}
+            <ScriptProgressBar theme={theme} progress={latest?.progress} showPercent title={stepTitle(step)} />
           </Section>
         ) : null}
         {step.kind === "handoff" ? (

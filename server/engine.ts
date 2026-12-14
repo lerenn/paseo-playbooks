@@ -624,6 +624,7 @@ export function startAttempt(
     timeoutMs: timeout.timeoutMs ?? null,
     checks: 0,
     nextCheckAt: null,
+    progress: null,
     dependencyWait: null,
     waitedMs: 0,
     job: null,
