@@ -2,7 +2,7 @@ import { openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type Pl
 import { copyText, Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Easing, Pressable, Text, View } from "react-native";
+import { Animated, Easing, Pressable, Text, useWindowDimensions, View } from "react-native";
 import { archiveRunRpc, dismissLaunchRpc, listPlaybooks, markRunSeenRpc } from "../shared/contracts";
 import { gateText, isWaiting, needsReview, waitsForHuman } from "../shared/gates";
 import { BringBack, DeferForm, WaitingInfo } from "./defer";
@@ -1210,7 +1210,9 @@ function LaunchReservations({ theme, launches, onOpenWorkspace, onOpenAgent }: {
   const playbookColumn = { width: 155 };
   const idColumn = { width: 110 };
   const statusColumn = { flex: 1, minWidth: 200 };
-  const actionsColumn = { width: 240 };
+  const { fontScale } = useWindowDimensions();
+  const actionsColumn = { width: 600 * Math.max(1, fontScale) };
+  const tableMinWidth = playbookColumn.width + idColumn.width + statusColumn.minWidth + actionsColumn.width + row.gap * 3 + row.paddingHorizontal * 2;
   const heading = { color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "700" } as const;
   const body = { color: theme.colors.foreground, fontSize: 13 };
 
@@ -1227,7 +1229,7 @@ function LaunchReservations({ theme, launches, onOpenWorkspace, onOpenAgent }: {
       </Pressable>
       {open ? (
         <ScrollView horizontal contentContainerStyle={{ flexGrow: 1 }}>
-          <View role="table" accessibilityLabel={title} style={{ flexGrow: 1, minWidth: 765 }}>
+          <View role="table" accessibilityLabel={title} style={{ flexGrow: 1, minWidth: tableMinWidth }}>
             <View role="row" style={row}>
               <Text role="columnheader" style={[heading, playbookColumn]}>{t("cards.launch.playbook")}</Text>
               <Text role="columnheader" style={[heading, idColumn]}>{t("cards.launch.runId")}</Text>
@@ -1241,7 +1243,7 @@ function LaunchReservations({ theme, launches, onOpenWorkspace, onOpenAgent }: {
                 <Text role="cell" selectable style={[body, statusColumn, { color: error ? semanticColor(theme, "failed") : theme.colors.foregroundMuted }]}>
                   {error ?? t(waiting ? "cards.launch.permission" : "cards.launch.starting")}
                 </Text>
-                <View role="cell" style={{ ...actionsColumn, flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
+                <View role="cell" style={{ ...actionsColumn, flexDirection: "row", flexWrap: "nowrap", gap: 4 }}>
                   <Button theme={theme} label={t("cards.run.copyId")} onPress={() => {
                     void copyText(runId).then(
                       () => toast.show(t("cards.run.copied", { id: runId }), { variant: "success" }),
