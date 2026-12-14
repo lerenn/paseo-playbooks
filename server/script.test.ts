@@ -82,6 +82,29 @@ echo '{"summary": "merged", "outputs": {"merged_sha": "abc123"}}'
 `;
 
 describe("script steps", () => {
+  it("passes the settled upstream retry attempt to a dependent script", async () => {
+    const playbook = `
+title: Evidence
+steps:
+  - id: produce
+    script: { run: produce.sh }
+    retries: 1
+  - id: consume
+    needs: [produce]
+    script: { run: consume.sh }
+    inputs:
+      source_number: "{{ steps.produce.attempt.number }}"
+      source_outcome: "{{ steps.produce.attempt.outcome }}"
+`;
+    const { loaded, store, runtime } = await setup(playbook, {
+      "produce.sh": '#!/bin/sh\n[ "$PLAYBOOK_ATTEMPT" -eq 2 ]\n',
+      "consume.sh": '#!/bin/sh\n[ "$PLAYBOOK_INPUT_SOURCE_NUMBER/$PLAYBOOK_INPUT_SOURCE_OUTCOME/$PLAYBOOK_ATTEMPT" = "2/success/1" ]\n',
+    });
+    expect(loaded.errors).toEqual([]);
+    const run = await runtime.startPlaybook({ id: "m", workspaceId: "ws", cwd: "/" }, "wait", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.consume!.status === "completed");
+  });
+
   const RESULT_PLAYBOOK = `
 title: Result
 steps:

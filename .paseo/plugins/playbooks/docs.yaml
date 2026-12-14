@@ -48,10 +48,12 @@ steps:
     role:
       name: doc_reviewer
       prompt: |
-        The writer reports these changes (uncommitted in this checkout):
+        The writer reports these changes for attempt {{ inputs.writer_attempt }} (uncommitted in this checkout):
         {{ inputs.changes }}
     needs: [write]
-    inputs: [changes]
+    inputs:
+      changes: ~
+      writer_attempt: "{{ steps.write.attempt.number }}"
     outputs:
       findings: { type: string }
       blocking: { type: boolean }

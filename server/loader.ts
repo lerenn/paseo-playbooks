@@ -2809,7 +2809,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       for (const step of finalSteps.filter((candidate) => own.has(candidate.id))) {
         for (const [name, wired] of Object.entries(step.inputs)) {
           for (const ref of templateRefs(wired.source)) {
-            const from = /^steps\.([a-z][a-z0-9_.-]*)\.outputs\./.exec(ref)?.[1];
+            const from = stepAttemptRef(ref)?.step ?? /^steps\.([a-z][a-z0-9_.-]*)\.outputs\./.exec(ref)?.[1];
             if (from !== undefined && !own.has(from)) {
               err(`step "${step.id}": inputs.${name}: reads step "${from}" of another stage; a batch only sees its own stage's steps (pass values between stages as job outputs, with settle_job)`);
             }
@@ -3075,6 +3075,11 @@ function parseSourceRef(ref: string): SourceRef | null {
   return null;
 }
 
+function stepAttemptRef(ref: string) {
+  const match = /^steps\.([a-z][a-z0-9_.-]*)\.attempt\.(number|outcome)$/.exec(ref);
+  return match && { step: match[1]!, field: match[2] as "number" | "outcome" };
+}
+
 function wireStep(
   step: Step,
   raw: z.infer<typeof RawStepSchema>,
@@ -3099,6 +3104,21 @@ function wireStep(
     }
     if (explicit !== null) {
       const refs = templateRefs(explicit);
+      const attemptRef = refs.find((ref) => stepAttemptRef(ref));
+      if (attemptRef !== undefined) {
+        const attempt = stepAttemptRef(attemptRef)!;
+        const producer = byId.get(attempt.step);
+        if (singleRef(explicit) !== attemptRef) {
+          err(`${where}: inputs.${name}: an attempt source must be the whole input value`);
+        } else if (!ancestors.has(attempt.step) && !after?.mainIds.has(attempt.step)) {
+          err(`${where}: inputs.${name}: step "${attempt.step}" is not one this step needs (directly or not)`);
+        } else if (producer?.kind !== "script" && !(producer?.kind === "agent" && producer.role)) {
+          err(`${where}: inputs.${name}: step "${attempt.step}" must be a role or script step to read its attempt`);
+        } else {
+          step.inputs[name] = wiring(explicit, false, attemptRef, attempt.field === "number" ? "number" : "string");
+        }
+        continue;
+      }
       let type: VarType | undefined = "string";
       let ok = true;
       for (const ref of refs) {
@@ -3322,6 +3342,8 @@ function expandBlocks(
       }
       const step = /^steps\.([a-z][a-z0-9_.-]*)\.outputs\.([A-Za-z_][\w-]*)$/.exec(ref);
       if (step) return `{{ steps.${blockId}.${step[1]}.outputs.${step[2]} }}`;
+      const attempt = stepAttemptRef(ref);
+      if (attempt) return `{{ steps.${blockId}.${attempt.step}.attempt.${attempt.field} }}`;
       const outcome = /^steps\.([a-z][a-z0-9_.-]*)\.outcome$/.exec(ref);
       return outcome ? `{{ steps.${blockId}.${outcome[1]}.outcome }}` : null;
     });

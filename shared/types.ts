@@ -811,6 +811,8 @@ export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
 
 export const AttemptSchema = z.object({
   n: z.number().int().positive(),
+  /** The step's loop counter when the attempt started. Older attempts have no recorded pass. */
+  loop: z.number().int().nonnegative().optional(),
   agentId: z.string(),
   startedAt: z.string(),
   endedAt: z.string().nullable(),

@@ -66,6 +66,7 @@ More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 - **Role:** reusable instructions and agent settings.
 - **Step:** a role agent, a script, a gate, or a nested playbook.
 - Use `role.route` to select a step's provider, model and optional thinking setting from its declared inputs, including outputs wired from a prior step.
+- Wire `steps.<id>.attempt.number` and `steps.<id>.attempt.outcome` as explicit inputs to bind downstream evidence to a settled role or script dependency.
 - **Outcome:** a declared result that routes to a permitted step. Loops are bounded.
 - Each agent step resumes its own idle session on subsequent attempts within a run. Set `role.reentry: { reuse_agent: false }` to start a fresh agent each time. Each visit has a new attempt. If the session is unavailable or its execution context changed, the step starts a fresh agent with its saved outputs and the new feedback.
 - **Gate:** an explicit decision point; a person decides it in the panel or in chat.

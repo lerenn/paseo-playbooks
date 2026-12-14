@@ -1099,13 +1099,19 @@ after:
 Types: `string`, `number`, `boolean`, `enum` (with `values: [...]`), `list` (a JSON array of strings, numbers,
 booleans or flat objects; see "List values" for fan-out); each may have `required`, `default`, `description`.
 
-Two namespaces: in a step's `inputs:` map, sources are `{{ playbook.inputs.x }}` and
-`{{ steps.<id>.outputs.y }}`; in a `prompt`, you only read the step's own inputs as
+In a step's `inputs:` map, use `{{ playbook.inputs.x }}`, `{{ steps.<id>.outputs.y }}`,
+or the attempt sources below. In a `prompt`, you read the step's own inputs as
 `{{ inputs.x }}`. To use a value in a prompt, declare it as an input first.
 
 An input without a source takes the same-named output of an **ancestor** step (a step it
 needs, directly or not), else the playbook input with that name. If several ancestors
 output that name, validation fails: map it explicitly. Nothing is chosen silently.
+
+Use `{{ steps.<id>.attempt.number }}` (number) and `{{ steps.<id>.attempt.outcome }}`
+(string) as whole input values to read a settled role or script dependency. After-tasks
+can also read main-flow steps. A skipped step, a step without a settled attempt on the
+current pass, or an older attempt without a recorded pass leaves the input unset.
+The unset value appears as `(none)` in prompts and an empty string in script inputs.
 
 ### Loops
 

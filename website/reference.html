@@ -125,6 +125,7 @@ exit 75</code></pre>
 outputs:
   pr_number: { type: number, value: "{{ steps.implement.outputs.pr_number }}" }</code></pre>
 <h3 id="step-input-source">Where a step input comes from</h3>
+<p>Use <code>{{ steps.&lt;id&gt;.attempt.number }}</code> or <code>{{ steps.&lt;id&gt;.attempt.outcome }}</code> as a whole input value to read a settled role or script dependency. After-tasks can also read a main-flow role or script. A skipped step or one without a settled attempt on the current pass leaves the input unset.</p>
 <p>Playbook outputs without <code>value</code> are matched the same way, from any step with a same-named, type-compatible output. Any type can feed a <code>string</code>. The detail sheet shows where each value came from, for example <code>pr_url ← implement.pr_url (auto)</code>.</p>
 <details>
 <summary>Details</summary>
@@ -141,6 +142,7 @@ outputs:
   inputs:
     pr_url: ~                                       # matched by name from implement
     review: "{{ steps.review.outputs.findings }}"   # explicit
+    review_attempt: "{{ steps.review.attempt.number }}"
     base: "{{ playbook.inputs.base_branch }}"       # explicit, from the playbook</code></pre>
 
 <h2 id="templates">Prompt templates</h2>

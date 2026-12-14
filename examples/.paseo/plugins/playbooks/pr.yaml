@@ -77,7 +77,7 @@ steps:
       prompt: |
         Pull request: {{ inputs.pr_url }}
 
-        Review findings:
+        Review findings (review attempt {{ inputs.review_attempt }}):
         {{ inputs.review }}
 
         Local QA report:
@@ -86,6 +86,7 @@ steps:
     inputs:
       pr_url: ~
       review: "{{ steps.review.outputs.findings }}"
+      review_attempt: "{{ steps.review.attempt.number }}"
       qa: "{{ steps.local_qa.outputs.report }}"
     outcomes: [ready, changes_requested]
     timeout: 2h
