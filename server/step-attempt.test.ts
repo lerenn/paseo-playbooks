@@ -76,6 +76,37 @@ it("prefixes attempt sources when expanding a sub-playbook", async () => {
   expect(consume?.inputs.number?.source).toBe("{{ steps.nested.produce.attempt.number }}");
 });
 
+it("lets an after-task read the accepted outcome of a failed main step", async () => {
+  const loaded = await load(`
+title: Evidence after failure
+steps:
+  - id: produce
+    role: { name: investigator }
+after:
+  - id: audit
+    role: { name: investigator }
+    inputs:
+      number: "{{ steps.produce.attempt.number }}"
+      outcome: "{{ steps.produce.attempt.outcome }}"
+`);
+  expect(loaded.errors).toEqual([]);
+  const run = newRun({ id: "run", playbook: loaded.playbook!, workspaceId: "ws", workspaceDir: "/tmp", projectId: "p", branch: null, managerAgentId: "m", inputs: {}, now });
+  startAttempt(run, "produce", { agentId: "producer", brief: "", now, readonlySnapshot: null });
+  recordReport(run, "producer", { outcome: "failure", summary: "failed", outputs: {} }, now);
+  endTurn(run, "producer", { turnEnd: "completed", lastMessage: null, now });
+  completeStep(run, "produce", { outcome: "failure", now });
+  const audit = run.playbook.steps.find((step) => step.id === "audit")!;
+  expect(run.status).toBe("failed");
+  expect(stepInputs(run, audit)).toMatchObject({ number: { value: 1 }, outcome: { value: "failure" } });
+});
+
+it.each([["examples", "pr"], [".", "docs"]])("loads the attempt input in %s", async (folder, id) => {
+  const { entries } = await loadPlaybooks(path.resolve(__dirname, "..", folder));
+  const entry = entries.find((candidate) => candidate.id === id);
+  expect(entry?.errors).toEqual([]);
+  expect(entry?.playbook).toBeTruthy();
+});
+
 it.each([
   ["steps.missing.attempt.number", /is not one this step needs/],
   ["prefix {{ steps.produce.attempt.number }}", /must be the whole input value/],
