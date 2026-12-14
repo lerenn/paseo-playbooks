@@ -43,7 +43,7 @@ function fakePaseo(dir: string, pipelineDir = dir) {
   };
   const workspace = (id: string) => ({ id, projectId: "p", workspaceDirectory: id.startsWith("wt") ? pipelineDir : dir });
   const paseo = {
-    agents: { ref, list: async () => ({ entries: listedAgents, pageInfo: { nextCursor: null } }) },
+    agents: { ref, list: async () => ({ entries: listedAgents, pageInfo: { nextCursor: null as string | null } }) },
     workspaces: {
       ref: (id: string) => ({
         refresh: async () => ({ ...workspace(id), workspaceKind: "worktree" }),
@@ -441,6 +441,53 @@ describe("standalone launch recovery", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(sent).toHaveLength(0);
   });
+
+  it.each(["orphaned", "manager present", "workspace lookup failed", "manager lookup failed"])(
+    "reconciles an unconfirmed kickoff after reload when %s", async (state) => {
+      const { dir, runtime, store, paseo } = await recoveryFixture();
+      initializeBranch(dir);
+      const launch = { workspaceId: "ws1", playbook: input.playbook, inputs: input.inputs, force: false };
+      const create = vi.spyOn(paseo.workspaces, "create");
+      create.mockResolvedValueOnce({
+        id: "wt1",
+        agents: { create: async () => { throw new Error("provider acknowledgement timed out"); } },
+      });
+      await expect(runtime.startFromPanel(launch)).rejects.toThrow(/kickoff could not be confirmed/);
+      expect(store.list()).toHaveLength(0);
+
+      const ref = paseo.workspaces.ref;
+      vi.spyOn(paseo.workspaces, "ref").mockImplementation((id) => id !== "wt1" ? ref(id) : {
+        ...ref(id),
+        refresh: async () => {
+          if (state === "workspace lookup failed") throw new Error("workspace lookup timed out");
+          return null as never;
+        },
+      });
+      const list = paseo.agents.list;
+      const listManagers = vi.fn(async (options?: { includeBackground?: boolean; page?: { cursor?: string } }) => {
+        if (!options?.includeBackground) return list();
+        if (!options.page?.cursor) return { entries: [], pageInfo: { nextCursor: "second" } };
+        if (state === "manager lookup failed") throw new Error("manager lookup timed out");
+        return {
+          entries: state === "manager present" ? [{ agent: { id: "old-manager", workspaceId: "wt1" } }] : [],
+          pageInfo: { nextCursor: null },
+        };
+      });
+      vi.spyOn(paseo.agents, "list").mockImplementation(listManagers);
+
+      const reloaded = new Runtime(store, { autoStartAgents: false });
+      runtimes.push(reloaded);
+      await reloaded.attach(paseo as never);
+      if (state === "orphaned") {
+        create.mockResolvedValueOnce({ id: "wt2", agents: { create: async () => ({ id: "new-manager", send: async () => undefined }) } });
+        await expect(reloaded.startFromPanel(launch)).resolves.toMatchObject({ status: "started", workspaceId: "wt2" });
+        expect(create).toHaveBeenCalledTimes(2);
+      } else {
+        await expect(reloaded.startFromPanel(launch)).rejects.toThrow(/saved manager kickoff/);
+        expect(create).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
 
   it("adopts the original branch after reload and persists exactly one manager", async () => {
     const { dir, runtime, store, sent, created, listedAgents } = await recoveryFixture();

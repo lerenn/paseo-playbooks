@@ -301,6 +301,40 @@ describe("start_playbook right after another start with the same inputs", () => 
     expect(await runtime.overviewLaunches()).toEqual([]);
   });
 
+  it.each(["idle", "error"] as const)("reconciles an archived manager with status %s and keeps dismissed history", async (status) => {
+    const { call, runtime, store, paseo, archived } = await setup();
+    const accepted = await call("agent", "ws-user", { playbook: "plain", waitForPreflightMs: 1_000 });
+    const runId = accepted.structuredContent!.runId!;
+    await expect(runtime.dismissLaunch(runId)).rejects.toThrow(/terminal launch reservation/);
+    const ref = paseo.agents.ref;
+    const archivedAt = "2026-12-10T12:00:00.000Z";
+    const snapshot = vi.spyOn(paseo.agents, "ref").mockImplementation((id) => ({
+      ...ref(id),
+      refresh: async () => { throw new Error("manager lookup unavailable"); },
+    }));
+    expect(await runtime.overviewLaunches()).toMatchObject([{ runId, dismissible: false, error: null }]);
+    expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "manager-started" });
+    snapshot.mockImplementation((id) => ({
+      ...ref(id),
+      refresh: async () => {
+        const { agent } = await ref(id).refresh();
+        return { agent: { ...agent, status, archivedAt } } as never;
+      },
+    }));
+    const history = { runId, status: "failed", error: expect.stringContaining(archivedAt) };
+    expect(await runtime.overviewLaunches()).toMatchObject([{ runId, error: history.error, dismissible: true }]);
+    await Promise.all([runtime.dismissLaunch(runId), runtime.dismissLaunch(runId)]);
+    expect(await runtime.overviewLaunches()).toEqual([]);
+    expect(await runtime.pendingLaunch(runId)).toMatchObject(history);
+    expect(archived).toEqual([]);
+
+    const reloaded = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(reloaded);
+    await reloaded.attach(paseo as never);
+    expect(await reloaded.overviewLaunches()).toEqual([]);
+    expect(await reloaded.pendingLaunch(runId)).toMatchObject(history);
+  });
+
   it("delivers completion to a launch subscriber and keeps the outcome readable after workspace archive", async () => {
     let release!: () => void;
     const createGate = new Promise<void>((resolve) => { release = resolve; });
@@ -352,6 +386,9 @@ describe("start_playbook right after another start with the same inputs", () => 
     await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "failed" }));
     const retry = await call("project_manager", "ws-hidden", input);
     expect(retry.structuredContent).toMatchObject({ runId, status: "failed", reused: true });
+    await runtime.dismissLaunch(runId);
+    expect(await runtime.overviewLaunches()).toEqual([]);
+    expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "failed", error: "pod did not start" });
     expect(newWorkspaces).toHaveLength(0);
     const clash = await call("project_manager", "ws-hidden", { ...input, inputs: { n: "6" } });
     expect(clash.isError).toBe(true);

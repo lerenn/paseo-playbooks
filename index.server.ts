@@ -13,6 +13,7 @@ import type { PluginRpcContract } from "@getpaseo/plugin";
 import type { ZodType, input as ZodInput, output as ZodOutput } from "zod";
 import {
   archiveRunRpc,
+  dismissLaunchRpc,
   cancelRunRpc,
   createExampleRpc,
   pauseRunRpc,
@@ -210,6 +211,10 @@ export default function contribute(server: PluginServerContext) {
   handle(stepDetailRpc, async ({ runId, stepId }) => {
     const run = store.get(runId);
     return run ? stepDetail(run, stepId) : null;
+  });
+  handle(dismissLaunchRpc, async ({ runId }) => {
+    await runtime.dismissLaunch(runId);
+    return {};
   });
   handle(archiveRunRpc, async ({ runId }) => ({ archivedAt: await runtime.archiveRun(runId) }));
   handle(startRun, (input) => runtime.startFromDialog(input));

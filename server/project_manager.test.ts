@@ -504,6 +504,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     terminal.failManager = true;
     await call();
     await vi.waitFor(async () => expect(await runtime.pendingLaunch(reservedRunId(created))).toMatchObject({ status: "recovery-required", error: expect.stringContaining("manager response lost") }));
+    await expect(runtime.dismissLaunch(reservedRunId(created))).rejects.toThrow(/terminal launch reservation/);
     await expect(call()).resolves.toMatchObject({ structuredContent: { workspaceId: "verified-workspace", reused: true } });
     const reloaded = new Runtime(store);
     runtimes.push(reloaded);

@@ -217,6 +217,13 @@ export const archiveRunRpc = defineRpc({
   output: z.object({ archivedAt: z.string() }),
 });
 
+/** Hides a terminal launch reservation while preserving its saved diagnostics. */
+export const dismissLaunchRpc = defineRpc({
+  name: "launches.dismiss",
+  input: z.object({ runId: z.string() }),
+  output: z.object({}),
+});
+
 /** Starts a manual after-task of a finished run; its manager is woken to run it. */
 export const startAfterTaskRpc = defineRpc({
   name: "after.start",
@@ -298,6 +305,7 @@ export const overviewStateRpc = defineRpc({
       managerAgentId: z.string().nullable(),
       waiting: z.boolean(),
       error: z.string().nullable(),
+      dismissible: z.boolean().default(false),
     })).default([]),
   }),
 });
