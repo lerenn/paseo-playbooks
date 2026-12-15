@@ -172,6 +172,20 @@ describe("manager finish notifications", () => {
     expect(setAgentWork).toHaveBeenLastCalledWith("another", null);
   });
 
+  it("stays quiet during a scheduled recheck but releases a stalled manager", async () => {
+    const { store } = await setup({ startedAgo: MIN });
+    const setAgentWork = vi.fn();
+    trackManagerWork(store, { setAgentWork });
+    await store.mutate("run_x", (run) => {
+      run.steps.release!.status = "pending";
+      run.steps.release!.waitUntil = new Date(Date.now() + MIN).toISOString();
+    });
+    expect(setAgentWork).toHaveBeenCalledTimes(1);
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "m", state: "pending" });
+    await store.mutate("run_x", (run) => { run.steps.release!.waitUntil = null; });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", null);
+  });
+
   it("lets a human gate take priority while another step still runs", async () => {
     const { store } = await setup({ startedAgo: MIN });
     const setAgentWork = vi.fn();

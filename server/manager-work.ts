@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { needsReview } from "../shared/gates";
 import { isTerminal, type Run } from "../shared/types";
+import { readyForManager } from "./engine";
 import type { RunStore } from "./store";
 
 type Work = { agentId: string; state: "pending" | "needs_input" };
@@ -10,9 +11,10 @@ function managerWork(run: Run): Work | null {
   const agentId = run.managerAgentId;
   if (!agentId || run.archivedAt || isTerminal(run.status)) return null;
   if (run.gates.some(needsReview)) return { agentId, state: "needs_input" };
-  if (run.pausedAt || run.held.length > 0) return null;
+  if (run.pausedAt || run.held.length > 0 || readyForManager(run).length > 0) return null;
   const continuing = Object.values(run.steps).some((step) =>
-    step.status === "running" || step.status === "queued" || step.status === "waiting"
+    step.status === "running" || step.status === "queued" || step.status === "waiting" ||
+    step.status === "ready" || (step.status === "pending" && step.waitUntil !== null)
   );
   return continuing ? { agentId, state: "pending" } : null;
 }
