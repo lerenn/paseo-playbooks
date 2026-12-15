@@ -1,4 +1,5 @@
-import { openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type PluginIconProps, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { needsPeerName, projectLabels } from "./project-names";
+import { getPaseoClient, useHosts, openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type PluginIconProps, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -194,16 +195,17 @@ interface RegistryProject {
 }
 
 /** The daemon's registered projects, workspace or not: listed on mount and again after each project update. */
-function useRegistryProjects(): RegistryProject[] {
+function useRegistryProjects(hostId: string): RegistryProject[] {
   const paseo = usePaseo();
-  const [projects, setProjects] = useState<RegistryProject[]>([]);
+  type Projects = Awaited<ReturnType<typeof paseo.projects.list>>["projects"];
+  const [projects, setProjects] = useState<Projects>([]);
   useEffect(() => {
     let alive = true;
     const load = () =>
       paseo.projects
         .list()
         .then(({ projects: listed }) => {
-          if (alive) setProjects(listed.map((project) => ({ projectId: project.projectId, label: project.projectCustomName || project.projectDisplayName, root: project.projectRootPath })));
+          if (alive) setProjects(listed);
         })
         .catch((error) => console.error("[playbooks] project list failed", error));
     void load();
@@ -213,7 +215,21 @@ function useRegistryProjects(): RegistryProject[] {
       stop();
     };
   }, [paseo]);
-  return projects;
+  const hosts = useHosts();
+  const peers = projects.some(needsPeerName) ? hosts.filter((h) => h.status === "online" && h.serverId !== hostId) : [];
+  const peerProjects = useQueries({
+    queries: peers.map(({ serverId }) => ({
+      queryKey: ["playbooks", "project-names", serverId],
+      queryFn: async () => (await getPaseoClient(serverId).projects.list()).projects,
+      refetchInterval: 30_000,
+      retry: false,
+    })),
+    combine: (lists) => lists.flatMap((list) => list.isError ? [] : list.data ?? []),
+  });
+  return useMemo(() => {
+    const labels = projectLabels(projects, peerProjects);
+    return projects.map(({ projectId, projectRootPath }) => ({ projectId, label: labels.get(projectId)!, root: projectRootPath }));
+  }, [projects, peerProjects]);
 }
 
 /** The open gates a human is asked for: one still with its role decider (the advisor) is not a question until it escalates. */
@@ -370,7 +386,15 @@ function ToneIcon(props: { tone: Tone; color: string; size?: number }) {
 export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStore }) {
   const { t, locale } = useTranslation(messages);
   const { theme, layout, navigation, store } = props;
-  const workspaces = useWorkspaces();
+  const registry = useRegistryProjects(props.host.id);
+  const listedWorkspaces = useWorkspaces();
+  const workspaces = useMemo(() => {
+    const labels = new Map(registry.map(({ projectId, label }) => [projectId, label]));
+    return listedWorkspaces.map((workspace) => ({
+      ...workspace,
+      projectLabel: labels.get(workspace.projectId) ?? workspace.projectLabel,
+    }));
+  }, [listedWorkspaces, registry]);
   const [projectFilter, setProjectFilter] = useState<string | null | undefined>(undefined);
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
@@ -399,7 +423,6 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const queryClient = useQueryClient();
   // Run Playbook: each project's playbooks are listed from its first workspace (the panel's query, same cache key), or from its root checkout when it has none.
   const listDefinitions = useRpc(listPlaybooks);
-  const registry = useRegistryProjects();
   const runProjects = useMemo(() => projectsOf(workspaces, registry), [workspaces, registry]);
   const [refreshTick, setRefreshTick] = useState(0);
   const quotaWorkspaces = useMemo(() => runProjects.filter(({ workspaceId }) => workspaceId !== "").map(({ projectId, workspaceId }) => ({ projectId, workspaceId })), [runProjects]);
