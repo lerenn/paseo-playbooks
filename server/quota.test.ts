@@ -50,6 +50,17 @@ describe("isQuotaMessage", () => {
     expect(isQuotaMessage("  Claude AI usage limit reached|1731000000\n")).toBe(true);
   });
 
+  it("recognizes Antigravity's individual quota notice", () => {
+    expect(isQuotaMessage("\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 95h14m37s.")).toBe(true);
+    expect(isQuotaMessage("\u26a0\ufe0f Individual quota reached. Resets in 2h3m.")).toBe(true);
+    expect(isQuotaMessage("Individual quota reached.")).toBe(true);
+  });
+
+  it("does not treat an agent's report about an individual quota as the notice", () => {
+    expect(isQuotaMessage("Individual quota reached on the reviewer, so the step waits for the plugin to fail over.")).toBe(false);
+    expect(isQuotaMessage("Individual quota planning is done: I wrote the budget table.")).toBe(false);
+  });
+
   it("ignores an agent's own long text that mentions limits", () => {
     const report = `Fixed the retry logic so the client backs off on a rate limit (HTTP 429). ${"Details of the change follow. ".repeat(20)}`;
     expect(isQuotaError(report)).toBe(true);
