@@ -51,6 +51,14 @@ describe("agent_rules", () => {
   const step = { id: "qa", outcomes: ["success", "failure"], outputs: {} } as never;
   const withRules = (agentRules?: string[]) => ({ id: "pr", title: "Pb", managerInstructions: [], ...(agentRules ? { agentRules } : {}) }) as unknown as Playbook;
 
+  it("scopes skills for step agents and gate deciders without changing other roles", () => {
+    const restricted = { title: "QA", instructions: "Test.", readonly: true, allowedSkills: [] } as never;
+    const qa = { title: "QA", instructions: "Test.", readonly: true, allowedSkills: ["qa"] } as never;
+    expect(stepSystemPrompt(withRules(), step, restricted)).toContain("Do not use any skills.");
+    expect(gateDeciderSystemPrompt(withRules(), { id: "g", stepId: "s" } as never, qa, [])).toContain("Use only these skills: qa.");
+    expect(stepSystemPrompt(withRules(), step, role)).not.toContain("Playbook skill policy");
+  });
+
   it("make a Rules section, one line per rule", () => {
     expect(agentRulesText(withRules(["One.", "Two\nlines."]))).toMatch(/^Rules \(house rules[^\n]*\):\n- One\.\n- Two\n {2}lines\.$/);
     expect(agentRulesText(withRules([]))).toBe("");

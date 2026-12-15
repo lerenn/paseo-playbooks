@@ -807,6 +807,7 @@ warden: { enabled: false }</code></pre>
 <pre><code>outputs:
   changes: { type: string, description: "What you changed, per file" }</code></pre>
 
+<section><h2>Role skills</h2><p>Restrict skill use in step and gate system prompts through defaults/main.yaml. A role.yaml allow list adds names. This does not filter provider discovery.</p><pre>skills: { inherit: false, allow: [qa] }</pre></section>
 </main>
 </div>
 <footer class="site"><div class="inner">Paseo Playbooks is a plugin for <a href="https://paseo.sh">Paseo</a>. Source on <a href="https://github.com/lerenn/paseo-playbooks">GitHub</a>.</div></footer>

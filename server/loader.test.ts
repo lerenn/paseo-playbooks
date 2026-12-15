@@ -28,6 +28,21 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
+  it("resolves role skill names and rejects typos and misplaced policies", async () => {
+    const dir = await workspace({
+      "defaults/main.yaml": "skills: { inherit: false, allow: [common] }",
+      "roles/implementer/role.yaml": "skills: { allow: [qa, common] }",
+      "roles/bad/role.yaml": "skills: { alow: [oops] }",
+      "roles/bad/instructions.md": "Test",
+      "good.yaml": "steps: [{ id: draft, role: { name: implementer } }]",
+      "bad.yaml": "steps: [{ id: draft, role: { name: bad } }]",
+      "wrong.yaml": "steps: [{ id: draft, skills: {}, role: { name: implementer } }]",
+    });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(e => e.id === "good")?.playbook?.roles.implementer?.allowedSkills).toEqual(["common", "qa"]);
+    expect(entries.find(e => e.id === "bad")?.errors.join()).toContain("alow");
+    expect(entries.find(e => e.id === "wrong")?.errors.join()).toContain("skills");
+  });
   it("loads deferred start conditions and validates input references", async () => {
     const template = (field: string) => `inputs: { upstream: { type: string } }
 start: { after: [{ run: { id: "{{ inputs.${field} }}" } }] }

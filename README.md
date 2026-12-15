@@ -151,3 +151,7 @@ want AI-assisted engineering workflows to be explicit, inspectable, and repeatab
 Try one small workflow. Then tell us what the factory should learn next.
 
 This README opening is based on the README proposal in [#316](https://github.com/lerenn/paseo-playbooks/issues/316) by @noor-latif (thank you).
+
+## Role skills
+
+Set `skills: { inherit: false, allow: [] }` in defaults/main.yaml to tell step and gate agents to ignore ambient skills. Add `skills: { allow: [qa] }` in role.yaml to extend the default list. A role can override inherit. Omission preserves provider behavior. This is system prompt guidance. The provider may still list skills and files remain accessible.

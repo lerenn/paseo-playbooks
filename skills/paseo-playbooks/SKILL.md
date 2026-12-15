@@ -1506,3 +1506,7 @@ any terminal result. Use `outcome: success` to require completion.
 requires an operator-installed check on the daemon. A deferred start returns
 the reserved run ID. Use `get_run` with that ID to see blockers, and Dismiss
 in the Runs list to cancel an unclaimed reservation.
+
+## Role skills
+
+Set `skills: { inherit: false, allow: [] }` in defaults/main.yaml to tell step and gate agents to ignore ambient skills. Add `skills: { allow: [qa] }` in role.yaml to extend the default list. A role can override inherit. Omission preserves provider behavior. This is system prompt guidance. The provider may still list skills and files remain accessible.

@@ -240,12 +240,19 @@ function describeOutputs(step: Step): string {
 }
 
 /** System prompt for a step agent: role instructions plus the step protocol. */
+function roleInstructions(role: Role, run?: Pick<Run, "worktree" | "workspaceDir">): string {
+  const text = run ? withWorktree(role.instructions, run) : role.instructions;
+  if (!role.allowedSkills) return text;
+  const scope = role.allowedSkills.length ? "Use only these skills: " + role.allowedSkills.join(", ") + "." : "Do not use any skills.";
+  return `Playbook skill policy: ${scope} Ignore automatic skill triggers and do not open or follow other skill instructions, even if referenced below. This does not restrict tools or workflow dispatch.\n\n${text}`;
+}
+
 export function stepSystemPrompt(playbook: Playbook, step: Step, role: Role, run?: Pick<Run, "worktree" | "workspaceDir">): string {
   const managerless = playbook.managerMode === "none";
   const readonly = role.readonly
     ? `\n\nThis role is READONLY: do not edit, create or delete tracked files, do not commit and do not switch branches. The plugin checks the checkout when you finish and fails the step if anything changed. Build output in ignored files is fine.`
     : "";
-  const instructions = run ? withWorktree(role.instructions, run) : role.instructions;
+  const instructions = roleInstructions(role, run);
   const preamble = run ? worktreePreamble(run) : "";
   const staging = preamble ? "" : `\n\n${GIT_STAGING_RULE}`;
   const rules = agentRulesText(playbook);
@@ -272,7 +279,7 @@ woken again.`;
 /** System prompt for a gate's role decider: role instructions plus the decider protocol. */
 export function gateDeciderSystemPrompt(playbook: Playbook, gate: Gate, role: Role, choices: GateChoice[], run?: Pick<Run, "worktree" | "workspaceDir">): string {
   const preamble = run ? worktreePreamble(run) : "";
-  return `${preamble ? `${preamble}\n\n` : ""}${run ? withWorktree(role.instructions, run) : role.instructions}${agentRulesText(playbook) ? `\n\n${agentRulesText(playbook)}` : ""}
+  return `${preamble ? `${preamble}\n\n` : ""}${roleInstructions(role, run)}${agentRulesText(playbook) ? `\n\n${agentRulesText(playbook)}` : ""}
 
 This role is READONLY: do not edit, create or delete tracked files, do not commit and do not switch branches.
 

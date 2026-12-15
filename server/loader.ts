@@ -388,6 +388,7 @@ type MovedField = keyof typeof MOVED_FIELDS;
 const STEP_DESCRIPTION_MAX = 2000;
 
 const RawStepSchema = z.object({
+    skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     id: z.string(),
     /** Full name (details panel, graph); on a playbook step, the block's frame. Default: the id, capitalised. */
     title: z.string().min(1).optional(),
@@ -910,6 +911,7 @@ const RawGroupSchema = z
   .strict();
 
 const RawPlaybookSchema = z.object({
+    skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     title: z.string().optional(),
     description: z.string().optional(),
     /** Left out of the panel's list: for playbooks only meant as sub-playbooks or after-tasks. */
@@ -979,13 +981,24 @@ const RawPlaybookSchema = z.object({
     after: z.array(RawAfterSchema).optional(),
   });
 
+const RawSkillsSchema = z.object({
+  /** Inherit ambient provider skills. False restricts the role to listed names. */
+  inherit: z.boolean().optional(),
+  /** Additional skill names usable by this role. */
+  allow: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/)).optional(),
+}).strict();
+
 const RawRoleSchema = z.object({
+    /** Role-specific skill policy. */
+    skills: RawSkillsSchema.optional(),
     title: z.string().optional(),
     readonly: z.boolean().default(false),
     agent: RawAgentSchema.optional(),
   });
 
 const RawDefaultsSchema = z.object({
+    /** Default skill policy for step and gate roles. */
+    skills: RawSkillsSchema.optional(),
     /** Named agent settings roles, steps and playbooks reference with `agent: { tier: <name> }`. */
     tiers: z.record(z.string(), RawTierSchema).optional(),
     agent: RawAgentSchema.optional(),
@@ -1157,7 +1170,7 @@ interface RoleLoad {
   errors: string[];
 }
 
-async function loadRole(root: string, relDir: string, id: string, tiers: Tiers): Promise<RoleLoad> {
+async function loadRole(root: string, relDir: string, id: string, tiers: Tiers, policy?: RawDefaults["skills"]): Promise<RoleLoad> {
   const rel = `${relDir}/roles/${id}`;
   if (!ID.test(id)) return { role: null, errors: [`role "${id}": invalid name (lowercase letters, digits, - and _)`] };
   const raw = await readYaml(path.join(root, "roles", id, "role.yaml"), `${rel}/role.yaml`);
@@ -1175,6 +1188,9 @@ async function loadRole(root: string, relDir: string, id: string, tiers: Tiers):
     role: {
       id,
       title: parsed.data.title ?? id,
+      ...((parsed.data.skills?.inherit ?? policy?.inherit ?? true) ? {} : {
+        allowedSkills: [...new Set([...(policy?.allow ?? []), ...(parsed.data.skills?.allow ?? [])])],
+      }),
       readonly: parsed.data.readonly,
       instructions: instructions.trim(),
       agent: agent ?? {},
@@ -1724,7 +1740,7 @@ async function loadRepo(repo: string, root: string, relDir: string, names: strin
   const defaultsErrors = [...mainErrors, ...managerErrors];
   const roleCache = new Map<string, Promise<RoleLoad>>();
   const role = (id: string) => {
-    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults.tiers ?? {}));
+    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults.tiers ?? {}, defaults.skills));
     return roleCache.get(id)!;
   };
   const loads = new Map<string, Promise<Loaded>>();

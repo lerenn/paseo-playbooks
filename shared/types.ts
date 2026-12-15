@@ -286,6 +286,8 @@ export const InputWiringSchema = z.object({
 export type InputWiring = z.infer<typeof InputWiringSchema>;
 
 export const RoleSchema = z.object({
+  /** Effective skill names. Undefined leaves provider behavior unchanged. */
+  allowedSkills: z.array(z.string()).optional(),
   id: z.string(),
   title: z.string(),
   readonly: z.boolean(),
