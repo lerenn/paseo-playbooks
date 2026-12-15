@@ -1,14 +1,14 @@
 {
   "id": "paseo-playbooks",
   "name": "Playbooks",
-  "description": "Automate multi-agent workflows with YAML playbooks: a manager agent orchestrates a pipeline of subagent steps, in parallel or in loops, up to human approval gates.",
+  "description": "A workflow engine for autonomous agents. Define independent checks and human approvals in versioned YAML. Restart a failed step without repeating completed work.",
   "icon": "assets/icon.png",
   "translations": {
     "fr": {
-      "description": "Automatisez des workflows multi-agents avec des playbooks YAML : un agent manager orchestre un pipeline d'étapes confiées à des sous-agents, en parallèle ou en boucle, jusqu'aux validations humaines."
+      "description": "Un moteur de workflows pour agents autonomes. Définissez les contrôles indépendants et les validations humaines en YAML versionné. Relancez une étape en échec sans refaire le travail terminé."
     },
     "zh-CN": {
-      "description": "用 YAML playbook 自动化多智能体工作流：由一个 manager 智能体编排由子智能体执行的步骤流水线，支持并行和循环，并在人工审批关卡处暂停。"
+      "description": "自主智能体工作流引擎。用版本化的 YAML 定义独立检查和人工审批。失败时可单独重试该步骤，无需重复已完成的工作。"
     }
   },
   "requirements": { "paseo": ">=0.16.0" },

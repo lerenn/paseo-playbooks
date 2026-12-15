@@ -1,12 +1,6 @@
-**Stop supervising every agent. Start shipping a repeatable engineering system.**
+**A workflow engine for autonomous agents**
 
-Playbooks turns "what happens next?" into versioned YAML in your repository. A manager agent
-runs it step by step, each step as a subagent or a script, in parallel or in loops, and stops
-at human gates for your decision. Specialist agents handle judgment, scripts handle facts,
-and the graph is reviewed and versioned like any other engineering code.
-
-Playbooks turns a multi-agent workflow into a YAML file in your repository. A manager agent
-runs it step by step, each step as a subagent, and stops at human gates for your decision.
+Let agents decide how to complete each step. Define independent checks and human approvals in versioned YAML. Restart a failed step without repeating completed work.
 
 ## Example
 

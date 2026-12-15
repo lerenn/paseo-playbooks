@@ -8,15 +8,13 @@
 
 **Contents:** [What it is](#what-it-is) · [Example](#example) · [Core concepts](#core-concepts) · [Get started](#get-started) · [Documentation](#documentation) · [Development](#development) · [Status](#status)
 
-> **Stop supervising every agent. Start shipping a repeatable engineering system.**
+> **A workflow engine for autonomous agents**
 
 ## What it is
 
-Paseo Playbooks turns "what happens next?" into versioned YAML. Investigate, implement,
-review, test, ask for approval, wait, retry, and recover, with specialist agents for
-judgment, scripts for facts, and explicit human gates for consequential decisions.
-The workflow lives in your repository, reviewed and validated like other code, not hidden
-in a chat or one long prompt.
+Paseo Playbooks lets agents decide how to complete each step. You define when work
+needs an independent review, a passing test or human approval in a YAML file you
+version alongside your code. If a step fails, restart it without repeating completed work.
 
 The Playbooks panel makes the entire process visible across every workspace:
 

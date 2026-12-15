@@ -1,14 +1,6 @@
-**Arrêtez de superviser chaque agent. Livrez avec un système d'ingénierie reproductible.**
+**Un moteur de workflows pour agents autonomes**
 
-Playbooks transforme « que se passe-t-il ensuite ? » en YAML versionné dans votre dépôt. Un
-agent manager l'exécute étape par étape, chaque étape confiée à un sous-agent ou à un script,
-en parallèle ou en boucle, et s'arrête aux validations humaines pour vous laisser décider. Des
-agents spécialisés pour le jugement, des scripts pour les faits, et un graphe relu et versionné
-comme n'importe quel code.
-
-Playbooks transforme un workflow multi-agents en un fichier YAML dans votre dépôt. Un agent
-manager l'exécute étape par étape, chaque étape confiée à un sous-agent, et s'arrête aux
-validations humaines (gates) pour vous laisser décider.
+Laissez les agents choisir comment réaliser chaque étape. Définissez les contrôles indépendants et les validations humaines en YAML versionné. Relancez une étape en échec sans refaire le travail terminé.
 
 ## Exemple
 
