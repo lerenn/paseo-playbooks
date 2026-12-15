@@ -699,6 +699,7 @@ printf '%s' '{"status":"ready"}'
     const { call, dir, runtime, store, paseo } = await queueFixture();
     const check = path.join(dir, "check");
     await writeFile(check, `#!/bin/sh
+cat >/dev/null
 echo checked >> checks
 printf '%s' '{"status":"waiting","blockers":[{"ref":"pr","detail":"open"}],"state":{"dependency":"pr"}}'
 `, { mode: 0o700 });
