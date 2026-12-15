@@ -526,8 +526,8 @@ npm version patch --no-git-tag-version   # or minor / major
 ```
 
 When a new version reaches `main`, the Release workflow tags it `vX.Y.Z` and creates a GitHub
-release. To update the official listing on paseo.sh/plugins, run the `update-official-plugin`
-skill (`.agents/skills/update-official-plugin/`): it opens a submission on `getpaseo/plugins`
+release. To update the official listing on paseo.sh/plugins, run the `update-paseo-plugin-store`
+skill in the monorepo root. It opens a submission on `getpaseo/plugins`
 with that tag.
 
 ## Known limits
