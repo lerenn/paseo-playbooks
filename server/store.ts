@@ -67,6 +67,24 @@ export class RunStore {
     this.listeners.push(listener);
   }
 
+  private readonly observers: Array<(id: string, run: Run | null) => void> = [];
+
+  /** Replay the loaded runs and follow persisted creations, changes and removals. */
+  observeRuns(observer: (id: string, run: Run | null) => void): void {
+    this.observers.push(observer);
+    for (const [id, run] of this.runs) observer(id, run);
+  }
+
+  private observed(id: string, run: Run | null): void {
+    for (const observer of this.observers) {
+      try {
+        observer(id, run);
+      } catch (error) {
+        console.error("[playbooks] run observer failed:", error);
+      }
+    }
+  }
+
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     for (const name of await readdir(this.dir)) {
@@ -124,6 +142,7 @@ export class RunStore {
       if (events.length > 0) await this.commit(run, working, events);
       await this.write(working);
       this.runs.set(id, working);
+      this.observed(id, working);
       for (const listener of this.changeListeners) {
         try {
           listener(run, working);
@@ -142,6 +161,7 @@ export class RunStore {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
     await this.write(run);
     this.runs.set(run.id, run);
+    this.observed(run.id, run);
   }
 
   /**
@@ -197,6 +217,7 @@ export class RunStore {
   async delete(id: string): Promise<void> {
     await (this.queues.get(id) ?? Promise.resolve());
     this.runs.delete(id);
+    this.observed(id, null);
     this.queues.delete(id);
     await rm(path.join(this.dir, `${id}.json`), { force: true });
     await this.log.remove(id);
