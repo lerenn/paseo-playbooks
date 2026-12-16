@@ -65,13 +65,13 @@ export const ManagerCompactSchema = z.union([
 ]);
 export type ManagerCompact = z.infer<typeof ManagerCompactSchema>;
 /**
- * Whether a run has a Playbook Manager: `always_on` (default) is one agent that drives the run from start to end;
+ * Whether a run has a Playbook Manager: `caller` (default) reuses the caller, `dedicated` (legacy `always_on`) is one agent that drives the run from start to end;
  * `none` has no manager agent: the plugin starts steps, applies reports, opens gates and stops the run on failure.
  */
-export const ManagerModeSchema = z.enum(["always_on", "none"]);
+export const ManagerModeSchema = z.enum(["caller", "dedicated", "always_on", "none"]);
 export type ManagerMode = z.infer<typeof ManagerModeSchema>;
 /** Used when neither the playbook nor `defaults/main.yaml` sets `manager.mode`. */
-export const DEFAULT_MANAGER_MODE: ManagerMode = "always_on";
+export const DEFAULT_MANAGER_MODE: ManagerMode = "caller";
 
 /**
  * The watchdog for a reported step the manager has not acted on (`manager.nudge`): after `afterMs` of waiting, with the
@@ -627,7 +627,7 @@ export const PlaybookSchema = z.object({
     .default({}),
   /** `manager.mode`: `none` = no manager agent, the plugin drives the run. Unset on runs from before it (= always_on). */
   startAfter: StartAfterSchema.optional(),
-  managerMode: ManagerModeSchema.default(DEFAULT_MANAGER_MODE),
+  managerMode: ManagerModeSchema.default("always_on"),
   /** How long an exhausted `provider/model` is skipped before it is tried again (`providers.exhausted_for`), in ms. */
   exhaustedForMs: z.number().default(DEFAULT_EXHAUSTED_FOR_MS),
   /** What a step does when every provider of its role is out of tokens (`providers.on_exhausted`). */
@@ -1133,6 +1133,9 @@ export const JobSchema = z.object({
   id: z.string(),
   /** The handing-off run and step, and the attempt that handed it off. */
   fromRunId: z.string(),
+  /** Snapshot at handoff. Absent for jobs written before provenance was recorded. */
+  fromPlaybook: z.string().optional(),
+  fromManagerAgentId: z.string().nullable().optional(),
   fromStepId: z.string(),
   attempt: z.number().int().positive(),
   /** A short label for the panel, e.g. the handing-off run's playbook title. */
@@ -1308,6 +1311,8 @@ export const RunSchema = z.object({
   projectId: z.string(),
   branch: z.string().nullable(),
   managerAgentId: z.string(),
+  /** Original caller binding. A replaced manager is a separate agent. */
+  callerManagerId: z.string().optional(),
   /** Durable manager-only handoffs; no step or gate is restarted. */
   managerRecoveries: z.array(z.object({
     from: z.string(), to: z.string(), target: z.string(), thinking: z.string().nullable(),

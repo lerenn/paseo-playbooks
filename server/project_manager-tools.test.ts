@@ -9,10 +9,10 @@ const runtime = {} as Runtime;
 describe("the ProjectPlaybooksManager's tools", () => {
   const given = [...projectManagerStartTools(runtime), ...runTools(runtime), getProjectPlaybooksManagerTool(), validateTool(runtime), projectManagerTool(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)].map((tool) => tool.name);
 
-  it("gets start_playbook and list_playbooks, and no other manager tool", () => {
-    expect(projectManagerStartTools(runtime).map((tool) => tool.name).sort()).toEqual(["list_playbooks", "start_playbook"]);
+  it("can drive its own runs and inherited batches", () => {
+    expect(projectManagerStartTools(runtime).map((tool) => tool.name).sort()).toEqual(["complete_step", "escalate_gate", "list_playbooks", "nudge_step", "request_gate", "resume", "settle_job", "start_playbook", "start_step"]);
     expect(managerTools(runtime).map((tool) => tool.name)).toEqual(expect.arrayContaining(["start_playbook", "settle_job"]));
-    expect(given).not.toContain("settle_job");
+    expect(given).toContain("settle_job");
   });
 
   it("is given every plugin tool it is preapproved for", () => {

@@ -253,6 +253,10 @@ const jobFields = {
   projectId: z.string(),
   workspaceDir: z.string(),
   jobId: z.string(),
+  fromRunId: z.string().optional(),
+  fromStepId: z.string().optional(),
+  fromPlaybook: z.string().optional(),
+  fromManagerAgentId: z.string().nullable().optional(),
   /** The job's label: the handing-off run's playbook title. */
   label: z.string(),
   /** The stage the event is about (null when it is not about one: a withdrawn job, a pipeline that failed). */
@@ -394,6 +398,10 @@ export function publicJobEvents(run: Run, events: readonly DomainEvent[]): Publi
       workspaceDir: run.workspaceDir,
       jobId,
       label: job(run, jobId)?.label ?? "",
+      fromRunId: job(run, jobId)?.fromRunId,
+      fromStepId: job(run, jobId)?.fromStepId,
+      fromPlaybook: job(run, jobId)?.fromPlaybook,
+      fromManagerAgentId: job(run, jobId)?.fromManagerAgentId,
       stage,
       batchRunId,
       station: stage,

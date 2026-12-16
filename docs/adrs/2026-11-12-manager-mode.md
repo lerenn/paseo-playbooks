@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by 2026-12-16-caller-managers.md
 
 ## Context
 

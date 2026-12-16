@@ -45,6 +45,15 @@ function fillTitle(template: string, inputs: Record<string, unknown>): string | 
   return complete ? text : null;
 }
 
+/** A flag can precede the ticket in the resolved inputs, including enum strings like "false". */
+function inputHeadline(inputs: Record<string, unknown>): string | undefined {
+  for (const value of [inputs.request, inputs.ticket, ...Object.values(inputs)]) {
+    if (typeof value !== "string" && typeof value !== "number") continue;
+    const text = sanitizeWorkspaceName(String(value));
+    if (text && !/^(true|false)$/i.test(text)) return text.slice(0, 60).trimEnd();
+  }
+}
+
 /**
  * The title of a run's new workspace, the one place it is computed. In order: the name chosen by the caller
  * (`start_playbook`'s `workspaceName`), the playbook's `workspace.title` filled from the run's inputs (when it
@@ -55,6 +64,6 @@ export function workspaceTitle(playbookTitle: string, inputs: Record<string, unk
   if (chosen) return chosen;
   const filled = template ? sanitizeWorkspaceName(fillTitle(template, inputs)) : undefined;
   if (filled) return filled;
-  const headline = String(inputs.request ?? Object.values(inputs)[0] ?? "").slice(0, 60);
+  const headline = inputHeadline(inputs);
   return `${playbookTitle}${headline ? `: ${headline}` : ""}`;
 }

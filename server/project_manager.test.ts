@@ -9,7 +9,7 @@ import { Runtime } from "./runtime";
 import { PROJECT_PLAYBOOKS_MANAGER_LABEL, PROJECT_PLAYBOOKS_MANAGER_PASEO_TOOLS, PROJECT_PLAYBOOKS_MANAGER_PLUGIN_TOOLS, projectManagerPrompt } from "./project_manager";
 import { createProjectPlaybooksManagerStarter } from "./starter";
 import { RunStore } from "./store";
-import { runTools, projectManagerStartTools } from "./tools";
+import { runTools, projectManagerStartTools, validateTool } from "./tools";
 
 const temps: string[] = [];
 const runtimes: Runtime[] = [];
@@ -288,7 +288,7 @@ async function setup(projects: Record<string, boolean>, options: { debounceMs?: 
 }
 
 describe("a project's ProjectPlaybooksManager", () => {
-  async function verifiedLaunchFixture(playbookOptions = "") {
+  async function verifiedLaunchFixture(playbookOptions = "", managerMode: "dedicated" | "caller" | "none" = "dedicated") {
     const fixture = await setup({ shop: false });
     const { roots, dir, paseo, runtime, created } = fixture;
     const root = roots.shop!;
@@ -356,7 +356,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     Object.assign(paseo.workspaces, {
       list: async () => ({ entries: (await Promise.all([ref(manager.workspaceId).refresh(), (terminal.hideWorkspace ? undefined : target?.refresh())])).filter(Boolean), pageInfo: { nextCursor: null } }),
     });
-    const call = (request_id?: string, service = runtime) => projectManagerStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", inputs: { issue: "T-1" }, autoStart: true, waitForPreflightMs: 0, request_id }, {
+    const call = (request_id?: string, service = runtime) => projectManagerStartTools(service).find(({ name }) => name === "start_playbook")!.execute({ playbook: "verified", managerMode, inputs: { issue: "T-1" }, autoStart: true, waitForPreflightMs: 0, request_id }, {
       agent: { id: manager.agentId, workspaceId: manager.workspaceId, cwd: root },
     } as never);
     const recover = (service: Runtime, runId: string) => runTools(service).find(({ name }) => name === "recover_launch")!.execute({
@@ -365,9 +365,34 @@ describe("a project's ProjectPlaybooksManager", () => {
     return { ...fixture, call, recover, terminal, remote, sha, git, targetId };
   }
 
+  it("discovers, validates and launches a verified target from a different conversation", async () => {
+    const { runtime, store, sha } = await verifiedLaunchFixture();
+    const call = (name: string, args: Record<string, unknown> = {}) => {
+      const t = [...projectManagerStartTools(runtime), validateTool(runtime)].find(t => t.name === name)!;
+      return t.execute(t.input.parse({ projectId: "shop", ...args }), { agent: { id: "hub", workspaceId: "unrelated", cwd: "/" } } as never);
+    };
+    expect((await call("list_playbooks")).structuredContent).toMatchObject({ playbooks: [{ id: "verified" }] });
+    expect((await call("validate_playbooks")).structuredContent).toMatchObject({ sha, results: [{ valid: true }] });
+    expect((await call("validate_playbooks", { path: "/" })).isError).toBe(true);
+    expect((await call("list_playbooks", { projectId: "unknown" })).isError).toBe(true);
+    const request = { playbook: "verified", inputs: { issue: "T-1" }, request_id: "ship" };
+    expect((await call("start_playbook", { ...request, workspaceId: "wrong" })).isError).toBe(true);
+    const launch = await call("start_playbook", request);
+    expect(launch.isError, launch.text).toBeFalsy();
+    expect(store.list()).toMatchObject([{ projectId: "shop", managerAgentId: "hub", workspaceId: "verified-workspace" }]);
+    expect((await call("start_playbook", { ...request, projectId: "different" })).isError).toBe(true);
+  });
+
   function reservedRunId(created: Awaited<ReturnType<typeof verifiedLaunchFixture>>["created"]) {
     return (created.workspaces[1]?.metadata as Record<string, { runId: string }> | undefined)?.["playbooks.launch"]?.runId ?? "";
   }
+
+  it("keeps the project conversation as manager of a verified caller launch", async () => {
+    const { call, created, store } = await verifiedLaunchFixture("", "caller");
+    await call();
+    await vi.waitFor(() => expect(store.list()).toMatchObject([{ workspaceId: "verified-workspace", managerAgentId: "agent-1" }]));
+    expect(created.agents).toHaveLength(1);
+  });
 
   it("starts from the fetched origin commit and creates only one workspace and manager during a cold launch", async () => {
     const { call, created, terminal, store, sha, sent, git, runtime } = await verifiedLaunchFixture();
@@ -478,7 +503,7 @@ describe("a project's ProjectPlaybooksManager", () => {
   });
 
   it("recovers a verified managerless launch after the plugin reloads", async () => {
-    const { call, recover, created, terminal, store, paseo } = await verifiedLaunchFixture("manager: { mode: none }\n");
+    const { call, recover, created, terminal, store, paseo } = await verifiedLaunchFixture("manager: { mode: none }\n", "none");
     terminal.failProvision = true;
     await expect(call()).resolves.toMatchObject({ isError: true });
     const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;

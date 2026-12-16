@@ -497,7 +497,7 @@ const RawWorkspaceSchema = z
     /** Archive the run's own Paseo workspace (with its agents) when the run is archived, if nothing is lost. Default true. */
     archive_with_run: z.boolean().optional(),
     /** Archive the workspace of a run that completed or was canceled this long after it ended (a duration such as 6h), or `never`. Default 6h. */
-    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. Without it: `<playbook title>: <first input>`. */
+    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. The default uses the playbook title and a headline from the inputs. */
     title: z.string().min(1).optional(),
     /** Origin branch used to create an ordinary run workspace. */
     base: z.string().refine((value) => value.startsWith("origin/") && branchNameProblem(value.slice("origin/".length)) === null, {
@@ -571,9 +571,9 @@ type RawIsolation = z.infer<typeof RawIsolationSchema>;
 
 /** `manager.mode` / `manager.lifecycle`: the value, or the message that refuses it. */
 function parseManagerMode(value: string): string {
-  if (value === "always_on" || value === "none") return value;
+  if (value === "caller" || value === "dedicated" || value === "always_on" || value === "none") return value;
   if (value === "on_demand") return "`on_demand` is not supported yet (planned; use `always_on` or `none`)";
-  return `"${value}" is not a manager mode: use \`always_on\` (default) or \`none\``;
+  return `"${value}" is not a manager mode: use \`caller\` (default), \`dedicated\`, \`always_on\` or \`none\``;
 }
 
 /** A playbook's isolation over the defaults': the playbook's own fields win, field by field. */
@@ -926,7 +926,7 @@ const RawPlaybookSchema = z.object({
         compact: ManagerCompactSchema.optional(),
         /** The watchdog for a reported step the manager has not acted on. */
         nudge: RawManagerNudgeSchema.optional(),
-        /** `always_on` (default): a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
+        /** `caller` (default) or `dedicated`: a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
         mode: z.string().optional(),
       })
       .strict()
