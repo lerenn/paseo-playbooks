@@ -63,6 +63,7 @@ echo '{"summary": "planned", "outputs": {"ready": ["a", "b", "c"], "base": "main
 
 const CHILD = `
 title: Child
+manager: { mode: dedicated }
 inputs:
   item: { type: string, required: true }
   base: { type: string }
@@ -254,7 +255,7 @@ describe("fan-out runs", () => {
   it.each([true, false])("propagates background workspace creation through descendants when configured as %s", async (background) => {
     const outer = SPAWN.replace("max_active: 2", `max_active: 1\n      background: ${background}`);
     const inner = parent(SPAWN.replace("playbook: child", "playbook: leaf").replace("max_active: 2", "max_active: 1\n      background: false"))
-      .replace("title: Parent", "title: Child\ninputs: { item: {}, base: {} }");
+      .replace("title: Parent", "title: Child\nmanager: { mode: dedicated }\ninputs: { item: {}, base: {} }");
     const ctx = await setup({ "parent.yaml": parent(outer), "child.yaml": inner, "leaf.yaml": CHILD });
     await startParent(ctx);
     await until(() => ctx.created.length === 1);
@@ -652,4 +653,17 @@ describe("replaced fan-out children", () => {
     const saved = { key: "a", index: 0, item: "1", status: "completed", runId: "run_x" };
     expect(FanoutChildSchema.parse(saved).previous).toEqual([]);
   });
+});
+
+it("inherits the active parent manager for fan-out items without a mode", async () => {
+  const ctx = await setup({ "parent.yaml": parent(SPAWN), "child.yaml": CHILD.replace("manager: { mode: dedicated }", "") });
+  const run = await startParent(ctx);
+  await until(() => ctx.store.list().length === 3);
+  const children = ctx.store.list().filter(child => child.parent?.runId === run.id);
+  expect(children).toHaveLength(2);
+  for (const child of children) {
+    expect(child.managerAgentId).toBe(run.managerAgentId);
+    expect(child.workspaceId).not.toBe(run.workspaceId);
+  }
+  expect(ctx.createAgent).not.toHaveBeenCalled();
 });

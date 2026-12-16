@@ -9,7 +9,7 @@ import { EVENT_AREAS, RunStore } from "./store";
 import * as engine from "./engine";
 import { verifyLog } from "./event-core";
 import { checkTypes, matchesFilter } from "./bus";
-import { JOB_TYPES } from "./job-events";
+import { JOB_TYPES, publicJobEvents } from "./job-events";
 import { managerTools, runTools } from "./tools";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
@@ -1320,4 +1320,131 @@ describe("requeue_job: a settled job goes back on the pipeline", () => {
     await expect(runtime.requeueJob(pipelineOf(store).id, id, "x")).rejects.toThrow(/normal finish/);
     expect(pipelineOf(store).jobs[0]).toMatchObject({ status: "settled", outcome: "done", reopens: [] });
   });
+});
+
+describe("conversation-owned pipelines", () => {
+  function invoke(runtime: Runtime, id: string, name: string, input: unknown) {
+    const tool = [...managerTools(runtime), ...runTools(runtime)].find(t => t.name === name)!;
+    return tool.execute(tool.input.parse(input), { agent: { id, workspaceId: "ws-hub", cwd: "/" } } as never);
+  }
+  const start = (runtime: Runtime, id: string, takeOver = false) =>
+    invoke(runtime, id, "start_playbook", { playbook: "apply", managerMode: "caller", takeOver });
+
+  it("serializes concurrent claims and handoffs, keeps the queue, and never resets an ended pipeline", async () => {
+    const { runtime, store, created } = await setup();
+    const [a, b] = await Promise.all([start(runtime, "a"), start(runtime, "b"),
+      runtime.startPlaybook({ id: "origin", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" })]);
+    expect([a, b].filter(r => r.isError)).toHaveLength(1);
+    await until(() => pipelineOf(store).jobs.length === 1);
+    const pipeline = pipelineOf(store);
+    expect(["a", "b"]).toContain(pipeline.managerAgentId);
+    expect(created).toHaveLength(1);
+    expect((await start(runtime, pipeline.managerAgentId)).isError).toBeFalsy();
+    expect(pipelineOf(store).id).toBe(pipeline.id);
+    expect((await start(runtime, "replacement", true)).structuredContent).toMatchObject({ runId: pipeline.id, managerAgentId: "replacement" });
+    await runtime.cancelRun(pipeline.id, "stop", null);
+    expect((await start(runtime, "other")).isError).toBe(true);
+    expect(created).toHaveLength(1);
+  });
+
+  it("adopts without disturbing a gate, keeps ownership on disk and inherits only in future batches", async () => {
+    const { runtime, store, sent, dir, paseo, archived } = await setup();
+    const source = await runtime.startPlaybook({ id: "origin", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" });
+    await until(() => Boolean(batchAt(store, "dev")));
+    const dev = batchAt(store, "dev")!;
+    await runtime.requestGate(dev.managerAgentId, dev.id, "dev", "ready?", "");
+    const before = pipelineOf(store);
+    const job = before.jobs[0]!;
+    expect(job).toMatchObject({ fromRunId: source.id, fromStepId: "apply", fromPlaybook: "pr", fromManagerAgentId: "origin" });
+    const adopt = await start(runtime, "release");
+    expect(adopt.structuredContent).toMatchObject({ runId: before.id, batches: [{ runId: dev.id, managerAgentId: dev.managerAgentId, gates: [{ stepId: "dev" }] }] });
+    expect(pipelineOf(store).jobs).toEqual(before.jobs);
+    expect(sent.some(item => item.agentId === "release")).toBe(false);
+    await runtime.dispose();
+    const disk = new RunStore(path.join(dir, "runs"));
+    await disk.init();
+    const next = new Runtime(disk, { autoStartAgents: false });
+    runtimes.push(next);
+    await next.attach(paseo as never);
+    expect(pipelineOf(disk).managerAgentId).toBe("release");
+    await next.decideGate(dev.id, "dev", { decision: "approved", comment: null, by: null, via: "panel", now: now() });
+    await until(() => Boolean(batchAt(disk, "prd")));
+    const prd = batchAt(disk, "prd")!;
+    expect(prd.managerAgentId).toBe("release");
+    expect(prd.workspaceId).toBe(before.workspaceId);
+    expect(archived).not.toContain("release");
+    await expect(next.notifyOrigin("stranger", job.id, "info")).rejects.toThrow(/responsible/);
+    await expect(next.notifyOrigin("release", job.id, "update")).resolves.toMatchObject({ status: "delivered", fromRunId: source.id });
+    expect(sent.at(-1)).toMatchObject({ agentId: "origin", text: expect.stringContaining(job.id) });
+    expect(pipelineOf(disk).jobs[0]!.followUps).toEqual([]);
+    const current = await invoke(next, "release", "get_run", { runId: before.id });
+    expect(current.structuredContent).toMatchObject({ jobs: [{ fromManagerAgentId: "origin" }], batches: [{ runId: prd.id }] });
+  });
+
+  it("allows explicit ownership changes only for the expected live manager, including races", async () => {
+    const { runtime, store } = await setup();
+    await start(runtime, "owner");
+    const runId = pipelineOf(store).id;
+    const claim = (id: string, expectedManagerId?: string) => invoke(runtime, id, "adopt_run", { runId, takeOver: true, expectedManagerId });
+    expect((await claim("other")).isError).toBe(true);
+    const race = await Promise.all([claim("b", "owner"), claim("c", "owner")]);
+    expect(race.filter(r => !r.isError)).toHaveLength(1);
+    const current = pipelineOf(store).managerAgentId;
+    expect((await claim(current)).isError).toBeFalsy();
+    await runtime.onAgentArchived(current);
+    expect((await invoke(runtime, "d", "list_runs", { orphaned: true })).structuredContent).toMatchObject({ runs: [{ runId }] });
+    expect((await invoke(runtime, "d", "adopt_run", { runId })).isError).toBeFalsy();
+    expect((await invoke(runtime, "d", "list_runs", { managedByMe: true })).structuredContent).toMatchObject({ runs: [{ runId }] });
+  });
+});
+
+it("transfers one paused batch without losing gate, worker state, queued messages or sibling ownership", async () => {
+  const { runtime, store, sent } = await setup();
+  const origin = await runtime.startPlaybook({ id: "m", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" });
+  await until(() => Boolean(batchAt(store, "dev")));
+  const batch = batchAt(store, "dev")!;
+  const old = batch.managerAgentId;
+  await runtime.requestGate(old, batch.id, "dev", "ready?", "details");
+  await runtime.pauseRun(batch.id);
+  await store.mutate(batch.id, run => { run.inbox.push("queued update"); });
+  const before = store.get(batch.id)!;
+  const agent = { id: "replacement", workspaceId: "hub" };
+  await expect(runtime.adoptRun(agent, batch.id, true, "stale")).rejects.toThrow(/changed/);
+  const adopted = await runtime.adoptRun(agent, batch.id, true, old);
+  expect(adopted).toMatchObject({
+    workspaceId: before.workspaceId, pausedAt: before.pausedAt, steps: before.steps,
+    outputs: before.outputs, gates: before.gates, inbox: before.inbox, jobs: before.jobs,
+  });
+  expect(store.get(origin.id)!.managerAgentId).toBe("m");
+  expect(() => runtime.ownedRun(old, batch.id)).toThrow(/another manager/);
+  await runtime.resumeRun(batch.id);
+  await runtime.deliver(batch.id);
+  expect(sent.some(m => m.agentId === "replacement" && m.text.includes("queued update"))).toBe(true);
+});
+
+it("retains origin through settlement and reports unavailable delivery without consuming follow-ups", async () => {
+  const { runtime, store, unavailable, paseo } = await setup();
+  const queued: unknown[] = [];
+  store.onEvents((run, events) => queued.push(...publicJobEvents(run, events)));
+  const from = await runtime.startPlaybook({ id: "origin", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" });
+  await until(() => Boolean(batchAt(store, "dev")));
+  const batch = batchAt(store, "dev")!;
+  const job = batch.jobs[0]!;
+  expect(queued).toContainEqual(expect.objectContaining({ type: "job.queued", payload: expect.objectContaining({ fromRunId: from.id, fromManagerAgentId: "origin", fromPlaybook: "pr", fromStepId: "apply" }) }));
+  const legacy = { ...job };
+  delete legacy.fromManagerAgentId;
+  delete legacy.fromPlaybook;
+  expect(runtime.jobOrigin(legacy)).toMatchObject({ fromManagerAgentId: "origin", fromPlaybook: "pr" });
+  await runtime.settleJob(batch.managerAgentId, batch.id, job.id, { outcome: "rejected", outputs: {}, summary: "rework needed" });
+  const send = () => runtime.notifyOrigin(batch.managerAgentId, job.id, "please investigate");
+  unavailable.add("origin");
+  await expect(send()).resolves.toMatchObject({ status: "unavailable" });
+  const ref = paseo.agents.ref;
+  vi.spyOn(paseo.agents, "ref").mockImplementation(id => id === "origin" ? {
+    ...ref(id), refresh: async () => ({ agent: { ...(await ref(id).refresh()).agent, archivedAt: now() as never } }),
+  } : ref(id));
+  await expect(send()).resolves.toMatchObject({ status: "archived" });
+  const pipeline = pipelineOf(store);
+  expect(runtime.followUpPending(pipeline, pipeline.jobs[0]!)).toBe(true);
+  expect(pipeline.jobs[0]!.followUps).toEqual([]);
 });

@@ -329,10 +329,12 @@ describe("Runtime.restartRun", () => {
     expect(store.get("run_r")!.workspaceId).toBe("ws2");
   });
 
-  it("refuses a takeover from an agent of another workspace", async () => {
+  it("allows takeover across workspaces within a project only", async () => {
     const { store, runtime } = await stored(false);
-    await expect(runtime.restartRun("run_r", "implement", null, "agent-z", "agent", { id: "agent-z", workspaceId: "other" })).rejects.toThrow(/only an agent of that workspace/);
+    await expect(runtime.restartRun("run_r", "implement", null, "agent-z", "agent", { id: "agent-z", workspaceId: "foreign" })).rejects.toThrow(/this project/);
     expect(store.get("run_r")).toMatchObject({ status: "canceled", managerAgentId: "m" });
+    await runtime.restartRun("run_r", "implement", null, "agent-z", "agent", { id: "agent-z", workspaceId: "other" });
+    expect(store.get("run_r")).toMatchObject({ workspaceId: "ws", managerAgentId: "agent-z", callerManagerId: "agent-z" });
   });
 });
 

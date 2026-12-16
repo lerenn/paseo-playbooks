@@ -571,9 +571,9 @@ type RawIsolation = z.infer<typeof RawIsolationSchema>;
 
 /** `manager.mode` / `manager.lifecycle`: the value, or the message that refuses it. */
 function parseManagerMode(value: string): string {
-  if (value === "always_on" || value === "none") return value;
+  if (value === "caller" || value === "dedicated" || value === "always_on" || value === "none") return value;
   if (value === "on_demand") return "`on_demand` is not supported yet (planned; use `always_on` or `none`)";
-  return `"${value}" is not a manager mode: use \`always_on\` (default) or \`none\``;
+  return `"${value}" is not a manager mode: use \`caller\` (default), \`dedicated\`, \`always_on\` or \`none\``;
 }
 
 /** A playbook's isolation over the defaults': the playbook's own fields win, field by field. */
@@ -926,7 +926,7 @@ const RawPlaybookSchema = z.object({
         compact: ManagerCompactSchema.optional(),
         /** The watchdog for a reported step the manager has not acted on. */
         nudge: RawManagerNudgeSchema.optional(),
-        /** `always_on` (default): a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
+        /** `caller` (default) or `dedicated`: a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
         mode: z.string().optional(),
       })
       .strict()

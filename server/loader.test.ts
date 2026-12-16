@@ -1055,6 +1055,9 @@ after:
     const step = "steps:\n  - { id: a, role: { name: reviewer } }\n";
     const plain = await workspace({ "pr.yaml": step });
     expect((await loadPlaybooks(plain)).entries[0]!.playbook!.managerInstructions).toEqual([]);
+    expect((await loadPlaybooks(plain)).entries[0]!.playbook!.managerMode).toBe("caller");
+    const dedicated = await workspace({ "pr.yaml": `manager: { mode: dedicated }\n${step}` });
+    expect((await loadPlaybooks(dedicated)).entries[0]!.playbook!.managerMode).toBe("dedicated");
     const empty = await workspace({ "pr.yaml": step, "defaults/manager.md": "\n" });
     expect((await loadPlaybooks(empty)).entries[0]!.errors.join("\n")).toMatch(/defaults\/manager\.md: empty/);
     const unknown = await workspace({ "pr.yaml": `manager: { mode: default }\n${step}` });

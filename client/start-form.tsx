@@ -104,8 +104,8 @@ export function StartForm(props: {
   const current = props.target === "current" && !deferred;
   /** A manager.mode: none playbook has no agent to choose: the plugin drives it, in this workspace for the "current" target. */
   const managerless = playbook.managerMode === "none";
-  /** The current agent: the most recent agent of the workspace that manages no active run. */
-  const manager = current && !managerless ? agents.data?.agents.find((agent) => !agent.managing) ?? null : null;
+  /** The current agent: the most recent eligible conversation can manage multiple runs. */
+  const manager = current && !managerless ? agents.data?.agents[0] ?? null : null;
   const blocked = current && !managerless && (agents.isLoading || manager === null);
   /** Descriptions the user opened with the (i) icon: shown inline under the row, until toggled again. */
   const [info, setInfo] = useState<Set<string>>(() => new Set());

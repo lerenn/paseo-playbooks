@@ -63,6 +63,7 @@ echo '{"summary": "planned", "outputs": {"ready": ["a", "b"], "base": "main"}}'
 
 const CHILD = `
 title: Child
+manager: { mode: dedicated }
 inputs:
   item: { type: string, required: true }
   base: { type: string }
@@ -145,6 +146,7 @@ const end = (ctx: Ctx, runId: string, status: "completed" | "failed", outputs: R
 
 const REFILL = `
 title: Refill
+manager: { mode: dedicated }
 inputs:
   done: { type: string }
 outputs:

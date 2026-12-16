@@ -111,7 +111,7 @@ manager:               # settings of the manager agent when Start creates a new 
   mode: default
   compact: { above_tokens: 150000 }  # when to /compact the manager: never | on_step | on_gate_decided | { above_tokens: N } (default shown)
   nudge: { enabled: true, after: 3m, max_interval: 30m }  # prompt an idle manager that leaves a reported step waiting (defaults shown; a playbook's manager.nudge wins)
-  # lifecycle: always_on   # repo-wide default of a playbook's `manager: { mode }`: always_on (default) | none (here `mode` is the manager agent's permission mode)
+  # lifecycle: caller   # repo-wide default of a playbook's `manager: { mode }`: caller (default) | dedicated | none (here `mode` is the manager agent's permission mode)
 providers:             # provider failover
   exhausted_for: 1h    # an exhausted provider/model is skipped this long, then tried again (default 1h)
   on_exhausted: fail   # when every provider of a role is out of tokens: fail (to the manager, default) | wait (restart by itself)
@@ -276,7 +276,7 @@ title: Pull request
 description: Investigate, implement, open a PR and babysit it until it is green.
 agent: { model: claude-opus-5-5 }          # optional playbook-wide settings
 concurrency: 1                             # optional: max active runs (or held blocks) in the project
-manager: { prompt: Check the PR exists before accepting implement., compact: on_step, mode: always_on }  # optional: prompt is added to the manager's instructions; compact overrides the default; mode: none = no manager agent, the plugin drives the run (see "Runs with no manager")
+manager: { prompt: Check the PR exists before accepting implement., compact: on_step, mode: caller }  # optional: prompt is added to the manager's instructions; compact overrides the default; mode: none = no manager agent, the plugin drives the run (see "Runs with no manager")
 workspace: { archive: on_end }             # optional: overrides defaults/main.yaml's workspace block
 permissions: { on_request: escalate }      # optional: overrides defaults/main.yaml's permissions block (authorize | escalate | deny)
 isolation: { mode: worktree, submodules: none }  # optional: each run works in its own git worktree (see "Isolated runs"); the string form `isolation: worktree` also works
@@ -602,7 +602,7 @@ nesting), at most 200 items and 32,000 characters. It is stored and rendered as 
 reports one as a JSON array in the last line's `outputs`; an agent reports it as a JSON string.
 
 A **fan-out step** (`fanout:`) starts one run of a playbook of the same folder per item of a list, each in its **own new
-workspace** with its own Playbook Manager, keeps at most `max_active` going, and completes when every run has ended:
+workspace** with the parent manager by default, keeps at most `max_active` going, and completes when every run has ended:
 
 ```yaml
 - id: spawn
@@ -817,8 +817,8 @@ steps:
 ```
 
 - **Stages:** each has a waiting list and runs **one batch at a time**. A batch is an
-  ordinary run of the stage's steps, with its own Playbook Manager in the shared workspace;
-  the stage's previous manager is archived when the next batch leaves. Stages run in
+  ordinary run in the shared workspace. An owned pipeline assigns its conversation to new batches.
+  Only a dedicated batch manager can be retired when the next batch leaves. Stages run in
   parallel.
 - **`queue: { mode }`:** `fifo` (default) takes the oldest waiting job alone; `merge` takes
   every waiting job (a merge queue). Only on a singleton's top-level steps.
@@ -976,7 +976,7 @@ pipeline has taken the job the step is done and the run simply goes on (typicall
 - A hand-off that leads back to its own playbook is refused.
 - **Rework after an eject:** the batch's manager can start a new run of any playbook with
   `start_playbook(playbook, inputs)`. It gets a new workspace (branched off
-  the pipeline's) and its own Playbook Manager; the batch's manager does not manage it. Write
+  the pipeline's) and a dedicated manager when you pass `managerMode: "dedicated"`. Write
   in the singleton's playbook when to do it, e.g. in the prompt of the step that ejects:
   "after `settle_job(… outcome: ejected)`, call `start_playbook` with playbook `pr-to-prod`,
   inputs `{ pr_urls, ticket }` from the job, and `newWorkspace: true`".
@@ -1428,9 +1428,41 @@ archived, the run does not fail: a new Playbook Manager takes it over and restar
 steps whose agents were archived too. Archiving the manager itself still fails its active
 run; recover it as above.
 
-## Runs with no manager
+## Choosing a manager
 
-`manager: { mode: none }` (default `always_on`; repo-wide default `manager: { lifecycle: none }` in `defaults/main.yaml`;
+By default, the conversation calling `start_playbook` manages the run, even in a new workspace. One conversation can manage multiple runs. Each wake-up identifies the run and workspace. Include `runId` on every manager command.
+
+The launch option `managerMode` overrides `manager.mode` in YAML, then `manager.lifecycle` in repository defaults. Omit all three for `caller`. A launch without a calling agent uses a dedicated manager. Inline blocks share the containing run. Fan-out children inherit its manager unless configured otherwise. Use `dedicated` (legacy `always_on`) for a separate agent or `none` for plugin-driven execution.
+
+```yaml
+manager: { mode: dedicated }
+```
+
+## Managing runs from another conversation
+
+Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.
+
+For example, launch or claim a release pipeline from a conversation on the same daemon.
+
+```json
+{"playbook":"release_trains","projectId":"my-project","managerMode":"caller"}
+```
+
+A first claim creates the singleton only if absent. Repeating it keeps the workspace, queue, decisions and batches. To transfer a live pipeline, pass `takeOver: true`. Supply `expectedManagerId` to guard against a concurrent change. Automatic handoffs never change ownership. New batches inherit the pipeline conversation. Existing batches retain their managers. Unowned pipelines use separate batch managers.
+
+Use `list_runs` with `managedByMe: true` or `orphaned: true` to find work. For a live owner, `adopt_run` requires both takeover and the manager ID observed with `get_run`. An orphan only needs the run ID.
+
+```json
+{"runId":"run_abcdef","takeOver":true,"expectedManagerId":"previous-agent-id"}
+```
+
+Adoption preserves paused state, pending gates, steps and outputs. Read `get_run` for the current batches, approvals and pending follow-ups. Gate requests, failures, escalations and outstanding follow-ups carry run and job IDs. Enqueueing alone does not wake the owner.
+
+Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
+
+### Runs with no manager
+
+`manager: { mode: none }` (default `caller`; repo-wide default `manager: { lifecycle: none }` in `defaults/main.yaml`;
 `on_demand` is not supported yet) makes a run with no Playbook Manager agent: nobody starts it in chat, and
 `managerAgentId` is empty. The plugin starts the ready agent steps (as top-level agents of the run's workspace, not
 subagents), applies every outcome the step agents report, and opens the gates: a human gate shows in the panel

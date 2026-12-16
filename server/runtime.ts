@@ -359,7 +359,7 @@ type InPlaceLaunch = Partial<LaunchRequestKey> & {
 type ExternalRunCheckout = { checkout: PinnedCheckout; definition: RunDefinition };
 const COMPLETION_EVENTS = ["run.completed", "run.failed", "run.canceled", "run.manager_lost"];
 export type FollowUpLaunch = { jobId: string; by: string; endedAt: string | null; reopenCount: number };
-type BackgroundLaunch = { forbidDeferred?: boolean; after?: StartCondition[] | undefined; followUp?: FollowUpLaunch; acknowledge?: (result: LaunchAcknowledgment) => void; requestKey?: LaunchRequestKey };
+type BackgroundLaunch = { takeOver?: boolean | undefined; expectedManagerId?: string | undefined; callerId?: string; managerMode?: "caller" | "dedicated" | "none" | undefined; forbidDeferred?: boolean; after?: StartCondition[] | undefined; followUp?: FollowUpLaunch; acknowledge?: (result: LaunchAcknowledgment) => void; requestKey?: LaunchRequestKey };
 type LaunchJob = LaunchAcknowledgment & {
   request: LaunchIntent["request"];
   reservation: Reservation;
@@ -393,6 +393,8 @@ interface PendingKickoff {
 }
 
 interface Reservation {
+  /** Manager conversation lives independently of the execution workspace. */
+  callerId?: string;
   runId: string;
   projectId: string | null;
   /** null: the workspace's current branch, read when the run is created. */
@@ -747,8 +749,8 @@ export class Runtime {
   readonly runScriptsDir: string;
   /** Worktrees being created, which the orphan sweep must not touch. */
   private readonly creatingWorktrees = new Set<string>();
-  /** Runs started from the panel for a busy agent: agent id → run id, delivered when its turn ends. */
-  private readonly pendingHandoffs = new Map<string, string>();
+  /** Runs started from the panel for a busy agent: agent id → run ids, delivered when its turn ends. */
+  private readonly pendingHandoffs = new Map<string, string[]>();
   /** Script steps in flight, by attempt id: the running check, or the timer of the next one. */
   /** Refill pass runs being created right now in this process (their reservation may not exist yet). */
   private readonly startingPasses = new Set<string>();
@@ -832,6 +834,12 @@ export class Runtime {
     let jobEvents: Promise<unknown> = Promise.resolve();
     store.onEvents((run, events) => {
       for (const event of publicJobEvents(run, events)) {
+        if (run.managerAgentId && ["job.failed", "job.escalated", "job.followup_pending"].includes(event.type)) {
+          jobEvents = jobEvents.then(async () => {
+            await this.enqueue(run.id, [`${event.type} · job ${event.payload.jobId} · stage ${event.payload.stage ?? "-"} · batch ${event.payload.batchRunId ?? "-"}. Check get_run for outstanding decisions and follow-ups.`]);
+            await this.deliver(run.id);
+          }).catch(error => console.error("[playbooks] job notification failed", error));
+        }
         jobEvents = jobEvents.then(() => this.bus.emit(event.type, event.payload, { runId: run.id, source: "pipelines" })).catch((error: unknown) => console.error(`[playbooks] could not emit ${event.type}:`, errorText(error)));
       }
     });
@@ -1115,6 +1123,11 @@ export class Runtime {
       if (!isManagerless(run)) {
         const manager = await this.api().agents.ref(run.managerAgentId).refresh().catch(() => null);
         if (!manager || manager.agent.archivedAt) {
+          if (run.callerManagerId === run.managerAgentId) {
+            // Preserve a caller-owned run for explicit adoption if the conversation disappeared offline.
+            if (manager?.agent.archivedAt) await this.adoptOrphanedRun(run.id, null);
+            return;
+          }
           await this.failManagerLost(run.id, "manager lost", `manager ${run.managerAgentId} ${manager ? "was archived" : "no longer exists"} before the daemon started: the plugin was not running to see who archived it`, null);
           return;
         }
@@ -1198,7 +1211,7 @@ export class Runtime {
    */
   private async wakeStalledManager(runId: string): Promise<void> {
     const run = this.store.get(runId);
-    if (!run || isManagerless(run) || !isActive(run) || isPaused(run) || run.inbox.length > 0 || this.busyManagers.has(run.managerAgentId)) return;
+    if (!run || isPipeline(run) || isManagerless(run) || !isActive(run) || isPaused(run) || run.inbox.length > 0 || this.busyManagers.has(run.managerAgentId)) return;
     const steps = Object.entries(run.steps);
     if (steps.some(([, state]) => state.status === "running")) return;
     if (run.gates.some((gate) => gate.status === "pending")) return;
@@ -1220,8 +1233,14 @@ export class Runtime {
     return this.store.list().filter((run) => run.managerAgentId === agentId);
   }
 
+  private hasActiveSibling(run: Run): boolean {
+    return this.runsOfManager(run.managerAgentId).some(other => other.id !== run.id && isActive(other));
+  }
+
   activeRunOfManager(agentId: string): Run | undefined {
-    return this.runsOfManager(agentId).find((run) => isActive(run));
+    // Unscoped permission requests and questions cannot be attributed to an arbitrary sibling.
+    const active = this.runsOfManager(agentId).filter(run => isActive(run) && !isPipeline(run));
+    return active.length === 1 ? active[0] : undefined;
   }
 
   // ---------------------------------------------------------------- tool permission requests (permissions.on_request)
@@ -1959,9 +1978,70 @@ export class Runtime {
     return null;
   }
 
+  async orphaned(run: Run): Promise<boolean> {
+    if (isManagerless(run)) return false;
+    if (!run.managerAgentId) return true;
+    // A transport error is not proof of orphanhood.
+    const snapshot = await this.api().agents.ref(run.managerAgentId).refresh();
+    return !snapshot || Boolean(snapshot.agent.archivedAt) || snapshot.agent.status === "closed";
+  }
+
+  private async projectRootFor(agentId: string, projectId: string) {
+    if (this.stepRunOf(agentId) || this.deciderOf(agentId)) throw new UserError("Only a coordinator conversation can target a project.");
+    const coordinator = await this.projectManagerRegistry.findByAgent(agentId);
+    if (coordinator && coordinator.projectId !== projectId) throw new UserError("That project is outside this coordinator's scope.");
+    const { projects } = await this.api().projects.list();
+    const target = projects.find(project => project.projectId === projectId);
+    if (!target?.projectRootPath) throw new UserError("Unknown or inaccessible local project.");
+    return target.projectRootPath;
+  }
+
+  async verifiedTarget(agentId: string, projectId: string) {
+    return this.verifiedProjectPlaybooks(projectId, await this.projectRootFor(agentId, projectId));
+  }
+
+  async adoptRun(agent: { id: string; workspaceId: string | null }, runId: string, takeOver = false, expectedManagerId?: string) {
+    const run = this.store.get(runId);
+    if (!run) throw new UserError("Unknown run.");
+    if (this.stepRunOf(agent.id) || this.deciderOf(agent.id)) throw new UserError("A worker cannot adopt runs.");
+    const coordinator = await this.projectManagerRegistry.findByAgent(agent.id);
+    if (coordinator && coordinator.projectId !== run.projectId) throw new UserError("That run is outside this coordinator's scope.");
+    if (!agent.workspaceId || (await this.lookupWorkspace(agent.workspaceId))?.projectId !== run.projectId) await this.projectRootFor(agent.id, run.projectId);
+    return this.transferManager(runId, agent.id, takeOver, expectedManagerId, true);
+  }
+
+  private async transferManager(runId: string, agentId: string, takeOver: boolean, expected: string | undefined, requireExpected: boolean) {
+    return this.managerOperation(runId, async () => {
+      await this.store.mutate(runId, async run => {
+        if (!isActive(run) || run.archivedAt || isManagerless(run)) throw new UserError("Only active managed runs or pipelines can be adopted.");
+        if (run.managerAgentId === agentId) return;
+        if (expected !== undefined && expected !== run.managerAgentId) throw new UserError("Manager changed. Check get_run before retrying.");
+        if (!await this.orphaned(run) && (!takeOver || (requireExpected && !expected))) {
+          throw new UserError("A live manager owns this run. Pass takeOver: true" + (requireExpected ? " with its expectedManagerId." : "."));
+        }
+        engine.replaceManager(run, agentId, "conversation adoption", nowIso());
+        run.callerManagerId = agentId;
+        run.managerQuotaBlockedId = null;
+        run.managerRecoveryPrompt = null;
+      });
+      return this.store.get(runId)!;
+    });
+  }
+
+  pipelineState(run: Run) {
+    if (!isPipeline(run)) return {};
+    return { batches: this.batchesOf(run.id).filter(batch => isActive(batch) || this.followUpsPending(batch.id).length > 0).map(batch => ({
+      runId: batch.id, stage: batch.batch!.stage, status: batch.status, managerAgentId: batch.managerAgentId,
+      gates: batch.gates.filter(g => g.status === "pending").map(g => ({ id: g.id, stepId: g.stepId, summary: g.summary })),
+      jobs: batch.jobs.map(job => job.id), pendingFollowUps: this.followUpsPending(batch.id).map(job => job.id),
+    })) };
+  }
+
   /** The run a manager tool refers to; must belong to that manager. */
   ownedRun(managerId: string, runId: string | undefined): Run {
-    const run = runId ? this.store.get(runId) : this.activeRunOfManager(managerId) ?? this.runsOfManager(managerId)[0];
+    const candidates = runId ? [] : this.runsOfManager(managerId).filter(isActive);
+    if (candidates.length > 1) throw new UserError(`Several active runs (${candidates.map(run => run.id).join(", ")}). Pass runId.`);
+    const run = runId ? this.store.get(runId) : candidates[0] ?? this.runsOfManager(managerId)[0];
     if (!run) throw new UserError(runId ? `unknown run "${runId}"` : "you have no run; call start_playbook first");
     if (isManagerless(run)) throw new UserError(`run ${run.id} has no Playbook Manager (manager.mode: none): the plugin starts its steps, applies the reports, opens the gates and stops the run on a failure by itself. Nothing to start, complete, nudge or request; a human decides its gates in the panel`);
     if (this.recoveringManagers.has(managerId)) throw new UserError("manager recovery is in progress; retry after ownership is settled");
@@ -1988,12 +2068,12 @@ export class Runtime {
 
   private async deliverManager(runId: string): Promise<void> {
     const run = this.store.get(runId);
-    // A pipeline has no manager: nothing to wake.
+    // Automatic handoffs may have created an unowned pipeline.
     if (!run || !run.managerAgentId || isManagerless(run) || (run.inbox.length === 0 && !run.managerRecoveryPrompt) || run.managerQuotaBlockedId === run.managerAgentId || isPaused(run) || this.busyManagers.has(run.managerAgentId)) return;
     if (this.retiredManagers.has(run.managerAgentId)) return;
     const inbox = [...run.inbox];
     const takeover = run.managerRecoveryPrompt;
-    const text = [MANAGER_WAKEUP_ROLE, takeover, ...inbox].filter(Boolean).join("\n\n");
+    const text = [MANAGER_WAKEUP_ROLE, `[playbooks] ${run.id} · ${run.playbook.id} · workspace ${run.workspaceId}. Pass runId "${run.id}" on manager commands.`, takeover, ...inbox].filter(Boolean).join("\n\n");
     if (!text) return;
     try {
       this.busyManagers.add(run.managerAgentId);
@@ -2011,10 +2091,10 @@ export class Runtime {
 
   /** Tracked for every agent: a manager's first turn starts before its run exists. */
   /** The manager just read the full run state: queued wake-ups are stale. */
-  async clearInbox(runId: string): Promise<void> {
+  async clearInbox(runId: string, managerId?: string): Promise<void> {
     if ((this.store.get(runId)?.inbox.length ?? 0) === 0) return;
     await this.store.mutate(runId, (run) => {
-      run.inbox = [];
+      if (!managerId || run.managerAgentId === managerId) run.inbox = [];
     });
   }
 
@@ -2047,7 +2127,7 @@ export class Runtime {
     if (!woke && !gate) return;
     if (this.busyManagers.has(agentId) || this.retiredManagers.has(agentId)) return;
     const runs = this.runsOfManager(agentId).filter((run) => isActive(run));
-    if (runs.length === 0 || runs.some((run) => isPaused(run) || run.inbox.length > 0)) return;
+    if (runs.length !== 1 || runs.some((run) => isPaused(run) || run.inbox.length > 0)) return;
     this.wokenManagers.delete(agentId);
     this.gateManagers.delete(agentId);
     const policy = runs[0]!.playbook.managerCompact;
@@ -2148,7 +2228,7 @@ export class Runtime {
       .workspaces.ref(run.workspaceId)
       .agents.create({
         config: withCodexQuestionGuidance({ ...config, systemPrompt: gateDeciderSystemPrompt(run.playbook, gate, role, choices, run) }),
-        ...(run.managerAgentId ? { parent: run.managerAgentId } : {}),
+        ...this.workerParent(run),
         title: `${run.playbook.title} · ${role.title} · ${gate.id}`,
         labels: { [RUN_LABEL]: run.id, [GATE_LABEL]: gate.id },
       });
@@ -2259,7 +2339,7 @@ export class Runtime {
     manager: { id: string; workspaceId: string | null; cwd: string },
     playbookId: string,
     inputs: Record<string, unknown>,
-    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; inPlaceLaunchId?: string; external?: ExternalRunCheckout; pauseForKickoffRecovery?: boolean; kickoffAfterSave?: boolean; beforeCreate?: (runId: string) => Promise<void> } = {},
+    options: { playbook?: Playbook; name?: string; hold?: boolean; priority?: number; quotaExempt?: boolean; recoveredLaunchId?: string; verifiedLaunchId?: string; inPlaceLaunchId?: string; external?: ExternalRunCheckout; pauseForKickoffRecovery?: boolean; kickoffAfterSave?: boolean; callerManager?: boolean; beforeCreate?: (runId: string) => Promise<void> } = {},
   ): Promise<Run> {
     if (!manager.workspaceId) throw new UserError("this agent has no workspace");
     const workspaceId = manager.workspaceId;
@@ -2343,7 +2423,7 @@ export class Runtime {
         ? { source: "global" as const, ref: null, sha: null, note: null, warning: null }
         : { source: "origin" as const, ...verifiedBase, note: null, warning: null } }
       : created ? await chooseDefinition({ projectId: workspace.projectId, playbook, worktreeDir: created.worktree.path, baseRef: created.worktree.base, baseSha: created.worktree.baseSha, fetchError: created.fetchError }) : undefined;
-    if (chosen) playbook = chosen.playbook;
+    if (chosen) playbook = { ...chosen.playbook, managerMode: playbook.managerMode };
     let run: Run;
     try {
       run = engine.newRun({
@@ -2355,7 +2435,7 @@ export class Runtime {
         branch: worktree?.branch ?? reservation?.branch ?? (await currentRef(workspaceDir)),
         // manager.mode: none: the run has no manager agent (the plugin drives it); `manager` here is only the caller.
         managerAgentId: playbook.managerMode === "none" ? "" : manager.id,
-        workspaceCreated: reservation?.created === true && (!options.recoveredLaunchId || Boolean(this.launchJobs.get(runId)?.followUp)),
+        workspaceCreated: reservation?.created === true && (!options.recoveredLaunchId || Boolean(reservation.callerId || this.launchJobs.get(runId)?.followUp)),
         ...(worktree ? { worktree } : {}),
         ...(chosen ? { definition: chosen.definition } : {}),
         name: runName(options.name),
@@ -2368,6 +2448,7 @@ export class Runtime {
         inputs,
         now: nowIso(),
       });
+      if (reservation?.callerId === manager.id || options.callerManager) run.callerManagerId = manager.id;
       // start_playbook with autoStart: false: the manager starts the steps ready now; later ones start by themselves.
       if (options.hold) run.held = engine.readySteps(run);
       if (worktree?.workspaceSnapshot === null) {
@@ -4378,6 +4459,8 @@ export class Runtime {
     const job: Job = {
       id: `job_${shortId()}`,
       fromRunId: run.id,
+      fromPlaybook: run.playbook.id,
+      fromManagerAgentId: run.managerAgentId || null,
       fromStepId: stepId,
       attempt: run.steps[stepId]!.attempts.length,
       label: `${run.playbook.title} · ${run.id}`,
@@ -4413,22 +4496,24 @@ export class Runtime {
   }
 
   /** The active pipeline of a singleton in the project; created with its workspace when there is none. */
-  private async pipelineOf(playbook: Playbook, projectId: string, sourceDir: string): Promise<Run> {
+  private async pipelineOf(playbook: Playbook, projectId: string, sourceDir: string, owner?: string): Promise<Run> {
     const active = () => this.store.list().find((run) => isPipeline(run) && !isTerminal(run.status) && run.projectId === projectId && run.playbook.id === playbook.id);
     const existing = active();
-    if (existing) return existing;
+    if (existing && !existing.archivedAt) return existing;
+    const prior = this.store.list().find(run => isPipeline(run) && run.projectId === projectId && run.playbook.id === playbook.id);
+    if (prior) throw new UserError(`Pipeline ${prior.id} is inactive. Inspect it with get_run. It will not be recreated.`);
     const key = `${projectId}|${playbook.id}`;
     // Two hand-offs at once must not create two pipelines.
     let creating = this.creatingPipelines.get(key);
     if (!creating) {
-      creating = this.createPipeline(playbook, projectId, sourceDir).finally(() => this.creatingPipelines.delete(key));
+      creating = this.createPipeline(playbook, projectId, sourceDir, owner).finally(() => this.creatingPipelines.delete(key));
       this.creatingPipelines.set(key, creating);
     }
     return creating;
   }
 
   /** Creates the singleton's shared workspace from its branch, and its pipeline run there. */
-  private async createPipeline(playbook: Playbook, projectId: string, sourceDir: string): Promise<Run> {
+  private async createPipeline(playbook: Playbook, projectId: string, sourceDir: string, owner?: string): Promise<Run> {
     const base = playbook.singleton?.branch ?? (await defaultBranch(sourceDir)) ?? undefined;
     if (base) assertBranchName(base, "singleton.branch");
     // Branch off origin's copy: the source checkout's local branch may be far behind.
@@ -4449,13 +4534,22 @@ export class Runtime {
       throw new UserError(entry ? `playbook "${playbook.id}" is not a valid singleton on ${ref ?? "its branch"}: ${entry.errors[0] ?? ""}` : `no playbook "${playbook.id}" on ${ref ?? "its branch"}`);
     }
     const run = engine.newPipelineRun({ id: `run_${id}`, playbook: entry.playbook, workspaceId: created.id, workspaceDir, projectId, branch, now: nowIso() });
+    if (owner) run.managerAgentId = run.callerManagerId = owner;
     await this.store.create(run);
     return run;
   }
 
   /** Start (panel) or start_playbook on a singleton: its pipeline, created with its workspace if needed. */
-  private async startPipeline(sourceDir: string, projectId: string, playbook: Playbook): Promise<Run> {
-    const run = await this.pipelineOf(playbook, projectId, sourceDir);
+  private async startPipeline(sourceDir: string, projectId: string, playbook: Playbook, launch?: BackgroundLaunch): Promise<Run> {
+    const mode = launch?.managerMode ?? playbook.managerMode;
+    if (mode === "none") throw new UserError("A singleton cannot use managerMode none.");
+    const owner = mode === "caller" ? launch?.callerId : undefined;
+    if (launch?.takeOver && !owner) throw new UserError("takeOver requires caller mode.");
+    if (launch?.expectedManagerId && !this.store.list().some(run => isPipeline(run) && run.projectId === projectId && run.playbook.id === playbook.id)) {
+      throw new UserError("No pipeline matches expectedManagerId.");
+    }
+    const run = await this.pipelineOf(playbook, projectId, sourceDir, owner);
+    if (owner) return this.transferManager(run.id, owner, launch?.takeOver === true, launch?.expectedManagerId, false);
     await this.tick();
     return this.store.get(run.id)!;
   }
@@ -4475,7 +4569,7 @@ export class Runtime {
       // Between batches, the workspace follows its branch: a merged change applies from the next batch.
       if (busy.size === 0) await this.refreshPipeline(pipeline.id);
       for (const stage of due) {
-        await this.startBatch(pipeline.id, stage.id).catch((error: unknown) => console.error(`[playbooks] batch of "${stage.id}" in ${pipeline.id} could not start:`, errorText(error)));
+        await this.managerOperation(pipeline.id, () => this.startBatch(pipeline.id, stage.id)).catch((error: unknown) => console.error(`[playbooks] batch of "${stage.id}" in ${pipeline.id} could not start:`, errorText(error)));
       }
     }
   }
@@ -4497,27 +4591,36 @@ export class Runtime {
     for (const job of ended) await this.deliverJob(job, { outcome: "failure", summary: job.summary ?? "stage removed", outputs: {} });
   }
 
-  /** Starts a stage's next batch: a fresh manager in the pipeline's workspace, and a run of the stage carrying its jobs. */
+  /** Only unowned pipelines need a fresh agent for each stage batch. */
   private async startBatch(pipelineId: string, stageId: string): Promise<void> {
     const pipeline = this.store.get(pipelineId)!;
+    if (isPaused(pipeline) || pipeline.archivedAt || isTerminal(pipeline.status)) return;
     const jobs = engine.nextBatchJobs(pipeline, stageId);
     if (jobs.length === 0) return;
     const playbook = engine.stagePlaybook(pipeline.playbook, stageId);
-    const manager = await this.api().workspaces.ref(pipeline.workspaceId).agents.create({
+    const inherited = pipeline.managerAgentId && !(await this.orphaned(pipeline)) ? pipeline.managerAgentId : null;
+    const manager = inherited ? this.api().agents.ref(inherited) : await this.api().workspaces.ref(pipeline.workspaceId).agents.create({
       config: this.managerConfig(playbook, await this.managerSkips(playbook, engine.activeExhausted(pipeline))),
       title: `Playbook Manager · ${playbook.title}`,
       labels: { [MANAGER_LABEL]: "true" },
     });
     const previous = this.batchesOf(pipelineId).find((batch) => batch.batch!.stage === stageId);
-    const batch = engine.newBatchRun({ id: `run_${shortId()}`, pipeline, stage: stageId, jobs, managerAgentId: manager.id, now: nowIso() });
+    const batch = engine.newBatchRun({ id: `run_${shortId()}`, pipeline, stage: stageId, jobs, managerAgentId: inherited ?? manager.id, now: nowIso() });
+    if (inherited) {
+      batch.callerManagerId = inherited;
+      batch.managerRecoveryPrompt = singletonKickoff(batch, engine.readySteps(batch));
+    }
     await this.store.create(batch);
     await this.store.mutate(pipelineId, (current) => engine.joinBatch(current, stageId, batch.id, jobs.map((job) => job.id), nowIso()));
     // The stage's previous batch manager is done: one manager per stage in the workspace.
-    if (previous && previous.managerAgentId !== manager.id) await this.retireManager(previous.managerAgentId, previous.id);
+    if (previous && previous.callerManagerId !== previous.managerAgentId && previous.managerAgentId !== batch.managerAgentId) await this.retireManager(previous.managerAgentId, previous.id);
     for (const job of jobs) await this.noteHandoff(job, `On the "${stageId}" batch (${batch.id}) of "${pipeline.playbook.title}", with ${jobs.length} job(s).`);
     const started = this.store.get(batch.id)!;
-    await manager.send(singletonKickoff(started, engine.readySteps(started)));
-    this.busyManagers.add(manager.id);
+    if (inherited) await this.deliver(batch.id);
+    else {
+      await manager.send(singletonKickoff(started, engine.readySteps(started)));
+      this.busyManagers.add(manager.id);
+    }
     this.tickAgain = true;
   }
 
@@ -4533,6 +4636,7 @@ export class Runtime {
       return;
     }
     this.heldManagers.delete(agentId);
+    if (this.runsOfManager(agentId).some(isActive)) return;
     this.retiredManagers.add(agentId);
     if (!this.busyManagers.has(agentId)) await this.archiveStepAgent(agentId);
   }
@@ -4580,6 +4684,35 @@ export class Runtime {
     const pipeline = this.store.list().find((run) => isPipeline(run) && run.jobs.some((job) => job.id === jobId));
     if (!pipeline) throw new UserError(`no pipeline has a job "${jobId}" (get_run on a batch lists its jobs)`);
     return pipeline;
+  }
+
+  jobOrigin(job: Job) {
+    const source = this.store.get(job.fromRunId);
+    return {
+      fromRunId: job.fromRunId, fromStepId: job.fromStepId,
+      fromPlaybook: job.fromPlaybook ?? source?.playbook.id ?? null,
+      fromManagerAgentId: job.fromManagerAgentId === undefined ? source?.managerAgentId || null : job.fromManagerAgentId,
+    };
+  }
+
+  async notifyOrigin(sender: string, jobId: string, message: string) {
+    const pipeline = this.pipelineOfJob(jobId);
+    const job = pipeline.jobs.find(j => j.id === jobId)!;
+    const responsible = this.batchesOf(pipeline.id).some(batch => batch.managerAgentId === sender &&
+      !batch.archivedAt && batch.jobs.some(j => j.id === jobId) && (isActive(batch) || this.followUpsPending(batch.id).some(j => j.id === jobId)));
+    if (!sender || (pipeline.managerAgentId !== sender && !responsible)) throw new UserError("Only the pipeline or responsible batch manager can notify the origin.");
+    const origin = this.jobOrigin(job);
+    const receipt = { pipelineRunId: pipeline.id, jobId, ...origin };
+    const id = origin.fromManagerAgentId;
+    if (!id) return { ...receipt, status: "unavailable" };
+    const target = this.api().agents.ref(id);
+    try {
+      const current = await target.refresh();
+      if (!current) return { ...receipt, status: "unavailable" };
+      if (current.agent.archivedAt) return { ...receipt, status: "archived" };
+      await target.send(`[playbooks] Pipeline ${pipeline.id} · job ${jobId} · source ${job.fromRunId}/${job.fromStepId} · update from ${sender} (informational only): ${message}`);
+      return { ...receipt, status: "delivered" };
+    } catch { return { ...receipt, status: "unavailable" }; }
   }
 
   followUpPending(run: Run, job: Job): boolean {
@@ -4701,6 +4834,10 @@ export class Runtime {
           const comment = gate.comment ? `: "${gate.comment}"` : "";
           text = gate.status === "pending" ? `${gate.stepId} of ${where} no longer waits: the batch ${batch.status}.` : `${gate.stepId} of ${where} was decided: ${gate.status} by ${gate.decidedBy ?? "a human"}${comment}.`;
         }
+        if (pending && pipeline.managerAgentId) {
+          await this.enqueue(pipeline.id, [`Batch ${batch.id} · jobs ${jobs.map(job => job.id).join(", ")} · gate ${gate.id} needs human review in the Playbooks panel. ${gate.message}`]);
+          await this.deliver(pipeline.id);
+        }
         for (const runId of new Set(jobs.filter((job) => !job.detached).map((job) => job.fromRunId))) {
           const from = this.store.get(runId);
           if (!from || isTerminal(from.status)) continue;
@@ -4815,7 +4952,10 @@ export class Runtime {
     if (isTerminal(batch.status)) throw new UserError(`batch ${batch.id} is ${batch.status}`);
     const pipelineId = batch.batch.pipelineId;
     if (!this.store.get(pipelineId)) throw new UserError(`the pipeline of batch ${batch.id} no longer exists`);
-    const settled = await this.store.mutate(pipelineId, (current) => engine.settleJob(current, batch.id, jobId, { ...input, now: nowIso() }));
+    const settled = await this.managerOperation(runId, () => {
+      this.ownedRun(managerId, runId);
+      return this.store.mutate(pipelineId, (current) => engine.settleJob(current, batch.id, jobId, { ...input, now: nowIso() }));
+    });
     await this.store.mutate(batch.id, (current) => engine.mirrorJob(current, settled.job));
     if (settled.ended) await this.deliverJob(settled.job, settled.job.status === "settled" ? { outcome: settled.job.outcome!, summary: settled.job.summary ?? "", outputs: settled.job.outputs } : { outcome: "failure", summary: settled.job.summary ?? "", outputs: {} });
     return this.store.get(batch.id)!;
@@ -5483,6 +5623,12 @@ export class Runtime {
     };
   }
 
+  private workerParent(run: Run) {
+    if (!run.managerAgentId) return {};
+    if (run.callerManagerId === run.managerAgentId) return {};
+    return { parent: run.managerAgentId };
+  }
+
   async startStep(managerId: string, runId: string, stepId: string, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
     // managerId "": the plugin itself, for a run with no manager (manager.mode: none); its step agents are top-level agents of the workspace.
     let run = managerId === "" ? this.store.get(runId)! : this.ownedRun(managerId, runId);
@@ -5563,7 +5709,7 @@ export class Runtime {
       .workspaces.ref(run.workspaceId)
       .agents.create({
         config: withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
-        ...(managerId ? { parent: managerId } : {}),
+        ...this.workerParent(run),
         title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
         labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attemptNo) },
       }).catch((error: unknown) => {
@@ -5864,6 +6010,7 @@ export class Runtime {
       }
     }
     const effects = await this.store.mutate(run.id, (current) => {
+      if (current.managerAgentId !== managerId) throw new UserError("Manager changed during completion.");
       const args: Parameters<typeof engine.completeStep>[2] = { outcome: input.outcome, now: nowIso() };
       if (input.summary !== undefined) args.summary = input.summary;
       if (input.outputs !== undefined) args.outputs = input.outputs;
@@ -5877,15 +6024,21 @@ export class Runtime {
 
   async requestGate(managerId: string, runId: string, stepId: string, summary: string, details: string) {
     const run = this.ownedRun(managerId, runId);
-    const result = await this.store.mutate(run.id, (current) => engine.requestGate(current, stepId, summary, nowIso(), details));
+    const result = await this.store.mutate(run.id, (current) => {
+      if (current.managerAgentId !== managerId) throw new UserError("Manager changed during gate creation.");
+      return engine.requestGate(current, stepId, summary, nowIso(), details);
+    });
     // A batch's gate is announced to the runs whose jobs it carries; a role decider starts.
     await this.tick();
     return this.store.get(run.id)!.gates.find((gate) => gate.id === result.id) ?? result;
   }
 
   /** A gate decision from the panel (wakes the manager) or from chat via resume (does not). */
-  async decideGate(runId: string, gateId: string, decision: engine.GateDecision): Promise<{ alreadyDecided: boolean; gate: Run["gates"][number] }> {
-    const result = await this.store.mutate(runId, (current) => engine.decideGate(current, gateId, decision));
+  async decideGate(runId: string, gateId: string, decision: engine.GateDecision, managerId?: string): Promise<{ alreadyDecided: boolean; gate: Run["gates"][number] }> {
+    const result = await this.store.mutate(runId, (current) => {
+      if (managerId && current.managerAgentId !== managerId) throw new UserError("Manager changed during gate decision.");
+      return engine.decideGate(current, gateId, decision);
+    });
     if (result.gate.kind === "permission" || result.gate.kind === "manager_question") {
       // Not a step's decision: the agent that asked gets the answer and goes on. The manager is not woken.
       if (!result.alreadyDecided) await this.answerPermissionGate(runId, result.gate);
@@ -5911,7 +6064,7 @@ export class Runtime {
     await this.admitQueued(runId);
     if (!result.alreadyDecided && decision.via === "panel") {
       const run = this.store.get(runId)!;
-      if (run.managerAgentId) await this.dismissQuestions(run.managerAgentId, `The human decided gate ${result.gate.id} in the Playbooks panel instead: ${decision.decision}. Do not call resume. End your turn; you are woken with what comes next.`);
+      if (run.managerAgentId && !this.hasActiveSibling(run)) await this.dismissQuestions(run.managerAgentId, `[playbooks] ${run.id} · The human decided gate ${result.gate.id} in the Playbooks panel instead: ${decision.decision}. Do not call resume. End your turn; you are woken with what comes next.`);
       const comment = decision.comment ? `: "${decision.comment}"` : "";
       await this.enqueue(runId, [
         `Gate ${result.gate.stepId} ${decision.decision} by ${decision.by ?? "a human"} via panel${comment}.`,
@@ -6197,7 +6350,7 @@ export class Runtime {
     // The manager goes only when the plugin made it (a restart_run takeOver may have made a human's agent the manager) and no other run uses it.
     const shared = this.store.list().some((other) => other.id !== candidate.id && !other.archivedAt && other.managerAgentId === managerId);
     let managerArchived = false;
-    if (managerId && manager && !manager.archivedAt && manager.labels?.[MANAGER_LABEL] !== undefined && !shared) {
+    if (managerId && candidate.callerManagerId !== managerId && manager && !manager.archivedAt && manager.labels?.[MANAGER_LABEL] !== undefined && !shared) {
       managerArchived = await this.api().agents.ref(managerId).archive().then(() => true, (error: unknown) => {
         console.error(`[playbooks] could not archive the manager of ${candidate.id}:`, errorText(error));
         return false;
@@ -6263,7 +6416,7 @@ export class Runtime {
     const run = this.store.get(runId) ?? canceled;
     if (by && !isPipeline(run) && run.managerAgentId) {
       try {
-        if (await this.dismissQuestions(run.managerAgentId, `The run was canceled ${by}. End your turn.`)) {
+        if (this.hasActiveSibling(run) || await this.dismissQuestions(run.managerAgentId, `[playbooks] ${run.id} · The run was canceled ${by}. End your turn.`)) {
           await this.enqueue(runId, [
             run.status === "canceled"
               ? `The run was canceled ${by}: ${reason}. Tell the human${runningAfterTasks(run).length > 0 ? ", then run its after-tasks (they do not change the run's status)" : " and stop"}.`
@@ -6494,7 +6647,7 @@ export class Runtime {
       await this.api()
         .agents.ref(run.managerAgentId)
         .send(
-          `[playbooks] ${run.id} · A human paused the run from the panel. start_step is refused until they resume it; running steps finish their current turn and their reports reach you on resume. Do not start steps: finish what you are doing and end your turn.`,
+          `[playbooks] ${run.id} · A human paused the run from the panel. start_step is refused until they resume it; running steps finish their current turn and their reports reach you on resume. Leave this run paused. Other runs can proceed.`,
           { activeTurnBehavior: "steer" },
         )
         .catch((error) => console.error(`[playbooks] could not tell the manager of ${runId} about the pause:`, errorText(error)));
@@ -6583,7 +6736,7 @@ export class Runtime {
       .workspaces.ref(run.workspaceId)
       .agents.create({
         config: withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
-        ...(run.managerAgentId ? { parent: run.managerAgentId } : {}),
+        ...this.workerParent(run),
         title: `${run.playbook.title} · ${role.title} #${attempt.n}`,
         labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attempt.n) },
       });
@@ -6675,7 +6828,8 @@ export class Runtime {
     }
     const homeId = move?.id ?? run.workspaceId;
     if (takeOver && takeOver.workspaceId !== homeId) {
-      throw new UserError(`run ${run.id} will be in workspace ${homeId}: only an agent of that workspace can take it over; omit takeOver and a manager is found for it`);
+      const caller = takeOver.workspaceId && await this.lookupWorkspace(takeOver.workspaceId);
+      if (!caller || caller.projectId !== run.projectId) throw new UserError("Only a conversation in this project can take over the run.");
     }
     // Dry run: the restarted run must fit in the concurrency slots it would hold.
     const trial = structuredClone(run);
@@ -6697,9 +6851,10 @@ export class Runtime {
     const managerless = isManagerless(run);
     // A run with no manager (manager.mode: none) is restarted by the plugin: no manager is woken, created or taken over.
     if (managerless) takeOver = undefined;
-    const manager = managerless || takeOver || move ? null : await this.api().agents.ref(run.managerAgentId).refresh().catch(() => null);
-    // A run moved to another workspace always gets a manager there.
-    const managerGone = !managerless && !takeOver && (Boolean(move) || !manager || Boolean(manager.agent.archivedAt));
+    const movingDedicated = move && run.callerManagerId !== run.managerAgentId;
+    const manager = managerless || takeOver || movingDedicated ? null : await this.api().agents.ref(run.managerAgentId).refresh().catch(() => null);
+    // A caller can keep managing the run after its execution workspace changes.
+    const managerGone = !managerless && !takeOver && (Boolean(movingDedicated) || !manager || Boolean(manager.agent.archivedAt));
     // Re-arm the guard before creating a replacement manager or reopening the run.
     const worktree = await this.ensureWorktree(run, move?.dir ?? run.workspaceDir);
     // The original manager was archived (which also archives its runs): a new one takes over.
@@ -6714,6 +6869,7 @@ export class Runtime {
         engine.moveRun(current, move, nowIso());
       }
       const newManager = takeOver ?? replacement;
+      if (takeOver) current.callerManagerId = takeOver.id;
       if (newManager && newManager.id !== current.managerAgentId) {
         current.managerAgentId = newManager.id;
         current.managerWatch.sessionReloadAt = null;
@@ -6966,7 +7122,7 @@ export class Runtime {
           const proof = await this.managerQuota(expectedManagerId, outcome);
           if (!proof) throw new UserError("manager has no confirmed provider quota exit; recovery refused");
           if (!proof.agent.provider || !proof.agent.model) throw new UserError("manager provider/model is unknown; recovery refused");
-          if (this.runsOfManager(expectedManagerId).filter(isActive).length !== 1) throw new UserError("manager owns multiple active runs; recovery refused");
+          if (run.callerManagerId !== expectedManagerId && this.runsOfManager(expectedManagerId).filter(isActive).length !== 1) throw new UserError("manager owns multiple active runs; recovery refused");
           const chain = this.managerTargets(run.playbook, settings.fallback);
           if (target && !chain.some((candidate) => `${candidate.provider}/${candidate.model}` === target)) {
             throw new UserError("model is not in the run's configured manager fallback chain; recovery refused");
@@ -7010,7 +7166,7 @@ export class Runtime {
         const fresh = this.store.get(runId);
         if (fresh) await this.bus.emit("run.manager_recovered", { ...runFieldsOf(fresh), fromManagerId: expectedManagerId, managerId: result.to, target: result.target, retargeted }, { runId, source: "runs" }).catch((error: unknown) => console.error("[playbooks] could not emit run.manager_recovered:", errorText(error)));
       }
-      if (!("blocked" in result)) await this.bus.rebindOwner(expectedManagerId, result.to);
+      if (!("blocked" in result) && !this.runsOfManager(expectedManagerId).some(isActive)) await this.bus.rebindOwner(expectedManagerId, result.to);
       if (result.changed) {
         this.busyManagers.delete(expectedManagerId);
         this.wokenManagers.delete(expectedManagerId);
@@ -7028,7 +7184,7 @@ export class Runtime {
    * decision about the run: a new Playbook Manager takes the active run over instead of it
    * failing. Steps whose agents went with it end as lost; the new manager retries them.
    */
-  private async adoptOrphanedRun(runId: string, parentId: string): Promise<boolean> {
+  private async adoptOrphanedRun(runId: string, parentId: string | null): Promise<boolean> {
     const run = this.store.get(runId)!;
     const replacement = await this.createReplacementManager(run.workspaceId, run.playbook).catch((error: unknown) => {
       console.error(`[playbooks] could not hand run ${runId} to a new manager:`, errorText(error));
@@ -7037,7 +7193,7 @@ export class Runtime {
     if (!replacement) return false;
     const previous = run.managerAgentId;
     await this.store.mutate(runId, (working) =>
-      engine.replaceManager(working, replacement.id, `archived with its parent ${parentId}`, nowIso()),
+      engine.replaceManager(working, replacement.id, parentId ? `archived with its parent ${parentId}` : "caller was archived", nowIso()),
     );
     const current = this.store.get(runId)!;
     this.busyManagers.delete(previous);
@@ -7046,16 +7202,16 @@ export class Runtime {
     // Steps archived before their manager already ended; their wake-up may have gone to the old manager.
     const reported = withStatus("reported");
     const note = [
-      `[playbooks] ${current.id} · The previous manager (agent ${previous}) was archived because the agent that created it (${parentId}) was archived. You take the run over from where it is: completed steps keep their outputs (get_run with view "full" shows them).`,
+      `[playbooks] ${current.id} · The previous manager (agent ${previous}) was archived. You take the run over from where it is: completed steps keep their outputs (get_run with view "full" shows them).`,
       running.length > 0
-        ? `Steps that were running had their agents archived too: ${running.join(", ")}. When they show as ended (lost), call complete_step with "failure" to start them again (a lost attempt does not count as a retry), unless their report or the worktree shows the work is done.`
+        ? `${parentId ? "Steps that were running had their agents archived too" : "Check the agents of running steps"}: ${running.join(", ")}. When they show as ended (lost), call complete_step with "failure" to start them again (a lost attempt does not count as a retry), unless their report or the worktree shows the work is done.`
         : "",
       reported.length > 0
         ? `Steps waiting for complete_step: ${reported.join(", ")}. Read them with get_run (view "full" for their reports); a step that ended (lost) without a report had its agent archived: complete it with "failure" to start it again, unless the work is done.`
         : "",
       current.status === "waiting_gate" ? "A gate is waiting for a human decision: ask them again (see get_run)." : "",
     ].filter(Boolean);
-    await replacement.send(`${managerTakeover(current, engine.readySteps(current), "after its previous manager was archived with its parent")}\n\n${note.join(" ")}`);
+    await replacement.send(`${managerTakeover(current, engine.readySteps(current), "after its previous manager was archived")}\n\n${note.join(" ")}`);
     await this.deliver(runId);
     return true;
   }
@@ -7369,7 +7525,7 @@ export class Runtime {
         .workspaces.ref(run.workspaceId)
         .agents.create({
           config: withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, probe) }),
-          parent: run.managerAgentId,
+          ...this.workerParent(run),
           title: `${run.playbook.title} · ${role.title} #${attempt.n}`,
           labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attempt.n) },
         });
@@ -7526,17 +7682,23 @@ export class Runtime {
     if (handoff) {
       this.pendingHandoffs.delete(agentId);
       this.busyManagers.delete(agentId);
-      await this.handOff(agentId, handoff, false);
+      for (const id of handoff) {
+        const run = this.store.get(id);
+        if (!run || run.managerAgentId !== agentId || isTerminal(run.status)) continue;
+        await this.enqueue(id, [managerTakeover(run, engine.readySteps(run))]);
+      }
+      await this.api().agents.ref(agentId).reload();
+      await this.onManagerTurnEnded(agentId);
       return;
     }
-    const managerRun = this.activeRunOfManager(agentId);
-    if (managerRun && outcome !== "canceled") {
+    for (const managerRun of managedRuns) {
+      if (outcome === "canceled") break;
       const quota = await this.managerQuota(agentId, outcome).catch(() => undefined);
       if (quota) {
         this.busyManagers.delete(agentId);
         await this.recoverManager(managerRun.id, agentId, "provider quota", undefined, outcome).catch((error) =>
           console.error(`[playbooks] manager recovery of ${managerRun.id}:`, errorText(error)));
-        return;
+        continue;
       }
       if (quota === null && outcome === "completed" && managerRun.managerQuotaBlockedId === agentId) {
         await this.store.mutate(managerRun.id, (run) => {
@@ -7563,7 +7725,10 @@ export class Runtime {
    */
   private async recordUsage(agentId: string): Promise<void> {
     try {
-      const run = this.deciderOf(agentId)?.run ?? this.stepRunOf(agentId)?.run ?? this.activeRunOfManager(agentId) ?? this.runsOfManager(agentId)[0];
+      const managed = this.runsOfManager(agentId);
+      const active = managed.filter(isActive);
+      // A shared turn has one provider reading. Leave it unattributed instead of billing a random run.
+      const run = this.deciderOf(agentId)?.run ?? this.stepRunOf(agentId)?.run ?? (active.length > 1 ? undefined : active[0] ?? managed[0]);
       const agent = (await this.api().agents.ref(agentId).refresh())?.agent;
       const reading = agent?.lastUsage;
       if (!agent || !reading) return;
@@ -7629,9 +7794,16 @@ export class Runtime {
       await this.escalate(decider.run.id, decider.gate.id, "its agent was archived before deciding");
       return;
     }
-    const active = this.activeRunOfManager(agentId);
-    if (active) {
-      const adopted = parentAgentId !== null && (await this.archivedWithParent(parentAgentId)) && (await this.adoptOrphanedRun(active.id, parentAgentId));
+    for (const active of this.runsOfManager(agentId).filter(isActive)) {
+      if (isPipeline(active)) {
+        await this.managerOperation(active.id, () => this.store.mutate(active.id, run => {
+          if (run.managerAgentId === agentId) engine.replaceManager(run, "", "pipeline owner archived", nowIso());
+        }));
+        continue;
+      }
+      const adopted = active.callerManagerId === agentId
+        ? await this.adoptOrphanedRun(active.id, null)
+        : parentAgentId !== null && (await this.archivedWithParent(parentAgentId)) && (await this.adoptOrphanedRun(active.id, parentAgentId));
       if (!adopted) await this.failManagerLost(active.id, "manager lost (archived)", await this.archiveCause(agentId, parentAgentId, active.workspaceId), parentAgentId);
     }
     // Archiving the manager archives its runs (an adopted one is no longer its own; another active one was just failed).
@@ -7855,7 +8027,7 @@ export class Runtime {
         title: agent.title ?? null,
         provider: agent.provider,
         status: agent.status,
-        managing: this.activeRunOfManager(agent.id)?.id ?? null,
+        managing: this.runsOfManager(agent.id).find(isActive)?.id ?? null,
       }));
   }
 
@@ -7866,12 +8038,10 @@ export class Runtime {
     if (!agent || agent.archivedAt) throw new UserError("that agent no longer exists");
     if (agent.workspaceId !== workspaceId) throw new UserError("that agent is not in this workspace");
     if (agent.labels?.[STEP_LABEL]) throw new UserError("a step agent cannot manage a run");
-    const managing = this.activeRunOfManager(agentId);
-    if (managing) throw new UserError(`that agent already manages run ${managing.id}`);
     const run = await this.startPlaybook({ id: agentId, workspaceId, cwd: agent.cwd }, playbook.id, inputs, { playbook, hold: options.autoStart === false, ...(options.priority !== undefined ? { priority: options.priority } : {}), ...(options.quotaExempt ? { quotaExempt: true } : {}), ...(options.subscribeToCompletion ? { beforeCreate: async (runId) => { await options.subscribeToCompletion?.(runId); } } : {}) });
     // A busy agent is never interrupted: the kickoff waits for the end of its current turn.
     if (agent.status === "running" || this.busyManagers.has(agentId)) {
-      this.pendingHandoffs.set(agentId, run.id);
+      this.pendingHandoffs.set(agentId, [...(this.pendingHandoffs.get(agentId) ?? []), run.id]);
       return { status: "started" as const, workspaceId, managerAgentId: agentId, runId: run.id, queued: true };
     }
     await this.handOff(agentId, run.id, true);
@@ -8008,8 +8178,13 @@ export class Runtime {
     }
   }
 
-  async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined; requestKey?: LaunchRequestKey | undefined }, background?: BackgroundLaunch) {
+  async startPlaybookInWorkspace(caller: { id: string; workspaceId: string | null }, input: { projectId?: string | undefined; playbook: string; inputs: Record<string, VarValue>; workspaceId: string | undefined; newWorkspace: boolean; autoStart?: boolean; workspaceName?: string | undefined; priority?: number | undefined; quotaExempt?: boolean | undefined; allowDuplicate?: boolean | undefined; reuseDuplicate?: boolean | undefined; requestKey?: LaunchRequestKey | undefined }, background?: BackgroundLaunch) {
     if (background) await this.loadLaunchJobs();
+    if (input.projectId) {
+      if (input.workspaceId || !input.newWorkspace) throw new UserError("projectId requires a new target workspace.");
+      const root = await this.projectRootFor(caller.id, input.projectId);
+      return this.startFromVerifiedProject(input.projectId, root, input, background);
+    }
     const isProjectPlaybooksManager = await this.isProjectPlaybooksManager(caller.id);
     if (input.workspaceName && !input.newWorkspace) throw new UserError("workspaceName names the new workspace: pass it with newWorkspace");
     // Without workspaceId a ProjectPlaybooksManager branches the new workspace off its own (hidden) one, which is the project's root checkout.
@@ -8105,7 +8280,7 @@ export class Runtime {
     const entries = prepared?.entries.map(({ entry }) => entry) ?? (await loadPlaybooks(workspaceDir, { projectId: workspace.projectId })).entries;
     const entry = lookup(entries, input.playbook);
     if (!entry?.playbook) throw new UserError(entry ? `playbook "${input.playbook}" is invalid:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}"`);
-    const playbook = entry.playbook;
+    const playbook = { ...entry.playbook, managerMode: background?.managerMode ?? entry.playbook.managerMode };
     const after = [...(playbook.startAfter ?? []), ...(input.after ?? background?.after ?? [])];
     if (after.length > 0) {
       await this.loadLaunchJobs();
@@ -8125,8 +8300,9 @@ export class Runtime {
     if ((input.managerParentId || (input.agentId && input.sameWorkspace)) && (playbook.singleton || playbook.managerMode === "none")) {
       throw new UserError("Only a playbook with its own manager can use an attached manager.");
     }
+    if (!playbook.singleton && (background?.takeOver || background?.expectedManagerId)) throw new UserError("Use adopt_run for an ordinary run.");
     if (playbook.singleton) {
-      const run = await this.startPipeline(workspaceDir, workspace.projectId, playbook);
+      const run = await this.startPipeline(workspaceDir, workspace.projectId, playbook, background);
       return { status: "started" as const, workspaceId: run.workspaceId, managerAgentId: run.managerAgentId, runId: run.id, queued: false };
     }
     const resolved = engine.resolveRunInputs(playbook, input.inputs);
@@ -8141,6 +8317,9 @@ export class Runtime {
     if (after.length === 0) this.checkConcurrency(playbook, workspace.projectId);
     if ((input.agentId || input.sameWorkspace) && this.recoveringLaunches.has(workspace.id)) throw new UserError("a launch recovery is in progress in this workspace");
     if (input.agentId && playbook.managerMode === "none") throw new UserError(`"${playbook.id}" has no Playbook Manager (manager.mode: none): no agent manages it; start it without choosing one`);
+    if (input.sameWorkspace && background?.callerId && playbook.managerMode === "caller") {
+      return this.startInPlaceRequest(input.requestKey, prior, workspace, playbook, resolved.inputs, { ...input, agentId: background.callerId }, undefined, external, true);
+    }
     if (input.sameWorkspace && (input.requestKey || input.managerTarget || external)) {
       const exactConfig = input.managerTarget ? await this.exactManagerConfig(input.managerTarget) : undefined;
       return this.startInPlaceRequest(input.requestKey, prior, workspace, playbook, resolved.inputs, input, exactConfig, external);
@@ -8251,6 +8430,7 @@ export class Runtime {
     options: Parameters<Runtime["startFromPanel"]>[0],
     exactConfig?: AgentConfig,
     external?: ExternalRunCheckout,
+    callerManager = false,
   ) {
     const launch = previous ?? { ...request, runId: `run_${shortId()}`, workspaceId: workspace.id, ...(external ? { checkout: external.checkout } : {}) };
     const file = request && this.inPlaceLaunchFile(request.key);
@@ -8270,11 +8450,9 @@ export class Runtime {
       }
       if (options.agentId) {
         const agent = (await this.api().agents.ref(options.agentId).refresh())?.agent;
-        if (!agent || agent.archivedAt || agent.workspaceId !== workspace.id || agent.labels?.[STEP_LABEL]) {
+        if (!agent || agent.archivedAt || agent.labels?.[STEP_LABEL] || (!callerManager && agent.workspaceId !== workspace.id)) {
           throw new UserError("The chosen manager must be an active agent in this workspace and cannot be a step agent.");
         }
-        const managing = this.activeRunOfManager(agent.id);
-        if (managing) throw new UserError(`that agent already manages run ${managing.id}`);
         launch.managerAgentId = agent.id;
         launch.queued = agent.status === "running" || this.busyManagers.has(agent.id);
         await save();
@@ -8323,7 +8501,7 @@ export class Runtime {
         }
       }
       const run = await this.startPlaybook({ id: launch.managerAgentId, workspaceId: workspace.id, cwd }, playbook.id, inputs, {
-        playbook, inPlaceLaunchId: launch.runId, hold: options.autoStart === false,
+        playbook, callerManager, inPlaceLaunchId: launch.runId, hold: options.autoStart === false,
         ...(external ? { external } : {}),
         ...(options.priority !== undefined ? { priority: options.priority } : {}),
         ...(options.quotaExempt ? { quotaExempt: true } : {}),
@@ -8331,7 +8509,7 @@ export class Runtime {
       launch.committed = true;
       await save();
       if (run.managerRecoveryPrompt && !launch.queued) {
-        if (options.agentId) await this.api().agents.ref(launch.managerAgentId).reload();
+        if (options.agentId && !callerManager) await this.api().agents.ref(launch.managerAgentId).reload();
         await this.deliver(run.id);
       }
       return { status: "started" as const, workspaceId: workspace.id, managerAgentId: launch.managerAgentId, runId: run.id, queued: launch.queued ?? false,
@@ -8657,13 +8835,18 @@ export class Runtime {
           if (!readyWorkspace || readyWorkspace.archivingAt || readyWorkspace.projectId !== reservation.projectId) {
             throw new UserError("the reserved workspace is unavailable");
           }
-          if (job.followUp || job.deferred) {
+          if (reservation.callerId) {
+            // A deferred launch can outlive its conversation.
+            const owner = await this.api().agents.ref(reservation.callerId).refresh();
+            if (!owner || owner.agent.archivedAt) delete reservation.callerId;
+          }
+          if (job.followUp || job.deferred || reservation.callerId) {
             await beforeDispatch();
-            if (playbook.managerMode !== "none") await this.reserveKickoff(fingerprint, {
+            if (!reservation.callerId && playbook.managerMode !== "none") await this.reserveKickoff(fingerprint, {
               runId, workspaceId, branch: reservation.branch!, priority, quotaExempt, managed: true, autoStart: job.autoStart,
             });
             const cwd = readyWorkspace.workspaceDirectory ?? readyWorkspace.projectRootPath;
-            const managerAgentId = playbook.managerMode === "none" ? "" : (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
+            const managerAgentId = playbook.managerMode === "none" ? "" : reservation.callerId ?? (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
             const run = await this.startPlaybook({ id: managerAgentId, workspaceId, cwd }, playbook.id, inputs, {
               playbook, recoveredLaunchId: runId, kickoffAfterSave: true, hold: !job.autoStart,
             });
@@ -8843,9 +9026,10 @@ export class Runtime {
     const entry = "entries" in source ? lookup(source.entries, input.playbook) : undefined;
     const playbook = previous?.playbook ?? entry?.playbook;
     if (!playbook) throw new UserError(entry ? `playbook "${entry.id}" is invalid on ${ref}:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}" on ${ref}`);
+    if (!playbook.singleton && (background?.takeOver || background?.expectedManagerId)) throw new UserError("Use adopt_run for an ordinary run.");
     if (playbook.singleton) {
       if (background?.after?.length) throw new UserError("A pipeline cannot have start prerequisites.");
-      const run = await this.startPipeline(root, projectId, playbook);
+      const run = await this.startPipeline(root, projectId, playbook, background);
       return { status: "started" as const, workspaceId: run.workspaceId, managerAgentId: run.managerAgentId, runId: run.id };
     }
     const after = [...(playbook.startAfter ?? []), ...(background?.after ?? [])];
@@ -9519,7 +9703,8 @@ export class Runtime {
         throw error;
       }
       for (const subagentId of toldAbout) await this.scheduleSubagentArchive(subagentId, own.projectId, own.record).catch((error) => console.error("[playbooks] could not schedule the subagent workspace archive:", errorText(error)));
-    } else await this.bus.flush();
+    } else if (this.runsOfManager(agentId).length) await this.onManagerTurnEnded(agentId);
+    else await this.bus.flush();
     return true;
   }
 
@@ -9856,7 +10041,7 @@ export class Runtime {
       await beforeDispatch?.();
       launch.phase = "manager";
       const fingerprint = createHash("sha256").update(this.inFlightKey(reservation.projectId, playbook.id, inputs)).digest("hex");
-      const managerAgentId = playbook.managerMode === "none" ? "" : (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
+      const managerAgentId = playbook.managerMode === "none" ? "" : reservation.callerId ?? (await this.createReplacementManager(workspaceId, playbook, { runId, fingerprint })).id;
       const run = await this.startPlaybook({ id: managerAgentId, workspaceId, cwd: workspace.workspaceDirectory }, playbook.id, inputs, {
         playbook,
         hold: !launch.autoStart,
@@ -9876,6 +10061,9 @@ export class Runtime {
   }
 
   private async startInNewWorkspace(projectId: string | null, workspaceDir: string, playbook: Playbook, inputs: Record<string, VarValue>, workspaceName?: string, child?: { runId: string; parent: NonNullable<Run["parent"]>; background?: boolean; attemptId?: string }, priority?: number, quotaExempt?: boolean, preassignedRunId?: string, verified?: VerifiedLaunch, allowDuplicate = false, reportWorkspace?: (result: { status: "preparing"; workspaceId: string; runId: string }) => void, background?: BackgroundLaunch, autoStart = true, executionId?: string, after = playbook.startAfter ?? [], checkoutRoot = workspaceDir) {
+    if (background?.managerMode) playbook = { ...playbook, managerMode: background.managerMode };
+    const caller = child ? this.store.get(child.parent.runId)?.managerAgentId : background?.callerId;
+    const callerId = playbook.managerMode === "caller" ? caller : undefined;
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
     let base = verified?.sha;
@@ -9894,7 +10082,7 @@ export class Runtime {
     const metadata = execution ? { ...configured.metadata, ...execution.metadata } : configured.metadata;
     const key = this.inFlightKey(projectId, playbook.id, inputs);
     const fingerprint = createHash("sha256").update(key).digest("hex");
-    const durableKickoff = !verified && !child && playbook.managerMode !== "none";
+    const durableKickoff = !callerId && !verified && !child && playbook.managerMode !== "none";
     if (durableKickoff && !allowDuplicate) {
       const pending = await this.matchingKickoff(fingerprint);
       if (pending) {
@@ -9929,7 +10117,7 @@ export class Runtime {
         await rename(temp, index);
       }
     }
-    const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
+    const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(callerId ? { callerId } : {}), ...(child ? { parent: child.parent } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
     if (after.length > 0) {
       if (child) throw new UserError("Start prerequisites require a standalone new-workspace launch.");
       const sha = await resolveCommit(workspaceDir, base ?? "HEAD");
@@ -9973,6 +10161,13 @@ export class Runtime {
         throw error;
       }
     }
+    const startForCaller = async (id: string) => {
+      const run = await this.startPlaybook({ id, workspaceId: created.id, cwd: workspaceDir }, playbook.id, inputs, {
+        playbook, kickoffAfterSave: true, hold: !autoStart,
+      });
+      if (run.managerRecoveryPrompt) await this.deliver(run.id);
+      return { status: "started" as const, workspaceId: created.id, managerAgentId: id, runId: run.id };
+    };
     const workspace = this.api().workspaces.ref(created.id);
     const setStartup = async (state: string | null) => {
       await workspace.setMetadata({ "playbooks.manager-startup": state }).catch((error: unknown) =>
@@ -9999,6 +10194,12 @@ export class Runtime {
           await setStartup("preparing");
           await this.awaitVerifiedWorkspace(created.id, undefined, assertCurrent, FANOUT_READINESS_TIMEOUT_MS);
           await setStartup("starting");
+          if (callerId) {
+            assertCurrent();
+            await startForCaller(callerId);
+            await setStartup(null);
+            return;
+          }
           const config = this.managerConfig(playbook, await this.managerSkips(playbook));
           this.launchShutdown.signal.throwIfAborted();
           assertCurrent();
@@ -10041,6 +10242,10 @@ export class Runtime {
       this.launchShutdown.signal.throwIfAborted();
     }
     try {
+      if (callerId) {
+        if (!reportWorkspace) await this.awaitVerifiedWorkspace(created.id);
+        return await startForCaller(callerId);
+      }
       const config = this.managerConfig(playbook, await this.managerSkips(playbook));
       if (durableKickoff) await this.reserveKickoff(fingerprint, { runId, workspaceId: created.id, branch, priority, quotaExempt });
       const manager = await created.agents.create({
@@ -10086,7 +10291,13 @@ export class Runtime {
     if (!entry) throw new UserError(`no playbook "${playbookId}" in this workspace (have: ${loaded.entries.map((e) => e.id).join(", ") || "none"})`);
     if (!entry.playbook) throw new UserError(`playbook "${playbookId}" is invalid:\n${entry.errors.join("\n")}`);
     const playbook = entry.playbook;
-    if (playbook.singleton) throw new UserError(`"${playbookId}" is a singleton: it runs in its own pipeline workspace; start it without newWorkspace`);
+    if (playbook.singleton) {
+      if (!background?.callerId) throw new UserError(`"${playbookId}" is a singleton: start it through its pipeline.`);
+      if (!projectId || background?.after?.length) throw new UserError("A singleton requires a project and cannot have launch prerequisites.");
+      const run = await this.startPipeline(workspaceDir, projectId, playbook, background);
+      return { status: "started" as const, workspaceId: run.workspaceId, managerAgentId: run.managerAgentId, runId: run.id };
+    }
+    if (background?.takeOver || background?.expectedManagerId) throw new UserError("Use adopt_run to take over an ordinary run.");
     const resolved = engine.resolveRunInputs(playbook, inputs);
     if (!resolved.ok) throw new UserError(resolved.errors.join("; "));
     const after = [...(playbook.startAfter ?? []), ...(background?.after ?? [])];

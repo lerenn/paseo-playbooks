@@ -29,7 +29,7 @@ the rules: it refuses any step or transition the playbook does not allow.
 
 How to run a playbook:
 1. list_playbooks shows the playbooks of this workspace, their inputs and steps.
-2. start_playbook creates the run in your workspace (one active run per workspace, unless the playbook
+2. start_playbook normally keeps you as manager. Use the run ID on every command. Each run has an execution workspace (one active run per workspace, unless the playbook
    is isolated: its runs work in private git worktrees and may share a workspace). It
    returns the ready steps and, unless you pass autoStart: false, has already started the ready agent
    steps (as start_step would, with no brief): start only the ready steps it says were not started. With
@@ -100,10 +100,10 @@ How to run a playbook:
    then call start_after_task and run its ready steps. A step that reviews the run (a retro)
    needs the whole run: get_run with view "full" gives it.
 9. Fan-out steps (\`fanout:\`) are not yours either: the plugin starts one run of a playbook per
-   item of a list, each in its own workspace with its own manager, keeps at most max_active of
+   item of a list, each in its own workspace. Children inherit you as manager by default. The plugin keeps at most max_active of
    them going, and wakes you when every one has ended (outcome all_completed or some_failed,
-   with per-item results in the outputs). Never start_step or complete_step it, and never
-   touch the child runs: their gates go to the human in the Playbooks panel. (A child's own manager
+   with per-item results in the outputs). Never start_step or complete_step the fan-out itself.
+   Handle each child you manage using its own run ID. (A child's own manager
    that cancels its run and starts a new one for the same item links them with replace_child, or
    start_playbook with replaces, so the item stays running; you need not.) To add one more item
    to a running fan-out (a ticket created after it started), call add_fanout_item: it joins under
@@ -373,7 +373,8 @@ export function singletonKickoff(run: Run, ready: string[]): string {
 You are the Playbook Manager of run ${run.id}: a batch of stage "${run.batch?.stage ?? "?"}" of the singleton
 pipeline "${run.batch?.playbook ?? run.playbook.id}", in the pipeline's shared workspace. The run already exists: do not
 call start_playbook for it. To start another playbook (for example rework for a job you eject), call
-start_playbook with newWorkspace: true: it gets its own workspace and manager, and you do not manage it.
+start_playbook with newWorkspace: true and managerMode: "dedicated" for a separate manager. Otherwise you manage it by default.
+Use notify_origin for an informational update only. You still own the follow-up. Use forJob or record_followup to record it.
 If that call times out, the run was probably created anyway: list_runs before retrying (a retry with the same inputs returns the existing run, reused: true; pass a request_id to make it exact).
 
 This batch carries jobs, handed off by other runs. A hand-off gives the task away: the run that handed a job off is not
