@@ -132,7 +132,7 @@ workspace:             # what happens to the workspace a run created with newWor
   archive: on_end      # never (default) | on_end: archive it when the run completes or is canceled
   keep_failed: true    # keep it when the run failed or lost its manager (default true)
   archive_with_run: true   # archiving a run also archives the workspace it created, when safe: no uncommitted changes (default true)
-  title: "Ship {ticket}"   # title of that workspace, {input} filled from the run's inputs, {input|pr} turns PR URLs into owner/repo#n (default "<playbook title>: <first input>"; an unfilled placeholder keeps the default)
+  title: "Ship {ticket}"   # title of that workspace, {input} filled from the run's inputs, {input|pr} turns PR URLs into owner/repo#n (fallback after an unfilled template uses the playbook title plus request, ticket or first nonblank, non-boolean input)
   metadata: { "kubernetes-sandbox.execution": { connectionId: standard, profile: docker, privileged: true } }   # passed as `metadata` when the run creates its workspace (new workspace, fan-out child, scheduled start); read by other plugins; string keys, JSON values, no templates, <= 20 keys and 4 KB; the defaults file's keys are merged under the playbook's
   archive_after: 6h        # archive the workspace of a completed/canceled run this long after it ended; never = off (default 6h)
 auto_archive:          # archive a finished run and its manager, restartable with restart_run (off by default)

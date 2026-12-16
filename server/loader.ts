@@ -497,7 +497,7 @@ const RawWorkspaceSchema = z
     /** Archive the run's own Paseo workspace (with its agents) when the run is archived, if nothing is lost. Default true. */
     archive_with_run: z.boolean().optional(),
     /** Archive the workspace of a run that completed or was canceled this long after it ended (a duration such as 6h), or `never`. Default 6h. */
-    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. Without it: `<playbook title>: <first input>`. */
+    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. The default uses the playbook title and a headline from the inputs. */
     title: z.string().min(1).optional(),
     /** Origin branch used to create an ordinary run workspace. */
     base: z.string().refine((value) => value.startsWith("origin/") && branchNameProblem(value.slice("origin/".length)) === null, {

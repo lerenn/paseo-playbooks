@@ -519,7 +519,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
           .string()
           .max(200)
           .optional()
-          .describe("With newWorkspace: the title of the new workspace (trimmed to one line, at most 80 characters; default: the playbook title and the request). It does not change the branch name"),
+          .describe("With newWorkspace: the title of the new workspace (one line, at most 80 characters). Overrides workspace.title. The default adds a headline to the playbook title from request, ticket or the first nonblank, non-boolean input. The branch name is independent."),
         forJob: z
           .string()
           .optional()
