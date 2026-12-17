@@ -1187,15 +1187,33 @@ export class Runtime {
     }
   }
 
+  /** A replacement or resumed worker can run the original instructions again.
+   * Check the actual checkout after async setup, then the live decision before send. */
+  private async sendStepContinuation(runId: string, stepId: string, agentId: string, send: () => Promise<unknown>): Promise<void> {
+    const run = this.store.get(runId)!;
+    const receipt = engine.requireReview(run, stepId, nowIso(), true);
+    if (receipt) {
+      const checkout = await checkoutSnapshot(engine.workDir(run));
+      const latest = this.store.get(runId)!;
+      const access = engine.requireReview(latest, stepId, nowIso(), true);
+      if (checkout !== receipt.revision + "\n" || access?.fingerprint !== receipt.fingerprint
+        || engine.workDir(latest) !== engine.workDir(run) || !isActive(latest) || isPaused(latest)
+        || latest.steps[stepId]?.status !== "running" || engine.currentAttempt(latest, stepId)?.agentId !== agentId) {
+        throw new UserError("Checkout or authorization changed before continuation. Repeat review.");
+      }
+    }
+    await send();
+  }
+
   /** Asks a step agent whose turn a daemon restart cut to carry on. Returns false if it could not be sent. */
   private async resumeStep(runId: string, stepId: string, agentId: string): Promise<boolean> {
     try {
       const run = this.store.get(runId);
       const attempt = run?.steps[stepId]?.attempts.at(-1);
       const message = resumeAfterRestart(stepId);
-      engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
-      await this.api().agents.ref(agentId).send(run && attempt?.reportToken
-        ? withPreamble(`${message}\n\n${attempt.prompt}`, run) : message);
+      await this.sendStepContinuation(runId, stepId, agentId, () =>
+        this.api().agents.ref(agentId).send(run && attempt?.reportToken
+          ? withPreamble(`${message}\n\n${attempt.prompt}`, run) : message));
     } catch (error) {
       console.error(`[playbooks] could not resume step "${stepId}" of ${runId}:`, errorText(error));
       return false;
@@ -7589,11 +7607,20 @@ export class Runtime {
       return false;
     }
     this.clearTimeout(agentId);
-    await this.store.mutate(runId, (current) =>
-      engine.failOverAttempt(current, stepId, { target: exhausted, agentId: agent.id, newTarget: config.provider ?? "", now: nowIso(), reason, resumed: options.resuming === true }),
-    );
-    engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
-    await agent.send(withPreamble(attempt.prompt, this.store.get(runId)!)).catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error)));
+    try {
+      await this.store.mutate(runId, (current) =>
+        engine.failOverAttempt(current, stepId, { target: exhausted, agentId: agent.id, newTarget: config.provider ?? "", now: nowIso(), reason, resumed: options.resuming === true }),
+      );
+      await this.sendStepContinuation(runId, stepId, agent.id, () =>
+        agent.send(withPreamble(attempt.prompt, this.store.get(runId)!)).catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error))));
+    } catch (error) {
+      await this.archiveStepAgent(agent.id).catch(() => undefined);
+      if (!(error instanceof UserError || error instanceof engine.EngineError)) throw error;
+      await this.store.mutate(runId, current => engine.noteEvent(current, "review_blocked", stepId, errorText(error), nowIso()));
+      if (engine.currentAttempt(this.store.get(runId)!, stepId)?.agentId !== agent.id) return false;
+      await this.onStepTurnEnded(runId, agent.id, "lost");
+      return true;
+    }
     this.armTimeout(this.store.get(runId)!, stepId);
     await this.archiveStepAgent(agentId);
     if (options.resuming) {
@@ -7648,8 +7675,7 @@ export class Runtime {
       current.steps[stepId]!.attempts.at(-1)!.reminded = true;
     });
     try {
-      engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
-      await this.api().agents.ref(agentId).send(reportReminder(stepId));
+      await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(reportReminder(stepId)));
     } catch (error) {
       console.error(`[playbooks] could not remind step "${stepId}" of ${runId} to report:`, errorText(error));
       return false;
@@ -8019,8 +8045,7 @@ export class Runtime {
     });
     if (!marked) return;
     try {
-      engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
-      await this.api().agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" });
+      await this.sendStepContinuation(runId, stepId, agentId, () => this.api().agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" }));
     } catch (error) {
       console.error(`[playbooks] could not remind silent step "${stepId}" of ${runId}:`, errorText(error));
       return;

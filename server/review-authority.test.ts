@@ -400,3 +400,39 @@ it.each(["clean", "dirty", "revoked"])("rechecks after worker creation before di
     await runtime.dispose();
   }
 });
+
+it.each(["restart", "failover"])("refuses a changed checkout before continuation — %s", async mode => {
+  const { run, proof } = fixture();
+  approve(run);
+  const { attempt } = start(run, "build", 8);
+  attempt.target = "previous/provider";
+  const store = new RunStore(path.join(dir, mode), { reviewAuthority: () => proof });
+  await store.init();
+  await store.create(run);
+  const runtime = new Runtime(store, { autoStartAgents: false });
+  const workerSend = vi.fn(async () => {});
+  const ref = (id: string) => ({
+    id, send: id === "manager" ? async () => {} : workerSend,
+    refresh: async () => ({ agent: { id, status: mode === "restart" ? "idle" : "running", provider: "claude" } }),
+    archive: async () => {}, reload: async () => {},
+    timeline: { refetch: async () => ({ entries: [{ item: { type: "error", message: "rate limit exceeded" } }] }) },
+  });
+  const snapshot = vi.spyOn(git, "checkoutSnapshot").mockResolvedValue("b".repeat(40) + "\n");
+  const create = vi.fn(async () => ref("replacement"));
+  try {
+    await runtime.attach({
+      agents: { ref, list: async () => ({ entries: [], pageInfo: {} }) },
+      workspaces: { ref: () => ({ agents: { create } }) },
+    } as never);
+    if (mode === "failover") {
+      await runtime.onTurnEnded("build", "failed");
+      expect(create).toHaveBeenCalledOnce();
+    }
+    expect(snapshot).toHaveBeenCalled();
+    expect(workerSend).not.toHaveBeenCalled();
+    expect(store.get(run.id)!.steps.build!.status).not.toBe("running");
+  } finally {
+    snapshot.mockRestore();
+    await runtime.dispose();
+  }
+});
