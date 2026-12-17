@@ -1,9 +1,10 @@
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { GateSchema, RunSchema, type Playbook, type Run } from "../shared/types";
 import * as engine from "./engine";
+import * as git from "./git";
 import { loadPlaybooks } from "./loader";
 import { bindReviewAuthority, digest, materialHash } from "./review-authority";
 import { Runtime } from "./runtime";
@@ -28,8 +29,10 @@ steps:
     needs: [propose]
     role: { name: reviewer, completion: { auto: [approved] } }
     inputs: ${inputs}
-    outcomes: [approved, revise]
-    on: { revise: { goto: propose, delay: 10s } }
+    outcomes: [approved, revise, unsure]
+    on:
+      revise: { goto: propose, delay: 10s }
+      unsure: { ask: "Decision?", choices: { return: { outcome: revise, comment: required } } }
   - id: build
     needs: [assess]
     role: { name: implementer }
@@ -318,4 +321,82 @@ it("blocks a revoked continuation, including model changes and daemon recovery",
   expect(() => engine.moveAttempt(run, "build", { agentId: "new", target: "x", now: at(9) })).toThrow(/revoked/);
   expect(() => engine.requireReview(run, "build", at(10), true)).toThrow(/revoked/);
   await runtime.dispose();
+});
+
+it("a revise choice has a durable reason and can be resolved before a new review", () => {
+  const f = fixture();
+  const { run, proof } = f;
+  start(run, "assess", 6, "reviewer-1");
+  finish(run, "assess", 7, "unsure");
+  engine.decideGate(run, run.gates.at(-1)!.id, {
+    decision: "return", comment: "wrong scope", by: "relay", via: "panel", now: at(8),
+  });
+  const rejection = run.steps.assess!.attempts[0]!.rejection!;
+  expect(rejection.reason).toBe("wrong scope");
+  engine.releaseDelayed(run, at(18));
+  propose(run, 19);
+  proof.link.transcript = digest(run.gates);
+  resolve(f, rejection.key, 21);
+  approve(run, 22, "reviewer-2");
+  expect(engine.readySteps(run)).toEqual(["build"]);
+});
+
+it("refuses extra instructions through a nudge or a model switch", async () => {
+  const { run, proof } = fixture();
+  approve(run);
+  start(run, "build", 8);
+  const store = new RunStore(path.join(dir, "nudge"), { reviewAuthority: () => proof });
+  await store.init();
+  await store.create(run);
+  const runtime = new Runtime(store);
+  try {
+    await expect(runtime.nudgeStep(run.id, "build", "more work")).rejects.toThrow(/Unreviewed/);
+    await expect(runtime.nudgeStep(run.id, "build", "more work", true, { target: "other" })).rejects.toThrow(/Unreviewed/);
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+it.each(["clean", "dirty", "revoked"])("rechecks after worker creation before dispatch — %s", async change => {
+  const { run, proof } = fixture();
+  approve(run);
+  const store = new RunStore(path.join(dir, change), { reviewAuthority: () => proof });
+  await store.init();
+  await store.create(run);
+  const runtime = new Runtime(store, { autoStartAgents: false });
+  const workspace = { id: "ws", workspaceDirectory: dir, projectId: run.projectId };
+  const send = vi.fn(async () => {});
+  const ref = (id: string) => ({
+    id, send: id === "worker" ? send : async () => {},
+    refresh: async () => ({ agent: { id, status: "idle", provider: "claude" } }),
+    reload: async () => {}, archive: async () => {}, timeline: { refetch: async () => ({ entries: [] }) },
+  });
+  const snapshot = vi.spyOn(git, "checkoutSnapshot").mockResolvedValue(proof.current.revision + "\n");
+  const create = vi.fn(async () => {
+    if (change === "dirty") snapshot.mockResolvedValue(proof.current.revision + "\n M file");
+    if (change === "revoked") proof.original.revoked = true;
+    return ref("worker");
+  });
+  try {
+    await runtime.attach({
+      agents: { ref, list: async () => ({ entries: [], pageInfo: {} }) },
+      workspaces: {
+        ref: () => ({ refresh: async () => workspace, agents: { create } }),
+        list: async () => ({ entries: [workspace], pageInfo: {} }),
+      },
+    } as never);
+    const dispatch = runtime.startStep("manager", run.id, "build", "");
+    if (change === "clean") {
+      await dispatch;
+      expect(send).toHaveBeenCalledOnce();
+    } else {
+      await expect(dispatch).rejects.toThrow(/changed|revoked/);
+      expect(send).not.toHaveBeenCalled();
+      expect(store.get(run.id)!.steps.build!.status).toBe("pending");
+    }
+    expect(create).toHaveBeenCalledOnce();
+  } finally {
+    snapshot.mockRestore();
+    await runtime.dispose();
+  }
 });

@@ -1774,6 +1774,9 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
     if (outputs) state.outputs = outputs;
     const attempt = state.attempts.at(-1);
     if (attempt) {
+      if (picked.outcome === "revise") {
+        rememberRejection(run, step, attempt, decision.comment?.trim() || state.summary || choice.label, decision.now);
+      }
       attempt.outcome = picked.outcome;
       if (step.reuseAgentOnReentry && outputs) attempt.savedOutputs = outputs;
     }

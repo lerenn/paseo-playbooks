@@ -5718,7 +5718,8 @@ export class Runtime {
     const state = run.steps[stepId]!;
     const attemptNo = state.attempts.length + 1;
     const previous = state.attempts.at(-1);
-    const reentry = step.reuseAgentOnReentry && previous;
+    // A previous implementation conversation can carry instructions outside this decision.
+    const reentry = !reviewed && step.reuseAgentOnReentry && previous;
     const reentryContext = step.reuseAgentOnReentry ? await this.stepReentryContext(run, config) : undefined;
     const createAgent = () => this.api()
       .workspaces.ref(run.workspaceId)
@@ -5791,6 +5792,7 @@ export class Runtime {
       });
     } catch (error) {
       if (!reused) await this.archiveStepAgent(agent.id).catch(() => undefined);
+      if (reviewed) await this.store.mutate(run.id, current => engine.recheckReviews(current, nowIso()));
       throw error;
     }
     if (fallback) {
@@ -5807,7 +5809,34 @@ export class Runtime {
     const prompt = preamble ? `${preamble}\n\n${started.prompt}` : started.prompt;
     // Keep the full prompt on the attempt. A replacement or daemon recovery has no delta baseline.
     const send = async (target: typeof agent, continuation: string | null, identity: string | null) => {
-      engine.requireReview(this.store.get(run.id)!, stepId, nowIso(), true);
+      if (reviewed) {
+        try {
+          // Workspace preparation and agent creation are asynchronous. Re-read both
+          // the checkout and live authorization immediately before handing off work.
+          const checkout = await checkoutSnapshot(engine.workDir(run));
+          const latest = this.store.get(run.id)!;
+          const access = engine.requireReview(latest, stepId, nowIso(), true);
+          const active = engine.currentAttempt(latest, stepId);
+          if (access?.fingerprint !== reviewed.fingerprint || checkout !== reviewed.revision + "\n"
+            || engine.workDir(latest) !== engine.workDir(run) || !isActive(latest) || isPaused(latest)
+            || active?.n !== attemptNo || active.agentId !== target.id || latest.steps[stepId]?.status !== "running") {
+            throw new UserError("Checkout or authorization changed before dispatch. Repeat review.");
+          }
+        } catch (error) {
+          await this.store.mutate(run.id, current => {
+            const state = current.steps[stepId]!;
+            const attempt = state.attempts.at(-1);
+            if (state.status !== "running" || attempt?.n !== attemptNo || attempt.agentId !== target.id) return;
+            attempt.turnEnd = "canceled";
+            attempt.endedAt = nowIso();
+            state.status = "pending";
+            state.summary = errorText(error);
+            engine.noteEvent(current, "review_blocked", stepId, state.summary, attempt.endedAt);
+          });
+          await this.archiveStepAgent(target.id).catch(() => undefined);
+          throw error;
+        }
+      }
       await target.send(continuation ?? prompt);
       const current = this.store.get(run.id);
       const attempt = current?.steps[stepId]?.attempts.at(-1);
@@ -6724,7 +6753,9 @@ export class Runtime {
     if (!state || !attempt) throw new UserError(`step "${stepId}" has no attempt to nudge`);
     if (isAgentlessAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" is a ${isScriptAttempt(attempt.agentId) ? "script" : isFanoutAttempt(attempt.agentId) ? "fan-out" : "hand-off"} step: there is no agent to nudge`);
     if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
-    engine.requireReview(run, stepId, nowIso(), true);
+    if (engine.requireReview(run, stepId, nowIso(), true)) {
+      throw new UserError("Unreviewed implementation instructions. Include them in a fresh plan review.");
+    }
     if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model));
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
