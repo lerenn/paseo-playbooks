@@ -83,6 +83,8 @@ export const detailEn = {
     confirmRun: "Cancel run {{id}}? Running steps are stopped.",
     confirmAfterTasksButton: "Cancel after-tasks",
     confirmRunButton: "Cancel run",
+    cancelWithoutRetro: "Cancel and skip automatic retro",
+    cancelChanged: "Run changed. Reopen the menu to check it.",
     keep: "Keep",
   },
   errors: {
@@ -359,6 +361,8 @@ export const detailFr = {
     confirmRun: "Annuler l'exécution {{id}} ? Les étapes en cours sont arrêtées.",
     confirmAfterTasksButton: "Annuler les tâches de fin",
     confirmRunButton: "Annuler l'exécution",
+    cancelWithoutRetro: "Annuler sans rétro automatique",
+    cancelChanged: "Exécution modifiée. Rouvrez le menu pour vérifier.",
     keep: "Garder",
   },
   errors: {
@@ -634,6 +638,8 @@ export const detailZh = {
     confirmRun: "取消运行 {{id}}？运行中的步骤会被停止。",
     confirmAfterTasksButton: "取消收尾任务",
     confirmRunButton: "取消运行",
+    cancelWithoutRetro: "取消并跳过自动回顾",
+    cancelChanged: "运行已更改。请重新打开菜单确认。",
     keep: "保留",
   },
   errors: {
