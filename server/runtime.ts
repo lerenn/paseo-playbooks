@@ -684,8 +684,8 @@ export class Runtime {
   private readonly busyManagers = new Set<string>();
   /** `run/step` whose agent is being created (the plugin's auto-start and the manager's start_step must not both create one). */
   private readonly startingSteps = new Set<string>();
-  private readonly restricting = new Set<string>();
-  private readonly startingDeciders = new Set<string>();
+  private readonly restricting = new Map<string, Promise<void>>();
+  private readonly startingDeciders = new Map<string, Promise<void>>();
   private readonly refreshingScripts = new Map<string, number>();
   private readonly stepPromptBaselines = new Map<string, Map<string, {
     agentId: string; attempt: number; sessionId: string | null; preamble: string; material: StepPromptMaterial;
@@ -1200,6 +1200,27 @@ export class Runtime {
     if (state?.status !== "running" || state.attempts.at(-1)?.agentId !== agentId || state.attempts.at(-1)?.n !== attemptNo) {
       throw new UserError("Planning only: stale dispatch");
     }
+  }
+
+  /** A model move and provider failover can race for the same attempt. Both
+   * must still own the original agent inside the serialized mutation. */
+  private async replaceAttemptAgent(runId: string, stepId: string, previous: Attempt, replacement: string, change: (run: Run) => void) {
+    try {
+      await this.store.mutate(runId, current => {
+        if (current.planningOnly) {
+          const state = current.steps[stepId];
+          const live = state?.attempts.at(-1);
+          if (!live || live.n !== previous.n || live.agentId !== previous.agentId || live.report ||
+            (state?.status !== "running" && state?.status !== "reported")) throw new UserError("Planning only: stale replacement");
+        }
+        change(current);
+      });
+      this.guardDispatch(runId, stepId, replacement, previous.n);
+    } catch (error) {
+      await this.archiveStepAgent(replacement).catch(() => undefined);
+      throw error;
+    }
+    this.clearTimeout(previous.agentId);
   }
 
   /** Asks a step agent whose turn a daemon restart cut to carry on. Returns false if it could not be sent. */
@@ -2234,12 +2255,20 @@ export class Runtime {
   }
 
   private async startDecider(runId: string, gateId: string): Promise<void> {
-    if (this.restricting.has(runId) || this.startingDeciders.has(runId)) return;
-    this.startingDeciders.add(runId);
+    const key = runId + "/" + gateId;
+    const pending = this.startingDeciders.get(key);
+    if (pending) return pending;
+    const activation = this.restricting.get(runId);
+    // Each gate has its own reservation. Re-read state after a simultaneous
+    // activation has committed or failed, even if no further tick arrives.
+    const dispatch = activation
+      ? activation.catch(() => undefined).then(() => this.dispatchDecider(runId, gateId))
+      : this.dispatchDecider(runId, gateId);
+    this.startingDeciders.set(key, dispatch);
     try {
-      await this.dispatchDecider(runId, gateId);
+      await dispatch;
     } finally {
-      this.startingDeciders.delete(runId);
+      this.startingDeciders.delete(key);
     }
   }
 
@@ -5697,15 +5726,17 @@ export class Runtime {
    * directions. Automatic kinds reserve their attempt in the store before effects. */
   async restrictToPlanning(managerId: string, runId: string, expectedSeq: number, expectedSha: string, reason: string): Promise<Run> {
     this.ownedRun(managerId, runId);
-    if (this.restricting.has(runId) || this.startingDeciders.has(runId) || this.refreshingScripts.has(runId) || [...this.startingSteps].some(key => key.startsWith(runId + "/"))) {
+    if (this.restricting.has(runId) || this.refreshingScripts.has(runId) ||
+      [...this.startingDeciders.keys(), ...this.startingSteps].some(key => key.startsWith(runId + "/"))) {
       throw new UserError("Planning only: a dispatch or restriction is in progress. Inspect get_run again.");
     }
-    this.restricting.add(runId);
+    const activation = this.store.mutate(runId, current => {
+      this.ownedRun(managerId, runId);
+      enablePlanningOnly(current, managerId, expectedSeq, expectedSha, reason, nowIso());
+    });
+    this.restricting.set(runId, activation);
     try {
-      await this.store.mutate(runId, current => {
-        this.ownedRun(managerId, runId);
-        enablePlanningOnly(current, managerId, expectedSeq, expectedSha, reason, nowIso());
-      });
+      await activation;
       return this.store.get(runId)!;
     } finally {
       this.restricting.delete(runId);
@@ -6796,11 +6827,12 @@ export class Runtime {
     if (!state || !attempt) throw new UserError(`step "${stepId}" has no attempt to nudge`);
     if (isAgentlessAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" is a ${isScriptAttempt(attempt.agentId) ? "script" : isFanoutAttempt(attempt.agentId) ? "fan-out" : "hand-off"} step: there is no agent to nudge`);
     if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
-    if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model), attempt.n);
+    if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model), attempt);
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
       await this.store.mutate(runId, (current) => {
-        if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attempt.n) throw new UserError("Planning only: stale nudge");
+        const live = current.steps[stepId]?.attempts.at(-1);
+        if (current.planningOnly && (live?.n !== attempt.n || live.agentId !== attempt.agentId)) throw new UserError("Planning only: stale nudge");
         engine.reopenAttempt(current, stepId, nowIso());
       });
       this.armTimeout(this.store.get(runId)!, stepId);
@@ -6818,13 +6850,13 @@ export class Runtime {
    * takes over the same attempt (no retry used), started with the attempt's prompt and the message.
    * The old agent is archived. Used when the step's provider is out of tokens and no fallback is left.
    */
-  private async moveStep(runId: string, stepId: string, message: string, model: ModelChoice, attemptNo: number): Promise<{ agentId: string; target: string }> {
+  private async moveStep(runId: string, stepId: string, message: string, model: ModelChoice, previous: Attempt): Promise<{ agentId: string; target: string }> {
     const run = this.store.get(runId)!;
     const step = engine.stepDef(run, stepId);
     if (step.kind !== "agent" || !step.role) throw new UserError(`step "${stepId}" is not an agent step: it has no model`);
     const state = run.steps[stepId]!;
     const attempt = state.attempts.at(-1)!;
-    if (run.planningOnly && attempt?.n !== attemptNo) throw new UserError("Planning only: stale model move");
+    if (run.planningOnly && (attempt?.n !== previous.n || attempt.agentId !== previous.agentId)) throw new UserError("Planning only: stale model move");
     if (state.status !== "running" && state.status !== "reported") throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can move to another model (start_step takes model too)`);
     if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
     const config = await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
@@ -6839,9 +6871,7 @@ export class Runtime {
         labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attempt.n) },
       });
     const oldAgent = attempt.agentId;
-    this.clearTimeout(oldAgent);
-    await this.store.mutate(runId, (current) => {
-      if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attempt.n) throw new UserError("Planning only: stale model move");
+    await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
       engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() });
     });
     const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work. Its conversation can be read with read_agent_conversation.`;
@@ -7648,9 +7678,7 @@ export class Runtime {
       await this.store.mutate(runId, (current) => engine.markExhausted(current, stepId, exhausted, nowIso(), reason));
       return false;
     }
-    this.clearTimeout(agentId);
-    await this.store.mutate(runId, (current) => {
-      if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attempt.n) throw new UserError("Planning only: stale failover");
+    await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
       engine.failOverAttempt(current, stepId, { target: exhausted, agentId: agent.id, newTarget: config.provider ?? "", now: nowIso(), reason, resumed: options.resuming === true });
     });
     this.guardDispatch(runId, stepId, agent.id, attempt.n);

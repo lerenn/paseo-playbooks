@@ -469,3 +469,65 @@ describe("dispatch evidence", () => {
     expect(() => start(run, inv)).toThrow(/missing restriction/);
   });
 });
+
+describe("concurrent dispatch", () => {
+  it("only sends the winning model replacement and archives the rejected agent", async () => {
+    const run = await fixture();
+    restrict(run);
+    const original = start(run, inv);
+    const { store, runtime } = await setup(run);
+    const sent: string[] = [];
+    const archived: string[] = [];
+    let created = 0;
+    const api = runtime as unknown as {
+      api(): unknown;
+      checkModel(): Promise<{ target: string }>;
+      stepAgentConfig(): Promise<{ provider: string }>;
+      archiveStepAgent(id: string): Promise<void>;
+      armTimeout(): void;
+    };
+    vi.spyOn(api, "checkModel").mockResolvedValue({ target: "test/model" });
+    vi.spyOn(api, "stepAgentConfig").mockResolvedValue({ provider: "test/model" });
+    vi.spyOn(api, "archiveStepAgent").mockImplementation(async id => { archived.push(id); });
+    vi.spyOn(api, "armTimeout").mockImplementation(() => undefined);
+    const create = async () => {
+      const id = "replacement-" + ++created;
+      return { id, send: async () => { sent.push(id); } };
+    };
+    vi.spyOn(api, "api").mockReturnValue({ workspaces: { ref: () => ({ agents: { create } }) } });
+    const results = await Promise.allSettled(["a", "b"].map(message =>
+      runtime.nudgeStep(run.id, inv, message, false, { target: "test/model" })));
+    expect(results.map(r => r.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(created).toBe(2);
+    const winner = store.get(run.id)!.steps[inv]!.attempts.at(-1)!.agentId;
+    expect(sent).toEqual([winner]);
+    expect(archived.sort()).toEqual([original, winner === "replacement-1" ? "replacement-2" : "replacement-1"].sort());
+  });
+
+  it("deduplicates one gate without dropping a concurrent ordinary gate", async () => {
+    const run = await fixture();
+    const { runtime } = await setup(run);
+    const api = runtime as unknown as {
+      startDecider(runId: string, gate: string): Promise<void>;
+      dispatchDecider(runId: string, gate: string): Promise<void>;
+    };
+    const dispatch = vi.spyOn(api, "dispatchDecider").mockResolvedValue(undefined);
+    await Promise.all(["a", "b", "a"].map(gate => api.startDecider(run.id, gate)));
+    expect(dispatch.mock.calls).toEqual([[run.id, "a"], [run.id, "b"]]);
+  });
+
+  it("rechecks a waiting decider after activation without relying on another tick", async () => {
+    const run = await fixture();
+    finish(run, inv, "needs_input");
+    const { runtime, store } = await setup(run);
+    const api = runtime as unknown as {
+      startDecider(runId: string, gate: string): Promise<void>;
+      dispatchDecider(runId: string, gate: string): Promise<void>;
+    };
+    const dispatch = vi.spyOn(api, "dispatchDecider").mockImplementation(async () => {
+      expect(store.get(run.id)!.planningOnly?.actor).toBe("owner");
+    });
+    await Promise.all([activate(runtime, run), api.startDecider(run.id, run.gates[0]!.id)]);
+    expect(dispatch).toHaveBeenCalledOnce();
+  });
+});
