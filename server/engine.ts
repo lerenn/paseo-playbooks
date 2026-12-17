@@ -3,6 +3,7 @@
  * applies the returned effects (cancel agents, wake the manager).
  */
 import { descendantsOf } from "../shared/graph";
+import { bindReview, isPlanReview, rememberRejection, reviewAccess, reviewTrial } from "./review-authority";
 import { record } from "./event-core";
 import { blockEntrySteps, blockStepIds, holdsBlock, innermostBlock } from "../shared/slots";
 import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
@@ -280,6 +281,35 @@ function createRun(input: NewRunInput, inputs: Record<string, VarValue>, kind: "
   return run;
 }
 
+function holdForReview(run: Run, step: Step, now: string, fx?: Effects): boolean {
+  const result = reviewAccess(run, step, stepInputs, now);
+  if (!result || !("reason" in result)) return false;
+  const state = run.steps[step.id]!;
+  state.status = "pending";
+  state.queuedAt = null;
+  if (state.summary !== result.reason) {
+    state.summary = result.reason;
+    log(run, now, "review_blocked", step.id, result.reason);
+    fx?.notes.push(`"${step.id}" blocked. ${result.reason}`);
+  }
+  return true;
+}
+
+/** Also cover persisted ready steps and evidence withdrawn while waiting for capacity. */
+export function recheckReviews(run: Run, now: string): void {
+  if (!run.playbook?.steps.some(isPlanReview)) return;
+  for (const step of run.playbook.steps) {
+    const status = run.steps[step.id]?.status;
+    if (status === "ready" || status === "queued") holdForReview(run, step, now);
+  }
+}
+
+export function requireReview(run: Run, stepId: string, now: string, continuing = false) {
+  const result = reviewAccess(run, stepDef(run, stepId), stepInputs, now, continuing);
+  if (result && "reason" in result) throw new EngineError(result.reason);
+  return result?.receipt;
+}
+
 /**
  * Pending steps whose needs are all completed become ready, except the first steps of a
  * block with `concurrency` while it is not held: those are queued until the runtime admits
@@ -289,6 +319,7 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
   const ready: string[] = [];
   const queued: string[] = [];
   if (run.status === "boarding" || isPipeline(run)) return { ready, queued };
+  recheckReviews(run, now);
   const localFx = fx ?? effects();
   const limited = Object.entries(run.playbook.blocks).filter(([, block]) => block.concurrency !== undefined);
   // A skipped step (its `when` did not match) counts as done, so the steps after it may move too.
@@ -349,6 +380,7 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
       state.waitUntil = null;
     }
     if (!step.needs.every((need) => { const status = run.steps[need]?.status; return status !== undefined && isStepDone(status); })) continue;
+    if (holdForReview(run, step, now, localFx)) continue;
     const gating = limited.some(([prefix]) => blockEntrySteps(run.playbook, prefix).includes(step.id) && !holdsBlock(run, prefix));
     if (gating) {
       state.status = "queued";
@@ -462,6 +494,7 @@ export function queuedSteps(run: Run): string[] {
 /** Lets a queued block start: its queued steps become ready. Returns them. */
 export function admitBlock(run: Run, prefix: string, now: string): string[] {
   if (isTerminal(run.status)) return [];
+  recheckReviews(run, now);
   const admitted = blockStepIds(run.playbook, prefix).filter((id) => run.steps[id]!.status === "queued");
   for (const id of admitted) {
     run.steps[id]!.status = "ready";
@@ -483,6 +516,10 @@ function queueNote(run: Run, queued: string[]): string {
 export function readySteps(run: Run): string[] {
   return run.playbook.steps
     .filter((step) => step.kind !== "script" && step.kind !== "handoff" && step.kind !== "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => {
+      const result = reviewAccess(run, step, stepInputs, new Date().toISOString());
+      return !result || !("reason" in result);
+    })
     .map((step) => step.id);
 }
 
@@ -490,6 +527,8 @@ export function readySteps(run: Run): string[] {
 export function autoStarts(run: Run, stepId: string): boolean {
   const step = stepDef(run, stepId);
   if (step.kind !== "agent") return false;
+  const result = reviewAccess(run, step, stepInputs, new Date().toISOString());
+  if (result && "reason" in result) return false;
   if (isManagerless(run)) return true;
   return step.autoStart !== false && !(run.held ?? []).includes(stepId);
 }
@@ -618,6 +657,10 @@ export function startAttempt(
   if (state.status !== "ready") {
     throw new EngineError(`step "${stepId}" is ${state.status}, not ready (ready now: ${readySteps(run).join(", ") || "none"})`);
   }
+  const receipt = requireReview(run, stepId, input.now);
+  if (receipt && (input.brief.trim() || state.feedback?.trim())) {
+    throw new EngineError("Unreviewed implementation instructions. Include them in a fresh plan review.");
+  }
   const values = stepInputs(run, step);
   const timeout = resolveTimeout(step, values);
   if (!timeout.ok) throw new EngineError(timeout.error);
@@ -685,6 +728,8 @@ export function startAttempt(
   state.nextRetry = null;
   if (feedback) sections.push(`Feedback to address (from the previous round):\n${feedback}`);
   if (brief) sections.push(`Brief from the Playbook Manager:\n${brief}`);
+  if (receipt) attempt.reviewReceipt = receipt;
+  bindReview(run, step, attempt, stepInputs);
   state.attempts.push(attempt);
   state.status = "running";
   state.feedback = null;
@@ -699,6 +744,7 @@ export function startAttempt(
  * same attempt a new agent (`retries` untouched).
  */
 export function failOverAttempt(run: Run, stepId: string, input: { target: string; agentId: string; newTarget: string; now: string; reason: string; resumed?: boolean }): void {
+  requireReview(run, stepId, input.now, true);
   const attempt = currentAttempt(run, stepId)!;
   if (input.resumed) {
     log(run, input.now, "provider_resumed", stepId, `attempt ${attempt.n} restarts on ${input.newTarget} after waiting for tokens`);
@@ -727,6 +773,7 @@ export function setAttemptAgent(attempt: Attempt, agent: AttemptAgent): void {
  * old one in the same attempt (`retries` untouched), with the whole timeout and silence window.
  */
 export function moveAttempt(run: Run, stepId: string, input: { agentId: string; target: string; now: string }): Attempt {
+  requireReview(run, stepId, input.now, true);
   assertLive(run, stepId);
   const state = runStep(run, stepId);
   const attempt = state.attempts.at(-1);
@@ -883,6 +930,7 @@ export function recordReport(
     // Kept as given, for an ask choice that ends the step with `outputs` reading `report.outputs`.
     outputs = partialOutputs(step, report.outputs);
   }
+  if (report.outcome === "revise") rememberRejection(run, step, attempt, report.summary, now);
   attempt.report = { outcome: report.outcome, summary: report.summary, outputs };
   log(run, now, "step_reported", stepId, `${report.outcome}: ${report.summary}`);
   return { stepId };
@@ -934,6 +982,7 @@ export function endTurn(
  * replaces it; its timeout counts again from now.
  */
 export function reopenAttempt(run: Run, stepId: string, now: string): Attempt {
+  requireReview(run, stepId, now, true);
   assertLive(run, stepId);
   const state = runStep(run, stepId);
   const attempt = state.attempts.at(-1);
@@ -1413,6 +1462,7 @@ export function completeStep(
     attempt.turnEnd = attempt.turnEnd ?? "canceled";
     attempt.endedAt = attempt.endedAt ?? input.now;
   }
+  if (input.outcome === "revise") rememberRejection(run, step, attempt, summary, input.now);
   attempt.outcome = input.outcome;
   state.summary = summary || null;
   log(run, input.now, "step_outcome", stepId, input.outcome);
@@ -1431,9 +1481,11 @@ export function autoCompleteBlocker(run: Run, stepId: string, input: { outcome: 
   const step = stepDef(run, stepId);
   if (step.kind !== "agent" || !step.autoComplete?.includes(input.outcome)) return "the outcome is not one the step lists in role.completion.auto";
   if (run.batch || isPipeline(run)) return "a batch's steps are applied by its manager";
-  const trial = structuredClone(run);
+  const trial = reviewTrial(run);
   try {
     completeStep(trial, stepId, input);
+    const blocked = trial.history.find(e => e.seq > run.seq && e.type === "review_blocked");
+    if (blocked) return blocked.detail;
   } catch (error) {
     return `it cannot be applied (${error instanceof Error ? error.message : String(error)})`;
   }
@@ -1468,6 +1520,7 @@ function followOutcome(run: Run, step: Step, outcome: string, summary: string, n
       const infra = state.attempts.filter((a) => a.infraFailure).length;
       const counted = state.attempts.filter((a) => a.turnEnd !== "lost" && !a.infraFailure).length + Math.max(0, infra - MAX_FREE_INFRA_RETRIES);
       if (counted <= step.retries && !state.attempts.at(-1)!.noRetry) {
+        if (holdForReview(run, step, now, fx)) break;
         state.status = "ready";
         state.feedback = summary ? `Previous attempt failed: ${summary}` : null;
         fx.notes.push(`"${step.id}" failed; retry ${counted}/${step.retries} allowed. Ready: ${readyList(run, readySteps(run))}.`);

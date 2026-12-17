@@ -829,6 +829,10 @@ export const ScriptProgressSchema = z.object({
 export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
 
 export const AttemptSchema = z.object({
+  /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
+  reviewReceipt: z.object({ decision: z.string(), revision: z.string(), reviewer: z.string(), attempt: z.number(), fingerprint: z.string() }).optional(),
+  /** Survives report replacement, goto, re-entry and restart with the original attempt. */
+  rejection: z.object({ key: z.string(), at: z.string(), reason: z.string() }).optional(),
   n: z.number().int().positive(),
   /** The step's loop counter when the attempt started. Older attempts have no recorded pass. */
   loop: z.number().int().nonnegative().optional(),

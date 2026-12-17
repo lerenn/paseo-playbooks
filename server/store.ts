@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { repairRun } from "./engine";
+import { repairRun, recheckReviews } from "./engine";
+import { bindReviewAuthority, type ReviewAuthority } from "./review-authority";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { pluginDataDir } from "./data-dir";
@@ -15,6 +16,8 @@ import { jobsArea } from "./job-events";
 export const EVENT_AREAS: readonly Area[] = [jobsArea];
 
 export interface StoreOptions {
+  /** Supplied only by an authenticated host integration. Absent by default. */
+  reviewAuthority?: ReviewAuthority;
   /** `event_core` of the user config; tests may set `parity: "throw"` (or env `PLAYBOOKS_EVENT_PARITY=throw`). */
   eventCore?: Partial<Omit<EventCoreConfig, "parity">> & { parity?: EventCoreConfig["parity"] | "throw" };
   /** A stream above this many bytes is compacted at its next append. */
@@ -43,7 +46,9 @@ export class RunStore {
   private readonly settings: { log: boolean; parity: "warn" | "off" | "throw"; compactBytes: number };
   private readonly listeners: EventListener[] = [];
 
+  private readonly reviewAuthority?: ReviewAuthority;
   constructor(readonly dir: string, options: StoreOptions = {}) {
+    this.reviewAuthority = options.reviewAuthority;
     this.log = new EventLog(dir);
     const parity = options.eventCore?.parity ?? (process.env.PLAYBOOKS_EVENT_PARITY === "throw" ? "throw" : DEFAULT_EVENT_CORE.parity);
     this.settings = { log: options.eventCore?.log ?? DEFAULT_EVENT_CORE.log, parity, compactBytes: options.compactBytes ?? DEFAULT_COMPACT_BYTES };
@@ -74,6 +79,8 @@ export class RunStore {
       try {
         const run = RunSchema.parse(upcastRunNames(JSON.parse(await readFile(path.join(this.dir, name), "utf8"))));
         const added = repairRun(run);
+        bindReviewAuthority(run, this.reviewAuthority);
+        recheckReviews(run, new Date().toISOString());
         if (added.length > 0) console.warn(`[playbooks] ${run.id}: added the missing state of ${added.length} step(s): ${added.slice(0, 5).join(", ")}${added.length > 5 ? ", ..." : ""}`);
         this.runs.set(run.id, run);
       } catch (error) {
@@ -116,7 +123,9 @@ export class RunStore {
       if (!run) throw new Error(`unknown run "${id}"`);
       const working = structuredClone(run);
       repairRun(working);
+      bindReviewAuthority(working, this.reviewAuthority);
       const result = await fn(working);
+      recheckReviews(working, new Date().toISOString());
       accrueWaits(working, new Date().toISOString());
       const events = takeEvents(working);
       // A mutation that changed nothing (a tick with nothing to do) writes nothing: same file, same snapshot.
@@ -140,6 +149,8 @@ export class RunStore {
 
   async create(run: Run): Promise<void> {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
+    bindReviewAuthority(run, this.reviewAuthority);
+    recheckReviews(run, new Date().toISOString());
     await this.write(run);
     this.runs.set(run.id, run);
   }
