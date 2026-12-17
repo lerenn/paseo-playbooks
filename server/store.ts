@@ -1,5 +1,6 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { validatePlanningOnly } from "./planning-only";
+import { mkdir, readdir } from "node:fs/promises";
+import { RunSnapshots } from "./guarded-snapshot";
+import { hasReviewGuard, validatePlanningOnly } from "./planning-only";
 import { repairRun } from "./engine";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
@@ -31,10 +32,11 @@ export function defaultRunsDir(): string {
 }
 
 /**
- * One JSON file per run, written atomically (temp file, then rename). Mutations of a run
+ * Ordinary runs use a JSON file. Guarded runs use a fenced snapshot. Mutations of a run
  * are serialized, so concurrent hooks and tool calls never interleave writes.
  */
 export class RunStore {
+  private readonly snapshots = new RunSnapshots();
   private readonly runs = new Map<string, Run>();
   private readonly repaired = new Set<string>();
   private readonly queues = new Map<string, Promise<unknown>>();
@@ -72,9 +74,13 @@ export class RunStore {
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     for (const name of await readdir(this.dir)) {
+      if (name.endsWith(".json.fencing")) console.error(`[playbooks] unfinished snapshot transition ${name}. Preserve both generations for recovery.`);
       if (!name.endsWith(".json")) continue;
       try {
-        const run = RunSchema.parse(upcastRunNames(JSON.parse(await readFile(path.join(this.dir, name), "utf8"))));
+        const raw = await this.snapshots.read(path.join(this.dir, name));
+        if (hasReviewGuard(raw)) throw new Error("Unsupported review evidence. Use a compatible reader.");
+        const run = RunSchema.parse(upcastRunNames(raw));
+        if (name !== run.id + ".json") throw new Error("Run identity does not match its file");
         validatePlanningOnly(run);
         const added = repairRun(run);
         if (added.length) this.repaired.add(run.id);
@@ -118,9 +124,12 @@ export class RunStore {
     const next = previous.then(async () => {
       const run = this.runs.get(id);
       if (!run) throw new Error(`unknown run "${id}"`);
+      if (hasReviewGuard(run)) throw new Error("Unsupported review evidence");
       const working = structuredClone(run);
       repairRun(working);
       const result = await fn(working);
+      if (working.id !== id) throw new Error("Cannot change run identity");
+      if (hasReviewGuard(working)) throw new Error("Unsupported review evidence");
       if (run.planningOnly || working.planningOnly) {
         if (this.closed || this.repaired.has(id)) throw new Error("Cannot verify planning-only persistence or original step state");
         if (run.planningOnly && !working.planningOnly) throw new Error("Cannot clear planning only");
@@ -151,7 +160,8 @@ export class RunStore {
 
   async create(run: Run): Promise<void> {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
-    await this.write(run);
+    validatePlanningOnly(run);
+    await this.write(run, true);
     this.runs.set(run.id, run);
   }
 
@@ -207,9 +217,10 @@ export class RunStore {
 
   async delete(id: string): Promise<void> {
     await (this.queues.get(id) ?? Promise.resolve());
+    if (!this.runs.has(id)) throw new Error("Unknown or quarantined run");
+    await this.snapshots.remove(path.join(this.dir, id + ".json"));
     this.runs.delete(id);
     this.queues.delete(id);
-    await rm(path.join(this.dir, `${id}.json`), { force: true });
     await this.log.remove(id);
   }
 
@@ -219,15 +230,18 @@ export class RunStore {
     await Promise.allSettled(this.writing);
   }
 
-  private async write(run: Run): Promise<void> {
+  private async write(run: Run, create = false): Promise<void> {
     if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);
-    const temp = `${file}.${process.pid}.tmp`;
-    const done = writeFile(temp, `${JSON.stringify(run)}\n`, "utf8").then(() => rename(temp, file));
+    const done = this.snapshots.write(file, run, create);
     this.writing.add(done);
     try {
       await done;
+    } catch (error) {
+      // Never schedule from a stale copy after losing a guarded commit.
+      if (!create) this.runs.delete(run.id);
+      throw error;
     } finally {
       this.writing.delete(done);
     }

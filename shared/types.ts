@@ -829,6 +829,9 @@ export const ScriptProgressSchema = z.object({
 export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
 
 export const AttemptSchema = z.object({
+  // Refuse to silently strip review constraints this reader cannot enforce.
+  reviewReceipt: z.never().optional(),
+  rejection: z.never().optional(),
   n: z.number().int().positive(),
   /** The step's loop counter when the attempt started. Older attempts have no recorded pass. */
   loop: z.number().int().nonnegative().optional(),

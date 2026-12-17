@@ -1,8 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { scriptAttemptId, type Run } from "../shared/types";
+import { RunSchema, scriptAttemptId, type Run } from "../shared/types";
 import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
 import { enablePlanningOnly, guardDecider, validatePlanningOnly } from "./planning-only";
@@ -77,9 +78,12 @@ steps:
     needs: [pr]
 after:
   - id: retro
-    playbook: { name: watch }
+    playbook: { name: retro }
     trigger: auto
     auto: { on_canceled: true }
+  - id: manual
+    trigger: manual
+    playbook: { name: retro }
 `;
 
 async function fixture(nested = true) {
@@ -97,6 +101,7 @@ async function fixture(nested = true) {
     await writeFile(path.join(folder, "instructions.md"), "Use synthetic data.");
   }
   await writeFile(path.join(root, "watch.yaml"), "steps:\n  - id: fix\n    role: { name: worker }\n");
+  await writeFile(path.join(root, "retro.yaml"), "steps:\n  - id: report\n    role: { name: advisor }\n");
   await writeFile(path.join(root, "pr.yaml"), "outcomes: [ready, stopped]\n" + pr);
   await writeFile(path.join(root, "outer.yaml"), wrapper);
   const entry = (await loadPlaybooks(dir)).entries.find(e => e.id === (nested ? "outer" : "pr"))!;
@@ -318,8 +323,8 @@ describe("planning control and persistence", () => {
     const run = await fixture();
     const { store, runtime } = await setup(run);
     await activate(runtime, run);
-    const file = path.join(store.dir, run.id + ".json");
-    const snapshot = await readFile(file, "utf8");
+    const file = path.join(store.dir, run.id + ".json", "snapshot.v1");
+    const snapshot = (await readFile(file, "utf8")).slice(65);
     await store.close();
     const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const corruptions: Array<(r: Run) => void> = [
@@ -334,7 +339,8 @@ describe("planning control and persistence", () => {
     for (const corrupt of corruptions) {
       const bad: Run = JSON.parse(snapshot);
       corrupt(bad);
-      await writeFile(file, JSON.stringify(bad));
+      const body = JSON.stringify(bad);
+      await writeFile(file, createHash("sha256").update(body).digest("hex") + "\n" + body);
       const recovered = new RunStore(store.dir);
       await recovered.init();
       expect(recovered.list()).toEqual([]);
@@ -529,5 +535,158 @@ describe("concurrent dispatch", () => {
     });
     await Promise.all([activate(runtime, run), api.startDecider(run.id, run.gates[0]!.id)]);
     expect(dispatch).toHaveBeenCalledOnce();
+  });
+});
+
+describe("guarded snapshots", () => {
+  it("fences an old writer on the first guard and refuses stale guarded writes", async () => {
+    const run = await fixture();
+    const { store, runtime } = await setup(run);
+    const file = path.join(store.dir, run.id + ".json");
+    // A previous plugin has the ordinary run cached and its replacement ready.
+    const temp = file + ".legacy.tmp";
+    await writeFile(temp, await readFile(file));
+    const old = new RunStore(store.dir);
+    await old.init();
+    await activate(runtime, run);
+    const peer = new RunStore(store.dir);
+    await peer.init();
+    await expect(rename(temp, file)).rejects.toThrow();
+    await expect(readFile(file)).rejects.toThrow();
+    await expect(old.mutate(run.id, live => live.inbox.push("late"))).rejects.toThrow();
+    await store.mutate(run.id, live => {
+      finish(live, inv, "existing_pr", plan);
+      live.inbox.push("current");
+    });
+    await expect(peer.mutate(run.id, live => live.inbox.push("stale"))).rejects.toThrow(/Stale/);
+    await expect(store.delete(run.id)).rejects.toThrow(/guarded/);
+    await Promise.all([store.close(), peer.close(), old.close()]);
+    const recovered = new RunStore(store.dir);
+    await recovered.init();
+    const saved = recovered.get(run.id)!;
+    held(saved);
+    expect(saved.inbox).toEqual(["current"]);
+    await recovered.close();
+  });
+
+  it("refuses a stale first activation without overwriting an intervening cancellation", async () => {
+    const run = await fixture();
+    const { store, runtime } = await setup(run);
+    const winner = new RunStore(store.dir);
+    await winner.init();
+    await winner.mutate(run.id, live => {
+      engine.cancelRun(live, "stop", now, { expectedSeq: live.seq, actor: "owner" });
+    });
+    await expect(activate(runtime, run)).rejects.toThrow(/changed/);
+    expect(store.get(run.id)).toBeUndefined();
+    await Promise.all([store.close(), winner.close()]);
+    const recovered = new RunStore(store.dir);
+    await recovered.init();
+    expect(recovered.get(run.id)?.after.retro).toMatchObject({ status: "canceled", startedAt: null });
+    await recovered.close();
+  });
+
+  it("never substitutes a previous or staged generation for an interrupted guarded write", async () => {
+    const run = await fixture();
+    const { store, runtime } = await setup(run);
+    await activate(runtime, run);
+    const file = path.join(store.dir, run.id + ".json");
+    const snapshot = await readFile(path.join(file, "snapshot.v1"));
+    const lock = path.join(file, "writing");
+    await mkdir(lock);
+    await writeFile(path.join(lock, "next"), "torn");
+    await expect(store.mutate(run.id, live => live.inbox.push("lost"))).rejects.toThrow();
+    await store.close();
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const failed = new RunStore(store.dir);
+    await failed.init();
+    expect(failed.list()).toEqual([]);
+    await failed.close();
+    const recovery = new RunStore(path.join(run.workspaceDir, "recovery"));
+    const copy = path.join(recovery.dir, run.id + ".json");
+    await mkdir(copy, { recursive: true });
+    await writeFile(path.join(copy, "snapshot.v1"), snapshot);
+    await recovery.init();
+    await recovery.mutate(run.id, live => live.inbox.push("recovered"));
+    expect(recovery.get(run.id)?.planningOnly?.actor).toBe("owner");
+    expect(recovery.get(run.id)?.inbox).toEqual(["recovered"]);
+    expect(await readFile(path.join(file, "snapshot.v1"))).toEqual(snapshot);
+    await recovery.close();
+  });
+
+  it.each(["reviewReceipt", "rejection", "both"])("quarantines unsupported %s before normalization or repair", async kind => {
+    const run = await fixture();
+    restrict(run);
+    finish(run, inv, "fix_needed", plan);
+    finish(run, review, "approved");
+    const a = run.steps[review]!.attempts[0]!;
+    if (kind !== "rejection") Object.assign(a, { reviewReceipt: { decision: "approval", revision: sha, reviewer: "agent", attempt: 1, fingerprint: sha } });
+    if (kind !== "reviewReceipt") Object.assign(a, { rejection: { key: sha, at: now, reason: "missing evidence" } });
+    expect(RunSchema.safeParse(run).success).toBe(false);
+    const dir = path.join(run.workspaceDir, "runs");
+    await mkdir(dir);
+    const file = path.join(dir, run.id + ".json");
+    const body = JSON.stringify(run);
+    await writeFile(file, body);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (let i = 0; i < 2; i++) {
+      const store = new RunStore(dir);
+      await store.init();
+      expect(store.list()).toEqual([]);
+      await expect(store.mutate(run.id, live => live.inbox.push("lost"))).rejects.toThrow();
+      await expect(store.create(await fixture())).rejects.toThrow();
+      await expect(store.delete(run.id)).rejects.toThrow();
+      expect((await readFile(path.join(file, "snapshot.v1"), "utf8")).slice(65)).toEqual(body);
+      await store.close();
+    }
+  });
+
+  it("keeps suppression and cleanup with the restriction through reload, unrelated writes and restart", async () => {
+    const run = await fixture();
+    restrict(run);
+    finish(run, inv, "fix_needed", plan);
+    finish(run, review, "approved");
+    const { store } = await setup(run);
+    const cleanup = { cancelAgents: ["worker"], archiveAgents: ["prior"], childSeq: { child: 3 } };
+    await store.mutate(run.id, live => {
+      engine.cancelRun(live, "stop", now, { expectedSeq: live.seq, actor: "owner" });
+      live.cancellationCleanup = cleanup;
+    });
+    await store.close();
+    for (let i = 0; i < 2; i++) {
+      const next = new RunStore(store.dir);
+      await next.init();
+      const saved = next.get(run.id)!;
+      validatePlanningOnly(saved);
+      expect(saved.planningOnly).toEqual(run.planningOnly);
+      expect(saved.cancellationCleanup).toEqual(cleanup);
+      expect(saved.after.retro).toMatchObject({ status: "canceled", startedAt: null });
+      expect(saved.history.filter(e => e.type === "after_skipped")).toHaveLength(1);
+      expect(() => engine.restartRun(saved, inv, { by: "owner", comment: null, now })).toThrow(/cleanup/);
+      await expect(next.mutate(run.id, live => engine.startAfterTask(live, "manual", now))).rejects.toThrow(/Planning only/);
+      await next.mutate(run.id, live => live.inbox.push("notice"));
+      if (i === 1) {
+        expect(saved.inbox).toEqual(["notice"]);
+        const runtime = new Runtime(next);
+        runtimes.push(runtime);
+        const lookup = vi.spyOn(runtime, "lookupWorkspace");
+        const late = () => runtime.startStep("owner", run.id, "retro.report", "delayed");
+        await next.mutate(run.id, live => {
+          delete live.cancellationCleanup;
+          engine.restartRun(live, inv, { by: "owner", comment: null, now: later });
+        });
+        await expect(late()).rejects.toThrow(/Planning only/);
+        expect(lookup).not.toHaveBeenCalled();
+        await next.mutate(run.id, live => {
+          expect(engine.readySteps(live)).toEqual([inv]);
+          finish(live, inv, "existing_pr", plan);
+          held(live);
+          engine.cancelRun(live, "ordinary second cancellation", later);
+          for (const id of ["manual.report", "retro.report", check, "pr.implement"]) expect(live.steps[id]!.attempts).toEqual([]);
+          expect(live.history.some(e => e.type === "after_started")).toBe(false);
+        });
+      }
+      await next.close();
+    }
   });
 });

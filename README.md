@@ -40,6 +40,8 @@ This supports a single PR investigation, standalone or nested, with a pinned ori
 
 Only investigation and review can run. Check `planningOnly.held` in `get_run` for the stopping reason. An existing PR stops before the adoption script. Approval, rejection and other final outcomes stop without delivery or after-tasks. A review can still request revision. The restriction persists across restarts. There is no resume or approval that grants execution. Obtain separate authorization outside this run for delivery.
 
+Guarded snapshots require a compatible reader. Keep one dispatcher and back up the complete data directory. After a guarded write, restore with a verified compatible build against the latest state. See [guarded snapshot recovery](docs/adrs/2026-12-17-guarded-snapshots.md) before upgrading or recovering. Unsupported review evidence is preserved and excluded from scheduling.
+
 ## Managing runs from another conversation
 
 Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.
