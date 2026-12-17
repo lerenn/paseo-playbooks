@@ -1302,7 +1302,23 @@ export const DismissedFindingSchema = z.object({
 });
 export type DismissedFinding = z.infer<typeof DismissedFindingSchema>;
 
+/** One-way authority reduction on an existing, pinned run. Never a playbook default. */
+export const PlanningOnlySchema = z.strictObject({
+  runId: z.string().min(1),
+  actor: z.string().min(1),
+  at: z.string().datetime(),
+  reason: z.string().trim().min(1).max(500),
+  sha: z.string().regex(/^[0-9a-f]{40}$/),
+  binding: z.string().regex(/^[0-9a-f]{64}$/),
+  investigation: z.string().min(1),
+  review: z.string().min(1),
+  seq: z.number().int().positive(),
+  held: z.string().min(1).nullable(),
+});
+export type PlanningOnly = z.infer<typeof PlanningOnlySchema>;
+
 export const RunSchema = z.object({
+  planningOnly: PlanningOnlySchema.optional(),
   version: z.literal(1),
   id: z.string(),
   playbook: PlaybookSchema,
@@ -1729,6 +1745,7 @@ export function isPaused(run: { status: RunStatus; after: Record<string, { statu
  * restart unarchives it.
  */
 export function restartBlocker(run: Run, stepId: string): string | null {
+  if (run.planningOnly && stepId !== run.planningOnly.investigation) return "Planning only. Restart from the investigation to prepare a new plan.";
   const step = run.playbook.steps.find((candidate) => candidate.id === stepId);
   if (!step) return `unknown step "${stepId}"`;
   if (!isTerminal(run.status)) return `run ${run.id} is ${run.status}; only a finished run can be restarted`;

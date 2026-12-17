@@ -32,6 +32,14 @@ The launch option `managerMode` overrides `manager.mode` in YAML, then `manager.
 manager: { mode: dedicated }
 ```
 
+### Restricting a pinned run to planning
+
+With explicit authorization, the current manager can call `restrict_to_planning` once. Read `get_run` first. Supply the exact `runId`, `expectedSeq` from `seq`, `expectedSha` from `definition.sha`, a nonempty `reason` and `confirmPlanningOnly: true`. If the run changed, inspect it again. The tool leaves pending gates untouched.
+
+This supports a single PR investigation, standalone or nested, with a pinned origin definition, read-only investigator and advisor, an adoption check and a conditional plan review. Activate while the investigation is ready, reported or waiting for input. The manager must verify preflight and prior non-adoption evidence. Running work or ambiguous history blocks activation.
+
+Only investigation and review can run. Check `planningOnly.held` in `get_run` for the stopping reason. An existing PR stops before the adoption script. Approval, rejection and other final outcomes stop without delivery or after-tasks. A review can still request revision. The restriction persists across restarts. There is no resume or approval that grants execution. Obtain separate authorization outside this run for delivery.
+
 ## Managing runs from another conversation
 
 Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.

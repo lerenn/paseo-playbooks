@@ -99,6 +99,7 @@ export function runChange(run: Run, stepId?: string) {
   const state = stepId ? run.steps[stepId] : undefined;
   return {
     runId: run.id,
+    ...(run.planningOnly ? { planningOnly: run.planningOnly } : {}),
     status: run.status,
     failure: run.failure,
     active: isActive(run),
@@ -130,7 +131,8 @@ function worktreeView(run: Run) {
   return {
     ...(wt ? { worktree: { path: wt.path, branch: wt.branch, state: wt.state,
       ...(wt.sourceRepo ? { sourceRepo: wt.sourceRepo, base: wt.base, baseSha: wt.baseSha } : {}) } } : {}),
-    ...(run.definition ? { definition: run.definition } : {}),
+    ...(run.definition ? { definition: run.definition, seq: run.seq } : {}),
+    ...(run.planningOnly ? { planningOnly: run.planningOnly } : {}),
     // Visible at a glance: the definition came from the workspace checkout, which may be behind origin.
     ...(run.definition?.warning ? { warnings: [run.definition.warning] } : {}),
   };
@@ -455,7 +457,7 @@ export function refreshText(runId: string, result: RefreshResult): string {
 }
 
 /** The two manager-tools a ProjectPlaybooksManager also gets (it manages no run, so not the others): see which runs it can start. */
-export const PROJECT_PLAYBOOKS_MANAGER_MANAGER_TOOLS = ["list_playbooks", "start_playbook", "start_step", "complete_step", "request_gate", "resume", "escalate_gate", "nudge_step", "settle_job"];
+export const PROJECT_PLAYBOOKS_MANAGER_MANAGER_TOOLS = ["list_playbooks", "start_playbook", "restrict_to_planning", "start_step", "complete_step", "request_gate", "resume", "escalate_gate", "nudge_step", "settle_job"];
 
 /** A project coordinator can also drive its own runs. Include the tools for batches inherited from an owned pipeline. */
 export function projectManagerStartTools(runtime: Runtime): AgentToolDefinition[] {
@@ -746,6 +748,20 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
             `Run ${run.id} started on branch ${run.branch ?? "(unknown)"}.${startedText}${failedText} Ready${auto ? " and not started" : ""}: ${pending.join(", ") || "none"}.${pending.length ? " Start them with start_step." : auto?.started.length ? " End your turn; you will be woken when a step finishes." : ""}${run.worktree ? `\n\n${worktreePreamble(run)}\n` : ""}${definitionNote(run)}${engine.queuedSteps(run).length ? ` Queued for a free concurrency slot of another run: ${engine.queuedSteps(run).join(", ")}; you are woken when they are ready.` : ""}${instructions ? `\n\n${instructions}` : ""}`,
             runChange(run),
           );
+        }),
+    }),
+    defineAgentTool({
+      name: "restrict_to_planning",
+      description: "Only with explicit authorization, permanently restrict your existing pinned run to investigation and plan review. Read get_run first. Requires a quiescent investigation. No adoption, implementation, delivery or after-tasks. Does not answer a gate.",
+      input: z.object({
+        runId: z.string().trim().min(1), expectedSeq: z.number().int().positive(),
+        expectedSha: z.string().regex(/^[0-9a-f]{40}$/).describe("Exact definition.sha from get_run"),
+        reason: z.string().trim().min(1).max(500), confirmPlanningOnly: z.literal(true),
+      }),
+      execute: ({ runId, expectedSeq, expectedSha, reason }, { agent }) =>
+        guard(async () => {
+          const run = await runtime.restrictToPlanning(agent.id, runId, expectedSeq, expectedSha, reason);
+          return ok("Planning only enabled. Existing gates remain in force. Delivery requires separate authority.", runChange(run));
         }),
     }),
     defineAgentTool({

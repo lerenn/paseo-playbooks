@@ -1,4 +1,5 @@
 import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { validatePlanningOnly } from "./planning-only";
 import { repairRun } from "./engine";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
@@ -35,6 +36,7 @@ export function defaultRunsDir(): string {
  */
 export class RunStore {
   private readonly runs = new Map<string, Run>();
+  private readonly repaired = new Set<string>();
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Writes in flight, awaited by close. */
   private readonly writing = new Set<Promise<void>>();
@@ -73,7 +75,9 @@ export class RunStore {
       if (!name.endsWith(".json")) continue;
       try {
         const run = RunSchema.parse(upcastRunNames(JSON.parse(await readFile(path.join(this.dir, name), "utf8"))));
+        validatePlanningOnly(run);
         const added = repairRun(run);
+        if (added.length) this.repaired.add(run.id);
         if (added.length > 0) console.warn(`[playbooks] ${run.id}: added the missing state of ${added.length} step(s): ${added.slice(0, 5).join(", ")}${added.length > 5 ? ", ..." : ""}`);
         this.runs.set(run.id, run);
       } catch (error) {
@@ -117,6 +121,11 @@ export class RunStore {
       const working = structuredClone(run);
       repairRun(working);
       const result = await fn(working);
+      if (run.planningOnly || working.planningOnly) {
+        if (this.closed || this.repaired.has(id)) throw new Error("Cannot verify planning-only persistence or original step state");
+        if (run.planningOnly && !working.planningOnly) throw new Error("Cannot clear planning only");
+        validatePlanningOnly(working);
+      }
       accrueWaits(working, new Date().toISOString());
       const events = takeEvents(working);
       // A mutation that changed nothing (a tick with nothing to do) writes nothing: same file, same snapshot.
@@ -209,6 +218,7 @@ export class RunStore {
   }
 
   private async write(run: Run): Promise<void> {
+    if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);
     const temp = `${file}.${process.pid}.tmp`;

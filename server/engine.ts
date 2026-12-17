@@ -3,6 +3,7 @@
  * applies the returned effects (cancel agents, wake the manager).
  */
 import { descendantsOf } from "../shared/graph";
+import { guardPlanning, holdPlan, mayPlan, reviewable } from "./planning-only";
 import { record } from "./event-core";
 import { blockEntrySteps, blockStepIds, holdsBlock, innermostBlock } from "../shared/slots";
 import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
@@ -51,6 +52,7 @@ export function noteEvent(run: Run, type: string, stepId: string | null, detail:
 
 /** A main step moves while the run is not finished; an after-step while its task runs. */
 function assertLive(run: Run, stepId: string): void {
+  guardPlanning(run, stepId);
   if (isStepLive(run, stepId)) return;
   const task = stepDef(run, stepId).afterTask;
   if (task) {
@@ -289,6 +291,27 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
   const ready: string[] = [];
   const queued: string[] = [];
   if (run.status === "boarding" || isPipeline(run)) return { ready, queued };
+  // Restricted runs never evaluate general branches, skips, admissions or after-tasks.
+  // For a new plan only, route directly to its reviewer. The adoption script stays
+  // pending with no attempt, fabricated outputs or approval.
+  const p = run.planningOnly;
+  if (p) {
+    if (p.held || isTerminal(run.status)) return { ready, queued };
+    const investigating = run.steps[p.investigation]!.status !== "completed";
+    const id = investigating ? p.investigation : p.review;
+    const state = run.steps[id]!;
+    if (!investigating && (!reviewable(run, p) || state.status === "completed")) {
+      const stop = state.status === "completed" ? p.review : p.investigation;
+      holdPlan(run, stop, run.steps[stop]!.attempts.at(-1)?.outcome ?? "unverified plan", now, fx?.notes ?? []);
+    } else if (state.status === "pending" && mayPlan(run, id) &&
+      (state.waitUntil === null || Date.parse(state.waitUntil) <= Date.parse(now))) {
+      state.waitUntil = null;
+      state.status = "ready";
+      ready.push(id);
+      if (!investigating) log(run, now, "planning_only_review", id, "Review the new plan without checking or adopting PRs");
+    }
+    return { ready, queued };
+  }
   const localFx = fx ?? effects();
   const limited = Object.entries(run.playbook.blocks).filter(([, block]) => block.concurrency !== undefined);
   // A skipped step (its `when` did not match) counts as done, so the steps after it may move too.
@@ -461,7 +484,7 @@ export function queuedSteps(run: Run): string[] {
 
 /** Lets a queued block start: its queued steps become ready. Returns them. */
 export function admitBlock(run: Run, prefix: string, now: string): string[] {
-  if (isTerminal(run.status)) return [];
+  if (run.planningOnly || isTerminal(run.status)) return [];
   const admitted = blockStepIds(run.playbook, prefix).filter((id) => run.steps[id]!.status === "queued");
   for (const id of admitted) {
     run.steps[id]!.status = "ready";
@@ -482,7 +505,7 @@ function queueNote(run: Run, queued: string[]): string {
  */
 export function readySteps(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind !== "script" && step.kind !== "handoff" && step.kind !== "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind !== "script" && step.kind !== "handoff" && step.kind !== "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
     .map((step) => step.id);
 }
 
@@ -510,21 +533,21 @@ export function readyList(run: Run, ids: string[]): string {
 /** Ready hand-off steps, which the plugin starts on its own. */
 export function readyHandoffs(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind === "handoff" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind === "handoff" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
     .map((step) => step.id);
 }
 
 /** Ready fan-out steps, which the plugin starts on its own. */
 export function readyFanouts(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind === "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind === "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
     .map((step) => step.id);
 }
 
 /** Ready script steps, which the plugin starts on its own. */
 export function readyScripts(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind === "script" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind === "script" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
     .map((step) => step.id);
 }
 
@@ -618,6 +641,9 @@ export function startAttempt(
   if (state.status !== "ready") {
     throw new EngineError(`step "${stepId}" is ${state.status}, not ready (ready now: ${readySteps(run).join(", ") || "none"})`);
   }
+  if (run.planningOnly && (input.guardUnarmed || input.readonlySnapshot === null || isAgentlessAttempt(input.agentId))) {
+    throw new EngineError("Planning only. A guarded agent attempt is required.");
+  }
   const values = stepInputs(run, step);
   const timeout = resolveTimeout(step, values);
   if (!timeout.ok) throw new EngineError(timeout.error);
@@ -699,6 +725,7 @@ export function startAttempt(
  * same attempt a new agent (`retries` untouched).
  */
 export function failOverAttempt(run: Run, stepId: string, input: { target: string; agentId: string; newTarget: string; now: string; reason: string; resumed?: boolean }): void {
+  guardPlanning(run, stepId);
   const attempt = currentAttempt(run, stepId)!;
   if (input.resumed) {
     log(run, input.now, "provider_resumed", stepId, `attempt ${attempt.n} restarts on ${input.newTarget} after waiting for tokens`);
@@ -855,6 +882,9 @@ export function recordReport(
   const found = findAttemptByAgent(run, agentId);
   if (!found) throw new EngineError("this agent is not the current attempt of any step");
   const { stepId, attempt } = found;
+  if (run.planningOnly && (attempt.report || run.steps[stepId]?.status !== "running")) {
+    throw new EngineError("Planning only. A stale or duplicate report cannot replace evidence.");
+  }
   if (attempt.reportToken) {
     if (attempt.reportToken !== attemptToken) {
       throw new EngineError("report refused: use the attemptToken from your current attempt's instructions");
@@ -999,6 +1029,7 @@ function outputsFrom(run: Run, context: Record<string, unknown>): Record<string,
 }
 
 function completeRun(run: Run, now: string, fx: Effects): void {
+  if (run.planningOnly) return holdPlan(run, run.planningOnly.review, "end of planning", now, fx.notes);
   run.outputs = outputsFrom(run, baseContext(run));
   finish(run, "completed", "", now, fx);
   const shown = Object.entries(run.outputs).map(([name, value]) => `${name}=${value}`).join(", ");
@@ -1014,6 +1045,7 @@ function failMain(run: Run, detail: string, now: string, fx: Effects): void {
 
 /** Where `end` / `fail` lead: the run for a main step, only its task for an after-step. */
 function endFlow(run: Run, step: Step, status: "completed" | "failed", detail: string, now: string, fx: Effects): void {
+  if (run.planningOnly) return holdPlan(run, step.id, status, now, fx.notes);
   if (step.afterTask) finishTask(run, step.afterTask, status, detail, now, fx);
   else if (status === "completed") completeRun(run, now, fx);
   else failMain(run, detail, now, fx);
@@ -1022,6 +1054,7 @@ function endFlow(run: Run, step: Step, status: "completed" | "failed", detail: s
 // ---------------------------------------------------------------- after-tasks
 
 function launchTask(run: Run, taskId: string, now: string, fx: Effects): string[] {
+  if (run.planningOnly) throw new EngineError("Planning only. After-tasks are disabled.");
   const task = afterTaskDef(run, taskId);
   run.after[taskId] = { status: "running", startedAt: now, endedAt: null, detail: null };
   log(run, now, "after_started", null, taskId);
@@ -1042,6 +1075,7 @@ function afterNote(run: Run, started: string[], ready: string[]): string {
 
 /** Starts the `auto` after-tasks of a run that just completed or failed. */
 function startAutoTasks(run: Run, now: string, fx: Effects): void {
+  if (run.planningOnly) return;
   const auto = run.playbook.after.filter((task) => task.trigger === "auto" && run.after[task.id]?.status === "pending");
   if (auto.length === 0) return;
   const ready = auto.flatMap((task) => launchTask(run, task.id, now, fx));
@@ -1168,6 +1202,10 @@ function advance(run: Run, stepId: string, now: string, fx: Effects): void {
  */
 function endFrom(run: Run, stepId: string, outcome: string | undefined, now: string, fx: Effects): void {
   const step = stepDef(run, stepId);
+  if (run.planningOnly) {
+    setCompleted(run, stepId, now, fx);
+    return holdPlan(run, stepId, outcome ?? "end", now, fx.notes);
+  }
   const prefix = scopeOf(run, step, stepId);
   if (prefix === null) {
     run.steps[stepId]!.status = "completed";
@@ -1265,6 +1303,9 @@ function resetBlockLoops(run: Run, source: string, target: string): void {
 }
 
 function performGoto(run: Run, source: string, target: string, feedback: string, now: string, fx: Effects, delayMs?: number): void {
+  if (run.planningOnly && target !== run.planningOnly.investigation) {
+    throw new EngineError("Planning only. A loop can only return to investigation.");
+  }
   const key = `${source}->${target}`;
   resetBlockLoops(run, source, target);
   run.loops[key] = (run.loops[key] ?? 0) + 1;
@@ -1391,6 +1432,10 @@ export function completeStep(
     throw new EngineError(`outcome "${input.outcome}" is not allowed; use one of: ${step.outcomes.join(", ")}`);
   }
   const attempt = state.attempts.at(-1)!;
+  if (run.planningOnly && (state.status !== "reported" ||
+    (attempt.report?.outcome ?? "failure") !== input.outcome)) {
+    throw new EngineError("Planning only. A matching finished report is required.");
+  }
   const fx = effects();
   const transition = defaultTransition(step, input.outcome);
   const summary = input.summary ?? attempt.report?.summary ?? attempt.lastMessage ?? "";
@@ -1840,6 +1885,7 @@ export function restartRun(run: Run, stepId: string, input: { comment: string | 
   run.archivedAt = null;
   run.workspaceArchive = null;
   run.seenAt = null;
+  if (run.planningOnly) run.planningOnly.held = null;
   log(run, now, "run_restarted", stepId, `was ${previous}${input.by ? `, by ${input.by}` : ""}${input.comment?.trim() ? `: ${input.comment.trim()}` : ""}`);
   const { ready, queued } = refreshReady(run, now, fx);
   fx.notes.push(`The run (was ${previous}) restarted from "${stepId}". Ready: ${readyList(run, ready) || "none"}.`);
