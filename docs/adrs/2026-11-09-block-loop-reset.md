@@ -1,6 +1,6 @@
 # A block's loop counters restart when an outer loop re-enters it
 
-Status: Accepted
+Status: Superseded by docs/adrs/2026-12-15-block-loop-reset-any-boundary.md
 
 ## Context
 

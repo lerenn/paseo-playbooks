@@ -25,12 +25,12 @@ export function innermostBlock(playbook: Pick<Playbook, "blocks">, stepId: strin
   return found;
 }
 
-/** Held once any step moved past pending/queued and the block is not finished (all steps completed or skipped). */
+/** Held once any step moved past pending/queued/skipped and the block is not finished (all steps completed or skipped). A skipped step does not take a slot. */
 export function holdsBlock(run: Run, prefix: string): boolean {
   if (isTerminal(run.status)) return false;
   const states = blockStepIds(run.playbook, prefix).map((id) => run.steps[id]!.status);
   if (states.every(isStepDone)) return false;
-  return states.some((status) => status !== "pending" && status !== "queued");
+  return states.some((status) => status !== "pending" && status !== "queued" && status !== "skipped");
 }
 
 /** Slots of `playbookId` in use in the project: active top-level runs of it, plus blocks of it held by other runs. */

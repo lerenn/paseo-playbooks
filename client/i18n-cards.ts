@@ -1,5 +1,6 @@
 /** The "cards" catalogue fragment, merged into client/i18n.ts under the `cards` key. English is the source. */
 export const cardsEn = {
+  hosts: { title: "Agents across hosts", hint: "Select hosts to see unarchived Playbooks agents. Status describes each agent. For runs and approvals, return to the host’s Runs tab.", back: "Back to runs", offline: "Unavailable", loading: "Loading…", error: "Could not load agents", empty: "No Playbooks agents" },
   launch: { deferred: "Waiting for prerequisites", blocked: "Blocked", reservations: "Launch reservations ({{count}})", dismiss: "Dismiss", playbook: "Playbook", runId: "Run ID", status: "Status", actions: "Actions", openWorkspace: "Open workspace", starting: "Starting", permission: "Waiting for permission", openManager: "Open manager", modeWarning: "The manager may ask for permission. Set manager.mode in the playbook or project defaults for unattended runs." },
   summary: {
     needsYou_one: "needs you",
@@ -201,6 +202,7 @@ export const cardsEn = {
 } as const;
 
 export const cardsFr = {
+  hosts: { title: "Agents sur plusieurs hôtes", hint: "Sélectionnez les hôtes pour voir les agents Playbooks non archivés et leur état. Pour les exécutions et les validations, revenez à l’onglet des exécutions de l’hôte.", back: "Retour aux exécutions", offline: "Indisponible", loading: "Chargement…", error: "Chargement des agents impossible", empty: "Aucun agent Playbooks" },
   launch: { deferred: "En attente des prérequis", blocked: "Bloqué", reservations: "Réservations de lancement ({{count}})", dismiss: "Masquer", playbook: "Playbook", runId: "ID d’exécution", status: "État", actions: "Actions", openWorkspace: "Ouvrir l’espace de travail", starting: "Démarrage", permission: "En attente d’autorisation", openManager: "Ouvrir le gestionnaire", modeWarning: "Le gestionnaire peut demander une autorisation. Configurez manager.mode dans le playbook ou les valeurs par défaut du projet pour les exécutions sans surveillance." },
   summary: {
     needsYou_one: "attend votre décision",
@@ -402,6 +404,7 @@ export const cardsFr = {
 } as const;
 
 export const cardsZh = {
+  hosts: { title: "跨主机智能体", hint: "选择主机以查看未归档的 Playbooks 智能体及其状态。请返回对应主机的运行选项卡查看运行和审批。", back: "返回运行列表", offline: "不可用", loading: "加载中…", error: "无法加载智能体", empty: "没有 Playbooks 智能体" },
   launch: { deferred: "等待启动条件", blocked: "已阻塞", reservations: "启动预留（{{count}}）", dismiss: "隐藏", playbook: "Playbook", runId: "运行 ID", status: "状态", actions: "操作", openWorkspace: "打开工作区", starting: "正在启动", permission: "等待授权", openManager: "打开管理器", modeWarning: "管理器可能会请求权限。若要无人值守运行，请在 Playbook 或项目默认配置中设置 manager.mode。" },
   summary: {
     needsYou_other: "项需要你处理",

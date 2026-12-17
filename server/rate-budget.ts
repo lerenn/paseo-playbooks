@@ -394,7 +394,7 @@ export function planHeadroom(candidates: Candidate[], ctx: PlanContext): Plan {
         hold.position = position;
         hold.priority = candidate.priority;
         hold.reason = `insufficient quota headroom on ${hold.provider} ${hold.window}: ${pts(hold.headroom ?? 0)} points free, ${pts(hold.estimatedCost ?? 0)} estimated for ${candidate.demand.size > 0 ? "this work" : "it"} (from history); priority ${candidate.priority}, ${position === 1 ? "next in the queue" : `position ${position} in the queue`}`;
-        for (const provider of candidate.demand.keys()) blocked.add(provider);
+        if (hold.provider) blocked.add(hold.provider);
       }
       holds.set(candidate.run.id, hold);
       continue;
@@ -470,7 +470,7 @@ export function planPace(runs: Admitted[], ctx: Pick<PlanContext, "now" | "probe
       continue;
     }
     position += 1;
-    for (const provider of entry.providers) blocked.add(provider);
+    blocked.add(short.room.provider);
     const at = roomFreeAt(short.room, short.room.used + short.cost + other(short.room.provider, short.room.id)) ?? ctx.now + 15 * 60_000;
     paused.set(entry.run.id, {
       kind: "pace",

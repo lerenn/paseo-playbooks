@@ -290,6 +290,25 @@ describe("dynamic capacity from quota headroom", () => {
       expect(reservedQuota.has("pace-start:r0/a")).toBe(false);
     });
 
+    it("falls back through providers.fallback when the step has no fallback chain of its own", async () => {
+      const singleTier = "tiers:\n  worker:\n    - { provider: claude, model: m }\nproviders:\n  fallback: [codex/m]\n";
+      const { runtime, store, read } = await setup(pacing(), { current: report(29) }, { defaults: singleTier, yaml: optIn, seed });
+      await read();
+      expect(await runtime.startStep("m", "r0", "a", "go")).toMatchObject({ target: "codex/m", attempt: 1 });
+      const run = store.get("r0")!;
+      expect(run.rateHold).toBeNull();
+      expect(run.steps.a!.attempts[0]!.agents[0]).toMatchObject({ target: "codex/m", why: "pace_fallback" });
+    });
+
+    it("keeps providers.fallback alternates after the step's own fallback chain", async () => {
+      const tierAndProviders = "tiers:\n  worker:\n    - { provider: claude, model: m }\n    - { provider: missing, model: m }\nproviders:\n  fallback: [codex/m]\n";
+      const { runtime, store, read } = await setup(pacing(), { current: report(29) }, { defaults: tierAndProviders, yaml: optIn, seed });
+      await read();
+      expect(await runtime.startStep("m", "r0", "a", "go")).toMatchObject({ target: "codex/m", attempt: 1 });
+      expect(store.get("r0")!.rateHold).toBeNull();
+      expect(store.get("r0")!.steps.a!.attempts[0]!.agents[0]).toMatchObject({ target: "codex/m", why: "pace_fallback" });
+    });
+
     it.each([
       ["default wait", tiered, 3, 29, "headroom"],
       ["step pinned to wait", optIn.replace("name: implementer", "name: implementer, pacing: { on_hold: wait }"), 3, 29, "headroom"],

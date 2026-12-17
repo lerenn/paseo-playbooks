@@ -27,7 +27,7 @@ export function isQuotaError(text: string | null | undefined): boolean {
 }
 
 /** How a provider's own out-of-tokens notice begins (it is the whole message: "You've hit your weekly limit · resets 3pm", "Claude AI usage limit reached|…"). */
-const NOTICE_LEAD = /^\W*(you(['\u2019]?(ve|re|ll))?\b|your\b|claude\b|codex\b|upgrade to\b|usage limit|limit reached|(\d+|five)[-\s]?hour|weekly|session|daily|monthly|credit|insufficient|out of\b|(api )?error\b|429\b|http\b|rate[\s_-]?limit (reached|exceeded)|quota\b|this request would exceed)/i;
+const NOTICE_LEAD = /^\W*(you(['\u2019]?(ve|re|ll))?\b|your\b|claude\b|codex\b|upgrade to\b|usage limit|limit reached|individual quota|(\d+|five)[-\s]?hour|weekly|session|daily|monthly|credit|insufficient|out of\b|(api )?error\b|429\b|http\b|rate[\s_-]?limit (reached|exceeded)|quota\b|this request would exceed)/i;
 
 /** Words of an agent describing the run it manages (a hold, a gate, a step), never of a provider's notice. */
 const OWN_WORDS = /\b(hold|gates?|steps?|playbooks?|plugin|run_[0-9a-f]+|pr|pull request|ci|review(er)?s?|waiv(e|er|ed))\b/i;

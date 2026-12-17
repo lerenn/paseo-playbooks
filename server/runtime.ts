@@ -2955,10 +2955,18 @@ export class Runtime {
           this.delayTimers.set(key, timer);
           continue;
         }
-        await this.store.mutate(listed.id, (current) => {
-          if (!isActive(current) || isPaused(current)) return;
-          engine.releaseDelayed(current, nowIso());
+        const effects = await this.store.mutate(listed.id, (current) => {
+          if (!isActive(current) || isPaused(current)) return null;
+          return engine.releaseDelayed(current, nowIso()).effects;
         });
+        if (effects) {
+          await this.applyEffects(listed.id, effects);
+          const after = this.store.get(listed.id);
+          if (after && effects.notes.length > 0 && this.managerNeeded(after)) {
+            await this.enqueue(listed.id, effects.notes);
+            await this.deliver(listed.id);
+          }
+        }
       }
       for (const key of [...this.delayTimers.keys()]) {
         const [rid, sid, due] = key.split("/");
@@ -3108,7 +3116,7 @@ export class Runtime {
   }
 
   private canPaceFallback(run: Run, step: Step): boolean {
-    return step.kind === "agent" && Boolean(step.role && step.agent.fallback?.length) && (step.paceOnHold ?? run.playbook.paceOnHold) === "fallback";
+    return step.kind === "agent" && Boolean(step.role) && (step.paceOnHold ?? run.playbook.paceOnHold) === "fallback";
   }
 
   /** Admit just this step on an alternate while keeping the pending steps' usual demand. */
@@ -3119,7 +3127,8 @@ export class Runtime {
     if (this.stepProvider(run, stepId) !== hold.provider) return null;
     const [primary, ...alternates] = await this.stepCandidates(run, step);
     if (!primary || primary.provider !== hold.provider) return null;
-    const targets = alternates.slice(0, step.agent.fallback?.length ?? 0).filter(({ provider, model }) => provider !== primary.provider && model);
+    const targets = alternates.filter(({ provider, model }) => provider !== primary.provider && model);
+    if (targets.length === 0) return null;
     const blocks = await this.usageBlocks(run.playbook, targets);
     const current = this.store.get(run.id);
     if (!current || current.steps[stepId]?.status !== "ready" || current.steps[stepId]?.nextModel) return null;

@@ -2,7 +2,7 @@ import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { planAdmissions, slotHolders } from "../shared/slots";
+import { holdsBlock, planAdmissions, slotHolders } from "../shared/slots";
 import type { Playbook, Run } from "../shared/types";
 import { admitBlock, completeStep, endTurn, newRun, pauseRun, queuedSteps, readySteps, recordReport, resumeRun, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
@@ -59,6 +59,43 @@ steps:
   - id: release
     needs: [pr]
     playbook: { name: release }
+`;
+const RELEASE_OPTIONAL_ENTRY = `
+title: Release
+concurrency: 1
+inputs:
+  pr_url: { required: true }
+  include_audit: { type: boolean, default: false }
+outputs: { env_url: {} }
+steps:
+  - id: audit
+    when: { include_audit: true }
+    role: { name: reviewer }
+    inputs: [pr_url]
+    outputs: { ok: {} }
+  - id: prepare
+    role: { name: reviewer }
+    inputs: [pr_url]
+    outputs: { ok: {} }
+  - id: deploy
+    needs: [prepare, audit]
+    role: { name: reviewer }
+    inputs: [pr_url]
+    outputs: { env_url: {} }
+`;
+const CAPABILITY_OPTIONAL_ENTRY = `
+title: Capability
+inputs:
+  request: { required: true }
+  include_audit: { type: boolean, default: false }
+outputs: { env_url: {} }
+steps:
+  - id: pr
+    playbook: { name: pr }
+  - id: release
+    needs: [pr]
+    playbook: { name: release }
+    inputs: { include_audit: "{{ playbook.inputs.include_audit }}" }
 `;
 
 let clock = 0;
@@ -178,5 +215,27 @@ describe("concurrency on a sub-playbook", () => {
     expect(admit([top, c])).toEqual([]);
     top.status = "completed";
     expect(admit([top, c])).toEqual(["release.prepare"]);
+  });
+
+  it("does not count a skipped entry step as holding the block's slot", async () => {
+    const { playbook } = await load({ "pr.yaml": PR, "release.yaml": RELEASE_OPTIONAL_ENTRY, "capability.yaml": CAPABILITY_OPTIONAL_ENTRY }, "capability");
+    const a = start(playbook!, "a");
+    const b = start(playbook!, "b");
+    // A block whose only visible state is [skipped, pending] has not started, so it holds no slot.
+    b.steps["release.audit"]!.status = "skipped";
+    expect(holdsBlock(b, "release")).toBe(false);
+
+    reachRelease(a);
+    expect(admit([a, b])).toEqual(["release.prepare"]);
+    expect(reachRelease(b).notes.join(" ")).toMatch(/Queued: release\.prepare/);
+    expect(b.steps["release.audit"]!.status).toBe("skipped");
+    expect(b.steps["release.prepare"]!.status).toBe("queued");
+    expect(holdsBlock(b, "release")).toBe(false);
+    expect(planAdmissions([a, b])).toEqual([]);
+
+    finish(a, "release.prepare", { ok: "y" });
+    finish(a, "release.deploy", { env_url: "https://dev" });
+    expect(admit([a, b])).toEqual(["release.prepare"]);
+    expect(b.steps["release.prepare"]!.status).toBe("ready");
   });
 });

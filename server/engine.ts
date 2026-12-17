@@ -290,6 +290,7 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
   const ready: string[] = [];
   const queued: string[] = [];
   if (run.status === "boarding" || isPipeline(run)) return { ready, queued };
+  const localFx = fx ?? effects();
   const limited = Object.entries(run.playbook.blocks).filter(([, block]) => block.concurrency !== undefined);
   // A skipped step (its `when` did not match) counts as done, so the steps after it may move too.
   // A branch step that is reached picks its case and completes at once; the steps of the other cases then skip.
@@ -310,6 +311,10 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
     for (const step of run.playbook.steps) {
       const state = run.steps[step.id]!;
       if (state.status !== "pending" || (!step.when && !step.branch) || !isStepLive(run, step.id)) continue;
+      if (state.waitUntil !== null) {
+        if (Date.parse(state.waitUntil) > Date.parse(now)) continue;
+        state.waitUntil = null;
+      }
       if (!step.needs.every((need) => isStepDone(run.steps[need]?.status ?? "pending"))) continue;
       const missed = unmetWhen(run, step);
       if (missed !== null) {
@@ -331,9 +336,9 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
     }
   }
   // A case that ends the flow (the run, or its block) does so now: the steps after it never run.
-  if (ending && fx) {
+  if (ending) {
     log(run, now, "branch_end", ending.stepId, ending.outcome ?? "end");
-    endFrom(run, ending.stepId, ending.outcome, now, fx);
+    endFrom(run, ending.stepId, ending.outcome, now, localFx);
     return { ready, queued };
   }
   for (const step of run.playbook.steps) {
@@ -367,13 +372,14 @@ export function delayedSteps(run: Run): Array<{ stepId: string; due: string }> {
   });
 }
 
-/** Makes ready the steps whose delay is over (a no-op for the others). Returns the steps that became ready. */
-export function releaseDelayed(run: Run, now: string): string[] {
+/** Makes ready the steps whose delay is over (a no-op for the others). Returns the steps that became ready and the effects to apply. */
+export function releaseDelayed(run: Run, now: string): { ready: string[]; effects: Effects } {
   const due = delayedSteps(run).filter((entry) => Date.parse(entry.due) <= Date.parse(now)).map((entry) => entry.stepId);
-  if (due.length === 0) return [];
-  const { ready } = refreshReady(run, now);
+  const fx = effects();
+  if (due.length === 0) return { ready: [], effects: fx };
+  const { ready } = refreshReady(run, now, fx);
   for (const stepId of due) log(run, now, "delay_over", stepId, "the loop-back delay is over");
-  return ready.filter((id) => due.includes(id));
+  return { ready: ready.filter((id) => due.includes(id)), effects: fx };
 }
 
 /** Why a step's `when` does not hold now (e.g. `when env is dev, not prd`), or null when it does. */
@@ -529,6 +535,7 @@ function updateStatus(run: Run): void {
 }
 
 function baseContext(run: Run): Record<string, unknown> & { run: Record<string, unknown> } {
+  const gateStepIds = new Set(run.playbook.steps.filter((step) => step.kind === "gate").map((step) => step.id));
   return {
     playbook: { inputs: run.inputs },
     steps: Object.fromEntries(
@@ -538,7 +545,9 @@ function baseContext(run: Run): Record<string, unknown> & { run: Record<string, 
         const attempt = settled && latest?.outcome != null && latest.loop === state.loop
           ? { number: latest.n, outcome: latest.outcome }
           : undefined;
-        return [id, { outputs: state.outputs, summary: state.summary, outcome: state.branch ?? latest?.outcome ?? "", attempt }];
+        const gate = gateStepIds.has(id) ? run.gates.findLast((candidate) => candidate.stepId === id && candidate.kind === "gate" && candidate.decidedVia !== null) : undefined;
+        const gateOutcome = gate && gate.status !== "pending" ? gate.status : undefined;
+        return [id, { outputs: state.outputs, summary: state.summary, outcome: state.branch ?? gateOutcome ?? latest?.outcome ?? "", attempt }];
       }),
     ),
     run: { id: run.id, status: run.status, failure: run.failure },
@@ -1013,7 +1022,7 @@ function endFlow(run: Run, step: Step, status: "completed" | "failed", detail: s
 
 // ---------------------------------------------------------------- after-tasks
 
-function launchTask(run: Run, taskId: string, now: string): string[] {
+function launchTask(run: Run, taskId: string, now: string, fx: Effects): string[] {
   const task = afterTaskDef(run, taskId);
   run.after[taskId] = { status: "running", startedAt: now, endedAt: null, detail: null };
   log(run, now, "after_started", null, taskId);
@@ -1024,7 +1033,7 @@ function launchTask(run: Run, taskId: string, now: string): string[] {
     state.branch = null;
     state.completedSeq = null;
   }
-  const { ready } = refreshReady(run, now);
+  const { ready } = refreshReady(run, now, fx);
   return ready.filter((id) => task.steps.includes(id));
 }
 
@@ -1036,7 +1045,7 @@ function afterNote(run: Run, started: string[], ready: string[]): string {
 function startAutoTasks(run: Run, now: string, fx: Effects): void {
   const auto = run.playbook.after.filter((task) => task.trigger === "auto" && run.after[task.id]?.status === "pending");
   if (auto.length === 0) return;
-  const ready = auto.flatMap((task) => launchTask(run, task.id, now));
+  const ready = auto.flatMap((task) => launchTask(run, task.id, now, fx));
   fx.notes.push(afterNote(run, auto.map((task) => task.id), ready));
 }
 
@@ -1093,7 +1102,7 @@ export function startAfterTask(run: Run, taskId: string, now: string): Effects {
   run.pausedAt = null;
   run.providerSafetyStop = null;
   const fx = effects();
-  const ready = launchTask(run, taskId, now);
+  const ready = launchTask(run, taskId, now, fx);
   fx.notes.push(afterNote(run, [taskId], ready));
   return fx;
 }
@@ -1230,15 +1239,26 @@ function endBlock(run: Run, step: Step, prefix: string, outcome: string | undefi
 }
 
 /**
- * A goto from outside a block into it starts the block afresh: the loop counters (and
- * granted allowances) of the transitions inside it go back to 0, so a `max_loops` inside a
- * block holds per pass, not per run. `loopTotals` keeps the cumulative counts.
+ * A goto that crosses a block boundary starts the entered or exited block afresh: the loop
+ * counters (and granted allowances) of the transitions inside it go back to 0, so a
+ * `max_loops` inside a block holds per pass, not per run. A goto inside the same block never
+ * resets it. `loopTotals` keeps the cumulative counts.
  */
 function resetBlockLoops(run: Run, source: string, target: string): void {
-  const parts = target.split(".");
-  for (let i = 1; i < parts.length; i++) {
-    const prefix = `${parts.slice(0, i).join(".")}.`;
-    if (source.startsWith(prefix)) continue;
+  const prefixes = new Set<string>();
+  // A block whose pass already finished starts afresh the next time the flow reaches it,
+  // even when the goto lands on a step before the block instead of inside it.
+  for (const prefix of Object.keys(run.playbook.blocks)) {
+    if (blockStepIds(run.playbook, prefix).every((id) => isStepDone(run.steps[id]!.status))) prefixes.add(`${prefix}.`);
+  }
+  for (const [path, other] of [[target, source], [source, target]] as const) {
+    const parts = path.split(".");
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = `${parts.slice(0, i).join(".")}.`;
+      if (!other.startsWith(prefix)) prefixes.add(prefix);
+    }
+  }
+  for (const prefix of prefixes) {
     for (const counters of [run.loops, run.loopAllowance]) {
       for (const key of Object.keys(counters)) if (key.startsWith(prefix)) delete counters[key];
     }

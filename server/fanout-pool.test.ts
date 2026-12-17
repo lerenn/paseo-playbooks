@@ -712,8 +712,16 @@ describe("a pool that waits on blockers accepts items (ADR 2026-11-18-pool-wait-
     await until(() => kids(ctx, run.id).every((child) => child.status === "running"));
     await end(ctx, a.id, "completed", { result: "ra" });
     await end(ctx, b.id, "completed", { result: "rb" });
-    await until(() => refillWs(ctx, 1) > 0);
-    await waitingPass(ctx, (await createPass(ctx, refillWs(ctx, 1), '["a","b"]')).id);
+    // The first refill can start before the second child finishes. In that case
+    // the pool needs a second pass to see both results before it can drain.
+    for (const n of [1, 2]) {
+      await until(() => refillWs(ctx, n) > 0);
+      const keys = pool(ctx, run.id).passes[n - 1]!.keys;
+      const pass = await createPass(ctx, refillWs(ctx, n), JSON.stringify(keys));
+      await until(() => pool(ctx, run.id).passes[n - 1]!.status === "running");
+      await waitingPass(ctx, pass.id);
+      if (keys.length === 2) break;
+    }
     await until(() => stepOf(ctx, run.id).status === "completed");
   });
 });
