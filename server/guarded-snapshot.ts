@@ -35,20 +35,23 @@ async function readGuarded(file: string) {
 // even for a writer that cached an unrestricted run before the first guard.
 // The final directory rename is the commit point. Never pick a winner after
 // an interrupted transition, or overwrite a legacy writer that won the race.
-async function fence(file: string, previous: string | undefined, body: string) {
+export async function fence(file: string, previous: string | undefined, body: string) {
   if (previous === undefined) await absent(file);
-  else if (!(await lstat(file)).isFile() || digest(await readFile(file, "utf8")) !== previous) {
-    throw new Error("Run changed before guarded write");
-  }
   const stage = staging(file);
   await mkdir(stage);
-  // Another store may already have published while we acquired the fence.
-  if (previous !== undefined && !(await lstat(file)).isFile()) {
-    await rmdir(stage);
-    throw new Error("Already guarded");
-  }
+  // Preserve the guarded bytes and a durable refusal before comparing with
+  // disk. A legacy writer may have stripped the guard since read() captured it.
   await writeFile(current(stage), digest(body) + "\n" + body, { flag: "wx" });
   if (previous !== undefined) {
+    const stat = await lstat(file);
+    if (stat.isDirectory()) {
+      // Only a previously committed fence may supersede this transition.
+      await readGuarded(file);
+      await rm(current(stage));
+      await rmdir(stage);
+      throw new Error("Run changed before guarded write");
+    }
+    if (!stat.isFile()) throw new Error("Unexpected snapshot type");
     const prior = path.join(stage, "previous");
     await rename(file, prior);
     if (digest(await readFile(prior, "utf8")) !== previous) throw new Error("Run changed during guarded write");
@@ -115,6 +118,18 @@ export class RunSnapshots {
       }
     }
     this.versions.set(file, { hash: digest(body), fenced });
+  }
+
+  async unchangedOrdinary(file: string): Promise<boolean> {
+    const version = this.versions.get(file);
+    if (!version || version.fenced) return false;
+    try {
+      if (!(await lstat(file)).isFile() || digest(await readFile(file, "utf8")) !== version.hash) return false;
+      await absent(staging(file));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async remove(file: string) {

@@ -240,7 +240,7 @@ export class RunStore {
       await done;
     } catch (error) {
       // Never schedule from a stale copy after losing a guarded commit.
-      if (!create) this.runs.delete(run.id);
+      if (!create && !(await this.snapshots.unchangedOrdinary(file))) this.runs.delete(run.id);
       throw error;
     } finally {
       this.writing.delete(done);

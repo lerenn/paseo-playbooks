@@ -9,6 +9,7 @@ import { loadPlaybooks } from "./loader";
 import { enablePlanningOnly, guardDecider, validatePlanningOnly } from "./planning-only";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
+import { fence, RunSnapshots } from "./guarded-snapshot";
 import { managerTools, runCompact, runFull } from "./tools";
 
 const now = "2026-01-01T00:00:00.000Z";
@@ -567,6 +568,44 @@ describe("guarded snapshots", () => {
     held(saved);
     expect(saved.inbox).toEqual(["current"]);
     await recovered.close();
+  });
+
+  it("preserves captured evidence if an old writer strips a guard during first load", async () => {
+    const run = await fixture();
+    const dir = path.join(run.workspaceDir, "runs");
+    await mkdir(dir);
+    const file = path.join(dir, run.id + ".json");
+    const plain = JSON.stringify(run);
+    restrict(run);
+    await writeFile(file, JSON.stringify(run));
+    const captured = await readFile(file, "utf8");
+    // Interleave after the original read, before the comparison in fence().
+    await writeFile(file, plain);
+    const hash = createHash("sha256").update(captured).digest("hex");
+    await expect(fence(file, hash, captured)).rejects.toThrow(/changed/);
+    const stage = file + ".fencing";
+    expect((await readFile(path.join(stage, "snapshot.v1"), "utf8")).slice(65)).toEqual(captured);
+    expect(await readFile(path.join(stage, "previous"), "utf8")).toEqual(plain);
+    // Even another late legacy save must not make this run schedulable.
+    await writeFile(file, plain);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const recovered = new RunStore(dir);
+    await recovered.init();
+    expect(recovered.list()).toEqual([]);
+    await expect(recovered.create(JSON.parse(plain))).rejects.toThrow();
+    await expect(recovered.mutate(run.id, live => live.inbox.push("late"))).rejects.toThrow();
+    await recovered.close();
+  });
+
+  it("retains a verified ordinary snapshot after a failed write", async () => {
+    const run = await fixture();
+    const { store } = await setup(run);
+    vi.spyOn(RunSnapshots.prototype, "write").mockRejectedValueOnce(new Error("storage busy"));
+    await expect(store.mutate(run.id, live => live.inbox.push("failed"))).rejects.toThrow(/storage busy/);
+    expect(store.get(run.id)).toEqual(run);
+    await store.mutate(run.id, live => live.inbox.push("next"));
+    expect(store.get(run.id)?.inbox).toEqual(["next"]);
+    await store.close();
   });
 
   it("refuses a stale first activation without overwriting an intervening cancellation", async () => {
