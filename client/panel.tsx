@@ -1,3 +1,4 @@
+import { canSkipAutomaticRetro } from "../shared/cancellation";
 import { messages } from "./i18n";
 import { openExternalUrl, useRpc, useTabState, useTranslation, type PluginWorkspacePanelProps } from "@getpaseo/plugin/client";
 import { z } from "zod";
@@ -5,7 +6,7 @@ import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Pressable, Text, View } from "react-native";
-import { archiveRunRpc, cancelRunRpc, createExampleRpc, listPlaybooks, listRuns, overrideQuotaRpc, pauseRunRpc, resumeRunRpc } from "../shared/contracts";
+import { archiveRunRpc, cancelRunRpc, cancelWithoutRetroRpc, createExampleRpc, listPlaybooks, listRuns, overrideQuotaRpc, pauseRunRpc, resumeRunRpc } from "../shared/contracts";
 import { isActive, isPaused, isPipeline, isTerminal, workspaceKeptUntil, type Playbook, type PlaybookEntry, type Run } from "../shared/types";
 import { slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
@@ -320,6 +321,7 @@ function PlaybookCard(props: {
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, zIndex: 16 }}>
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, fontWeight: "600", textTransform: "uppercase", letterSpacing: 0.4 }}>{t("detail.card.stages")}</Text>
             <RunChip
+              hostLabel={props.hostLabel}
               theme={theme}
               run={pipeline}
               label={t("detail.card.pipeline", { jobs: openJobsLabel(pipeline, t) })}
@@ -354,6 +356,7 @@ function PlaybookCard(props: {
           ) : null}
           {shown.map((candidate) => (
             <RunChip
+              hostLabel={props.hostLabel}
               key={candidate.id}
               theme={theme}
               run={candidate}
@@ -534,16 +537,33 @@ function StartButton(props: { theme: Theme; title: string; onStart(target: Start
 }
 
 /** A run tab with a chevron menu: the run's details (branch, start, inputs, manager), then Pause/Resume and Cancel for active runs. */
-function RunChip(props: { theme: Theme; run: Run; label?: string | undefined; selected: boolean; read: boolean; onSelect(): void; onCanceled(): void; onOpenManager(): void }) {
+function RunChip(props: { hostLabel: string; theme: Theme; run: Run; label?: string | undefined; selected: boolean; read: boolean; onSelect(): void; onCanceled(): void; onOpenManager(): void }) {
   const { theme, run, selected } = props;
   const { t, locale } = useTranslation(messages);
   const cancel = useRpc(cancelRunRpc);
+  const cancelWithoutRetro = useRpc(cancelWithoutRetroRpc);
   const archive = useRpc(archiveRunRpc);
   const pause = useRpc(pauseRunRpc);
   const resume = useRpc(resumeRunRpc);
   const overrideQuota = useRpc(overrideQuotaRpc);
   const toast = useToast();
-  const [menu, setMenu] = useState<"closed" | "open" | "confirm">("closed");
+  // Freeze the revision while confirming so a refresh cannot retarget cancellation.
+  const [menu, setMenu] = useState<"closed" | "open" | number>("closed");
+  const confirming = useRef(false);
+  const confirm = async (skip: boolean) => {
+    if (confirming.current || typeof menu !== "number" || menu !== run.seq) return;
+    confirming.current = true;
+    try {
+      if (skip) await cancelWithoutRetro({ runId: run.id, expectedSeq: menu, hostLabel: props.hostLabel });
+      else await cancel({ runId: run.id, expectedSeq: menu });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      confirming.current = false;
+      setMenu("closed");
+      props.onCanceled();
+    }
+  };
   const paused = isPaused(run);
   // Blue running, orange waiting for a decision, violet paused or on hold, green done, grey done and opened, red failed.
   const tone = runTone(run, props.read);
@@ -704,7 +724,7 @@ function RunChip(props: { theme: Theme; run: Run; label?: string | undefined; se
             </Pressable>
             <Pressable
               accessibilityRole="menuitem"
-              onPress={() => setMenu("confirm")}
+              onPress={() => setMenu(run.seq)}
               style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 6 }}
             >
               <Icon name="CircleStop" size={15} color={theme.colors.statusDanger} />
@@ -738,27 +758,27 @@ function RunChip(props: { theme: Theme; run: Run; label?: string | undefined; se
             </>
           ) : (
             <View style={{ padding: 6, gap: 8 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                {wrapping
-                  ? t("detail.actions.confirmAfterTasks", { id: run.id, status: t(`detail.status.${run.status}`) })
-                  : t("detail.actions.confirmRun", { id: run.id })}
-              </Text>
-              <View style={{ flexDirection: "row", gap: 6 }}>
-                <Button
-                  theme={theme}
-                  kind="danger"
-                  label={wrapping ? t("detail.actions.confirmAfterTasksButton") : t("detail.actions.confirmRunButton")}
-                  onPress={() =>
-                    void cancel({ runId: run.id })
-                      .then(() => {
-                        setMenu("closed");
-                        props.onCanceled();
-                      })
-                      .catch((error: unknown) => toast.error(error instanceof Error ? error.message : String(error)))
-                  }
-                />
-                <Button theme={theme} label={t("detail.actions.keep")} onPress={() => setMenu("closed")} />
-              </View>
+              {menu !== run.seq ? (
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{t("detail.actions.cancelChanged")}</Text>
+              ) : (
+                <>
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                    {wrapping
+                      ? t("detail.actions.confirmAfterTasks", { id: run.id, status: t(`detail.status.${run.status}`) })
+                      : t("detail.actions.confirmRun", { id: run.id })}
+                  </Text>
+                  <Button
+                    theme={theme}
+                    kind="danger"
+                    label={wrapping ? t("detail.actions.confirmAfterTasksButton") : t("detail.actions.confirmRunButton")}
+                    onPress={() => void confirm(false)}
+                  />
+                  {canSkipAutomaticRetro(run) ? (
+                    <Button theme={theme} kind="danger" label={t("detail.actions.cancelWithoutRetro")} onPress={() => void confirm(true)} />
+                  ) : null}
+                </>
+              )}
+              <Button theme={theme} label={t("detail.actions.keep")} onPress={() => setMenu("closed")} />
             </View>
           )}
         </View>

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { RejectionSchema, ReviewReceiptSchema } from "../shared/types";
 import type { Attempt, Run, Step, VarValue } from "../shared/types";
 
 // The daemon must authenticate the original events and read current policy independently.
@@ -63,6 +64,70 @@ function reviewsFor(run: Run, step: Step): Step[] {
     const source = run.playbook.steps.find(s => s.id === need);
     return source && isPlanReview(source) ? [source] : [];
   });
+}
+
+export function hasReviewGuard(run: Run): boolean {
+  return run.history?.some(e => e.type === "review_blocked") ||
+    Object.values(run.steps).some(s => s.attempts.some(a => "rejection" in a || "reviewReceipt" in a));
+}
+
+/** Validate saved evidence independently of current authorization. Never ask a host to
+ * make a damaged record valid. The enforcement path still needs its own live check. */
+export function validateReviewLedger(run: Run, previous?: Run): void {
+  if (previous && hasReviewGuard(previous)) {
+    for (const [id, state] of Object.entries(previous.steps)) {
+      for (const [index, prior] of state.attempts.entries()) {
+        const current = run.steps[id]?.attempts[index];
+        for (const key of ["rejection", "reviewReceipt"] as const) {
+          if (prior[key] && (!current || current.n !== prior.n || !isDeepStrictEqual(prior[key], current[key]))) {
+            throw new Error("Cannot erase or replace review evidence");
+          }
+        }
+      }
+    }
+    for (const event of previous.history) {
+      if (event.type === "review_blocked" && !isDeepStrictEqual(run.history[event.seq - 1], event)) {
+        throw new Error("Cannot erase a review block");
+      }
+    }
+  }
+  if (!hasReviewGuard(run)) return;
+  const starts = new Map<string, number>();
+  for (const event of run.history) {
+    if (event.type === "step_started" && event.stepId) starts.set(event.stepId, (starts.get(event.stepId) ?? 0) + 1);
+    if (event.type !== "review_blocked") continue;
+    const target = run.playbook.steps.find(s => s.id === event.stepId);
+    if (!target || !reviewsFor(run, target).length) throw new Error("Orphaned review block");
+  }
+  for (const step of run.playbook.steps) {
+    if ((isPlanReview(step) || reviewsFor(run, step).length) &&
+        run.steps[step.id]?.attempts.length !== (starts.get(step.id) ?? 0)) {
+      throw new Error("Missing reviewed attempt history");
+    }
+  }
+  for (const [id, state] of Object.entries(run.steps)) {
+    for (const [index, a] of state.attempts.entries()) {
+      if (!("reviewReceipt" in a || "rejection" in a)) continue;
+      const step = run.playbook.steps.find(s => s.id === id);
+      if (!step || a.n !== index + 1) throw new Error("Invalid review attempt");
+      if ("rejection" in a) {
+        const r = RejectionSchema.parse(a.rejection);
+        if (!isPlanReview(step) || r.key !== digest([run.projectId, run.id, id, a.n, r.at, r.reason])) {
+          throw new Error("Invalid rejection binding");
+        }
+      }
+      if ("reviewReceipt" in a) {
+        const receipt = ReviewReceiptSchema.parse(a.reviewReceipt);
+        if (isPlanReview(step)) {
+          if (receipt.attempt !== a.n) throw new Error("Invalid review receipt binding");
+        } else {
+          const reviews = reviewsFor(run, step);
+          const origin = reviews.length === 1 && run.steps[reviews[0]!.id]?.attempts[receipt.attempt - 1];
+          if (!origin || !isDeepStrictEqual(receipt, origin.reviewReceipt)) throw new Error("Unmatched implementation receipt");
+        }
+      }
+    }
+  }
 }
 
 export function rememberRejection(run: Run, step: Step, attempt: Attempt, reason: string, at: string): void {

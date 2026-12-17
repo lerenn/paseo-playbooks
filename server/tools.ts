@@ -99,6 +99,7 @@ export function runChange(run: Run, stepId?: string) {
   const state = stepId ? run.steps[stepId] : undefined;
   return {
     runId: run.id,
+    ...(run.planningOnly ? { planningOnly: run.planningOnly } : {}),
     status: run.status,
     failure: run.failure,
     active: isActive(run),
@@ -130,7 +131,8 @@ function worktreeView(run: Run) {
   return {
     ...(wt ? { worktree: { path: wt.path, branch: wt.branch, state: wt.state,
       ...(wt.sourceRepo ? { sourceRepo: wt.sourceRepo, base: wt.base, baseSha: wt.baseSha } : {}) } } : {}),
-    ...(run.definition ? { definition: run.definition } : {}),
+    ...(run.definition ? { definition: run.definition, seq: run.seq } : {}),
+    ...(run.planningOnly ? { planningOnly: run.planningOnly } : {}),
     // Visible at a glance: the definition came from the workspace checkout, which may be behind origin.
     ...(run.definition?.warning ? { warnings: [run.definition.warning] } : {}),
   };
@@ -455,7 +457,7 @@ export function refreshText(runId: string, result: RefreshResult): string {
 }
 
 /** The two manager-tools a ProjectPlaybooksManager also gets (it manages no run, so not the others): see which runs it can start. */
-export const PROJECT_PLAYBOOKS_MANAGER_MANAGER_TOOLS = ["list_playbooks", "start_playbook", "start_step", "complete_step", "request_gate", "resume", "escalate_gate", "nudge_step", "settle_job"];
+export const PROJECT_PLAYBOOKS_MANAGER_MANAGER_TOOLS = ["list_playbooks", "start_playbook", "restrict_to_planning", "start_step", "complete_step", "request_gate", "resume", "escalate_gate", "nudge_step", "settle_job"];
 
 /** A project coordinator can also drive its own runs. Include the tools for batches inherited from an owned pipeline. */
 export function projectManagerStartTools(runtime: Runtime): AgentToolDefinition[] {
@@ -746,6 +748,20 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
             `Run ${run.id} started on branch ${run.branch ?? "(unknown)"}.${startedText}${failedText} Ready${auto ? " and not started" : ""}: ${pending.join(", ") || "none"}.${pending.length ? " Start them with start_step." : auto?.started.length ? " End your turn; you will be woken when a step finishes." : ""}${run.worktree ? `\n\n${worktreePreamble(run)}\n` : ""}${definitionNote(run)}${engine.queuedSteps(run).length ? ` Queued for a free concurrency slot of another run: ${engine.queuedSteps(run).join(", ")}; you are woken when they are ready.` : ""}${instructions ? `\n\n${instructions}` : ""}`,
             runChange(run),
           );
+        }),
+    }),
+    defineAgentTool({
+      name: "restrict_to_planning",
+      description: "Only with explicit authorization, permanently restrict your existing pinned run to investigation and plan review. Read get_run first. Requires a quiescent investigation. No adoption, implementation, delivery or after-tasks. Does not answer a gate.",
+      input: z.object({
+        runId: z.string().trim().min(1), expectedSeq: z.number().int().positive(),
+        expectedSha: z.string().regex(/^[0-9a-f]{40}$/).describe("Exact definition.sha from get_run"),
+        reason: z.string().trim().min(1).max(500), confirmPlanningOnly: z.literal(true),
+      }),
+      execute: ({ runId, expectedSeq, expectedSha, reason }, { agent }) =>
+        guard(async () => {
+          const run = await runtime.restrictToPlanning(agent.id, runId, expectedSeq, expectedSha, reason);
+          return ok("Planning only enabled. Existing gates remain in force. Delivery requires separate authority.", runChange(run));
         }),
     }),
     defineAgentTool({
@@ -1073,7 +1089,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
           if (run.managerAgentId === agent.id) await runtime.clearInbox(run.id, agent.id);
           const slow = new SlowIndex(runtime.allRuns()).of(run);
           const summary = view === "full" ? runFull(run, steps, slow) : runCompact(run, steps, slow);
-          const data = { ...summary, ...runtime.pipelineState(run), workspaceId: run.workspaceId, projectId: run.projectId,
+          const data = { ...summary, seq: run.seq, ...(run.cancellationCleanup ? { cancellationCleanupPending: true } : {}), ...runtime.pipelineState(run), workspaceId: run.workspaceId, projectId: run.projectId,
             ...(run.managerAgentId === agent.id && run.inbox.length ? { pendingMessages: run.inbox } : {}),
             ...(run.jobs.length ? {
             jobs: await Promise.all(jobStatus(run, view === "full").map(async (item, index) => {
@@ -1234,14 +1250,23 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "cancel_run",
       description:
-        "Cancel a playbook run and stop its running step agents; its manager is told. On a run that has ended, cancels its running after-tasks (its status stays). Without runId: the run you manage, else the active run of your workspace (see list_runs).",
-      input: z.object({ runId: IdArg.optional(), reason: z.string().describe("Why, shown on the run") }),
-      execute: ({ runId, reason }, { agent }) =>
+        "Cancel a playbook run and stop its running step agents; its manager is told. On a run that has ended, cancels its running after-tasks (its status stays). Without runId: the run you manage, else the active run of your workspace (see list_runs). To skip only the pending automatic retro playbook, pass skipAutomaticRetro: true, explicit runId and expectedSeq from get_run. Never retry a refusal without checking the run.",
+      input: z.strictObject({
+        runId: IdArg.optional(),
+        reason: z.string().describe("Why, shown on the run"),
+        skipAutomaticRetro: z.boolean().optional(),
+        expectedSeq: z.number().int().nonnegative().optional(),
+      }),
+      execute: ({ runId, reason, skipAutomaticRetro, expectedSeq }, { agent }) =>
         guard(async () => {
+          if (skipAutomaticRetro && (!runId || expectedSeq === undefined)) throw new UserError("Skipping retro requires runId and expectedSeq from get_run.");
+          if (!skipAutomaticRetro && expectedSeq !== undefined) throw new UserError("expectedSeq requires skipAutomaticRetro: true.");
           const target = runId ? runtime.runToCancel(runId) : defaultRunToCancel(runtime.allRuns(), agent.id, agent.workspaceId);
           if (!target) throw new UserError(`unknown run "${runId}"`);
           const isManager = target.managerAgentId === agent.id;
-          const run = await runtime.cancelRun(target.id, reason, isManager ? null : `by agent ${agent.id}`);
+          const skip = skipAutomaticRetro ? { skipAutomaticRetroBy: `agent ${agent.id}`, expectedSeq: expectedSeq! } : undefined;
+          const run = await runtime.cancelRun(target.id, reason, isManager ? null : `by agent ${agent.id}`, skip);
+          if (skip) return ok(`Run ${run.id} canceled. Automatic retro skipped.`, { ...(isManager ? runChange(run) : runListing(run)), skippedAutomaticRetro: true, cancellationCleanupPending: !!run.cancellationCleanup });
           return ok(
             isTerminal(run.status) && run.status !== "canceled" ? `After-tasks of run ${run.id} canceled; the run stays ${run.status}.` : `Run ${run.id} canceled.`,
             isManager ? runChange(run) : runListing(run),

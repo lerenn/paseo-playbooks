@@ -1,4 +1,4 @@
-import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
@@ -435,4 +435,79 @@ it.each(["restart", "failover"])("refuses a changed checkout before continuation
     snapshot.mockRestore();
     await runtime.dispose();
   }
+});
+
+it("fences an earlier review snapshot and preserves the latest rejection and receipts on compatible recovery", async () => {
+  const { run } = fixture();
+  reject(run);
+  approve(run, 21, "reviewer-2");
+  const original = structuredClone(run.steps.assess!.attempts);
+  expect(original[0]!.rejection).toBeDefined();
+  expect(original[0]!.reviewReceipt).toBeDefined();
+  const runs = path.join(dir, "earlier");
+  await mkdir(runs);
+  const file = path.join(runs, run.id + ".json");
+  const body = JSON.stringify(run);
+  await writeFile(file, body);
+  const recovery = new RunStore(runs);
+  await recovery.init();
+  const snapshot = path.join(file, "snapshot.v1");
+  expect(await readFile(path.join(file, "previous"), "utf8")).toBe(body);
+  const stale = new RunStore(runs);
+  await stale.init();
+  const old = file + ".legacy";
+  await writeFile(old, "{}");
+  await expect(rename(old, file)).rejects.toThrow();
+  await expect(recovery.mutate(run.id, r => { delete r.steps.assess!.attempts[0]!.reviewReceipt; })).rejects.toThrow(/review evidence/);
+  await expect(recovery.mutate(run.id, r => { r.steps.assess!.attempts[0]!.rejection!.reason = "changed"; })).rejects.toThrow(/review evidence/);
+  await expect(recovery.mutate(run.id, r => { r.steps.assess!.attempts = []; })).rejects.toThrow(/review evidence/);
+  await recovery.mutate(run.id, r => { r.name = "latest"; });
+  const committed = await readFile(snapshot);
+  await expect(stale.mutate(run.id, r => { r.name = "stale"; })).rejects.toThrow(/Stale/);
+  expect(stale.get(run.id)).toBeUndefined();
+  await stale.close();
+  await recovery.close();
+  await expect(recovery.mutate(run.id, r => { r.name = "late"; })).rejects.toThrow(/closed/);
+
+  await mkdir(path.join(file, "writing"));
+  await writeFile(path.join(file, "writing", "next"), "incomplete");
+  const interrupted = new RunStore(runs);
+  await interrupted.init();
+  expect(interrupted.list()).toEqual([]);
+  await interrupted.close();
+  const clean = path.join(dir, "compatible");
+  await mkdir(path.join(clean, run.id + ".json"), { recursive: true });
+  await cp(snapshot, path.join(clean, run.id + ".json", "snapshot.v1"));
+  const next = new RunStore(clean);
+  await next.init();
+  const saved = next.get(run.id)!;
+  expect(saved.name).toBe("latest");
+  expect(saved.steps.assess!.attempts).toEqual(original);
+  expect(saved.gates).toEqual(run.gates);
+  expect(saved.steps.build!.status).toBe("pending");
+  expect(engine.readySteps(saved)).toEqual([]);
+  await next.mutate(run.id, r => r.inbox.push("safe"));
+  expect(await readFile(snapshot)).toEqual(committed);
+  await next.close();
+});
+
+it.each(["key", "receipt", "missing step", "extra field"])("quarantines damaged %s before repair and retains the source", async kind => {
+  const { run } = fixture();
+  reject(run);
+  const attempt = run.steps.assess!.attempts[0]!;
+  if (kind === "key") attempt.rejection!.key = "0".repeat(64);
+  if (kind === "receipt") attempt.reviewReceipt!.attempt++;
+  if (kind === "missing step") delete run.steps.build;
+  if (kind === "extra field") Object.assign(attempt.reviewReceipt!, { unsupported: true });
+  const runs = path.join(dir, "damaged-" + kind);
+  await mkdir(runs);
+  const body = JSON.stringify(run);
+  const file = path.join(runs, run.id + ".json");
+  await writeFile(file, body);
+  const store = new RunStore(runs);
+  await store.init();
+  expect(store.list()).toEqual([]);
+  await expect(store.mutate(run.id, r => { r.name = "overwrite"; })).rejects.toThrow(/unknown run/);
+  expect((await readFile(path.join(file, "snapshot.v1"), "utf8")).slice(65)).toEqual(body);
+  await store.close();
 });

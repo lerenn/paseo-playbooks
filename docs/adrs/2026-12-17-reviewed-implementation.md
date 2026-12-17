@@ -32,6 +32,13 @@ independent review begun after resolution. Recheck before readiness, on load, at
 and before dispatch. Consume a decision once per implementation attempt. Existing
 review, testing and promotion requirements still apply.
 
+This supplies the compatible review reader anticipated by
+[guarded snapshots](2026-12-17-guarded-snapshots.md). Check original attempt
+identities and rejection keys before normalizing or repairing state. Refuse
+unrecognized evidence, incomplete histories and changes to prior receipts or
+rejections. Planning holds and outstanding cancellation cleanup remain independent
+restrictions. A successful review cannot lift either one.
+
 ## Consequences
 
 The stock host has no authenticated reader. All matching edges, including existing
@@ -41,3 +48,11 @@ Legacy reviews need fresh evidence and review. A historical rejection without a 
 identity cannot be resolved automatically. Integrating a host and validating the
 consumer's mapping are separate prerequisites for use. Already running workers cannot
 be recalled by this check.
+
+
+Recover with a compatible reader on a copy of the latest committed store.
+Preserve all source generations, including interrupted writes. Verify all
+guarded runs, gates, attempts, receipts, outstanding effects and event positions
+before allowing a single dispatcher to take over. Do not downgrade, replay an
+ambiguous call or use the staged or previous generation as a commit. Keep
+protected dispatch blocked until the host can authenticate current evidence.

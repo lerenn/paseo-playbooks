@@ -188,8 +188,20 @@ export const returnGateRpc = defineRpc({
 
 export const cancelRunRpc = defineRpc({
   name: "runs.cancel",
-  input: z.object({ runId: z.string(), reason: z.string().optional() }),
+  input: z.strictObject({ runId: z.string(), reason: z.string().optional(), expectedSeq: z.number().int().nonnegative().optional() }),
   output: z.object({ status: z.string() }),
+});
+
+/** Distinct wire name: an older daemon would strip new fields on runs.cancel and cancel normally. */
+export const cancelWithoutRetroRpc = defineRpc({
+  name: "runs.cancel-without-retro",
+  input: z.strictObject({
+    runId: z.string().min(1),
+    expectedSeq: z.number().int().nonnegative(),
+    hostLabel: z.string(),
+    reason: z.string().trim().min(1).optional(),
+  }),
+  output: z.object({ status: z.string(), skippedAutomaticRetro: z.literal(true) }),
 });
 
 /** Pauses an active run (drain): no step starts and its manager is not woken until resume. */

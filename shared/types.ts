@@ -828,11 +828,24 @@ export const ScriptProgressSchema = z.object({
 });
 export type ScriptProgress = z.infer<typeof ScriptProgressSchema>;
 
+export const ReviewReceiptSchema = z.strictObject({
+  decision: z.string().regex(/^\S+$/),
+  revision: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+  reviewer: z.string().regex(/^\S+$/),
+  attempt: z.number().int().positive(),
+  fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export const RejectionSchema = z.strictObject({
+  key: z.string().regex(/^[a-f0-9]{64}$/),
+  at: z.iso.datetime({ precision: 3 }),
+  reason: z.string(),
+});
+
 export const AttemptSchema = z.object({
   /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
-  reviewReceipt: z.object({ decision: z.string(), revision: z.string(), reviewer: z.string(), attempt: z.number(), fingerprint: z.string() }).optional(),
+  reviewReceipt: ReviewReceiptSchema.optional(),
   /** Survives report replacement, goto, re-entry and restart with the original attempt. */
-  rejection: z.object({ key: z.string(), at: z.string(), reason: z.string() }).optional(),
+  rejection: RejectionSchema.optional(),
   n: z.number().int().positive(),
   /** The step's loop counter when the attempt started. Older attempts have no recorded pass. */
   loop: z.number().int().nonnegative().optional(),
@@ -1306,7 +1319,23 @@ export const DismissedFindingSchema = z.object({
 });
 export type DismissedFinding = z.infer<typeof DismissedFindingSchema>;
 
+/** One-way authority reduction on an existing, pinned run. Never a playbook default. */
+export const PlanningOnlySchema = z.strictObject({
+  runId: z.string().min(1),
+  actor: z.string().min(1),
+  at: z.string().datetime(),
+  reason: z.string().trim().min(1).max(500),
+  sha: z.string().regex(/^[0-9a-f]{40}$/),
+  binding: z.string().regex(/^[0-9a-f]{64}$/),
+  investigation: z.string().min(1),
+  review: z.string().min(1),
+  seq: z.number().int().positive(),
+  held: z.string().min(1).nullable(),
+});
+export type PlanningOnly = z.infer<typeof PlanningOnlySchema>;
+
 export const RunSchema = z.object({
+  planningOnly: PlanningOnlySchema.optional(),
   version: z.literal(1),
   id: z.string(),
   playbook: PlaybookSchema,
@@ -1391,6 +1420,13 @@ export const RunSchema = z.object({
   /** Cumulative times each goto edge fired; `loops` is reset when an outer goto re-enters the block holding the edge. */
   loopTotals: z.record(z.string(), z.number().int()).default({}),
   gates: z.array(GateSchema),
+  /** A guarded cancellation committed before cleanup. Reconcile this even on inactive runs. */
+  cancellationCleanup: z.strictObject({
+    cancelAgents: z.array(z.string()),
+    archiveAgents: z.array(z.string()),
+    /** History positions at cancellation. A later restart supersedes that child's stop. */
+    childSeq: z.record(z.string(), z.number().int()),
+  }).optional(),
   /** State of each after-task, by id. Runs created before after-tasks have none. */
   after: z.record(z.string(), RunAfterTaskSchema).default({}),
   inbox: z.array(z.string()),
@@ -1733,9 +1769,11 @@ export function isPaused(run: { status: RunStatus; after: Record<string, { statu
  * restart unarchives it.
  */
 export function restartBlocker(run: Run, stepId: string): string | null {
+  if (run.planningOnly && stepId !== run.planningOnly.investigation) return "Planning only. Restart from the investigation to prepare a new plan.";
   const step = run.playbook.steps.find((candidate) => candidate.id === stepId);
   if (!step) return `unknown step "${stepId}"`;
   if (!isTerminal(run.status)) return `run ${run.id} is ${run.status}; only a finished run can be restarted`;
+  if (run.cancellationCleanup) return `run ${run.id} is finishing cancellation cleanup`;
   if (startedAfterTasks(run).length > 0) return `run ${run.id} is wrapping up (after-tasks running); wait or cancel them first`;
   if (step.afterTask) return `"${stepId}" belongs to the after-task "${step.afterTask}"; restart from a step of the main graph`;
   const missing = step.needs.filter((need) => !isStepDone(run.steps[need]?.status ?? "pending"));

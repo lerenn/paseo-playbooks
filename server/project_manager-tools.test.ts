@@ -10,7 +10,7 @@ describe("the ProjectPlaybooksManager's tools", () => {
   const given = [...projectManagerStartTools(runtime), ...runTools(runtime), getProjectPlaybooksManagerTool(), validateTool(runtime), projectManagerTool(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)].map((tool) => tool.name);
 
   it("can drive its own runs and inherited batches", () => {
-    expect(projectManagerStartTools(runtime).map((tool) => tool.name).sort()).toEqual(["complete_step", "escalate_gate", "list_playbooks", "nudge_step", "request_gate", "resume", "settle_job", "start_playbook", "start_step"]);
+    expect(projectManagerStartTools(runtime).map((tool) => tool.name).sort()).toEqual(["complete_step", "escalate_gate", "list_playbooks", "nudge_step", "request_gate", "restrict_to_planning", "resume", "settle_job", "start_playbook", "start_step"]);
     expect(managerTools(runtime).map((tool) => tool.name)).toEqual(expect.arrayContaining(["start_playbook", "settle_job"]));
     expect(given).toContain("settle_job");
   });

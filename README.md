@@ -32,6 +32,16 @@ The launch option `managerMode` overrides `manager.mode` in YAML, then `manager.
 manager: { mode: dedicated }
 ```
 
+### Restricting a pinned run to planning
+
+With explicit authorization, the current manager can call `restrict_to_planning` once. Read `get_run` first. Supply the exact `runId`, `expectedSeq` from `seq`, `expectedSha` from `definition.sha`, a nonempty `reason` and `confirmPlanningOnly: true`. If the run changed, inspect it again. The tool leaves pending gates untouched.
+
+This supports a single PR investigation, standalone or nested, with a pinned origin definition, read-only investigator and advisor, an adoption check and a conditional plan review. Activate while the investigation is ready, reported or waiting for input. The manager must verify preflight and prior non-adoption evidence. Running work or ambiguous history blocks activation.
+
+Only investigation and review can run. Check `planningOnly.held` in `get_run` for the stopping reason. An existing PR stops before the adoption script. Approval, rejection and other final outcomes stop without delivery or after-tasks. A review can still request revision. The restriction persists across restarts. There is no resume or approval that grants execution. Obtain separate authorization outside this run for delivery.
+
+Guarded snapshots require a compatible reader. Keep one dispatcher and back up the complete data directory. After a guarded write, restore with a verified compatible build against the latest state. See [guarded snapshot recovery](docs/adrs/2026-12-17-guarded-snapshots.md) before upgrading or recovering. Unsupported review evidence is preserved and excluded from scheduling.
+
 ## Managing runs from another conversation
 
 Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.
@@ -53,6 +63,31 @@ Use `list_runs` with `managedByMe: true` or `orphaned: true` to find work. For a
 Adoption preserves paused state, pending gates, steps and outputs. Read `get_run` for the current batches, approvals and pending follow-ups. Gate requests, failures, escalations and outstanding follow-ups carry run and job IDs. Enqueueing alone does not wake the owner.
 
 Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
+
+### Cancel a run without its automatic retrospective
+
+In the run menu choose **Cancel run…** and then **Cancel and skip automatic retro**.
+The extra action is available when the saved definition has one pending automatic
+`retro` task backed by the `retro` playbook with `auto.on_canceled: true`.
+
+For agents, first check that the current `cancel_run` schema supports
+`skipAutomaticRetro` and read `seq` with `get_run`. For example, if it returns 42,
+send the following arguments to `cancel_run`.
+
+```json
+{"runId":"run_abcdef","reason":"Stopped before work began","skipAutomaticRetro":true,"expectedSeq":42}
+```
+
+Check for `skippedAutomaticRetro: true`. Older tools can ignore unknown fields.
+Never send this request to an older daemon. On refusal or uncertain delivery,
+read the run again. Ordinary cancellation on an ended run can stop its other
+tasks. Omission or false keeps normal behavior regardless of the reason.
+
+This works with pinned runs without refreshing them. Other tasks keep their
+triggers. A restart restores normal retrospective behavior. The run records
+the skip in the task detail and history. If `get_run` shows
+`cancellationCleanupPending`, check the plugin logs and allow recovery to finish
+before restarting the run or rolling back the plugin.
 
 ## Example
 
