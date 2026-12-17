@@ -6,6 +6,7 @@ import type { Run } from "../shared/types";
 
 const digest = (body: string) => createHash("sha256").update(body).digest("hex");
 const current = (file: string) => path.join(file, "snapshot.v1");
+const capture = (file: string) => file + ".captured";
 const staging = (file: string) => file + ".fencing";
 
 function guarded(run: Run): boolean {
@@ -67,23 +68,34 @@ export class RunSnapshots {
 
   async read(file: string): Promise<Run> {
     await absent(staging(file));
+    await absent(capture(file));
     const stat = await lstat(file);
     if (!stat.isDirectory() && !stat.isFile()) throw new Error("Invalid run snapshot path");
     let fenced = stat.isDirectory();
     if (fenced) await absent(path.join(file, "writing"));
-    const body = fenced ? await readGuarded(file) : await readFile(file, "utf8");
+    // Pin the original inode *before* reading any bytes. Old stores publish
+    // by rename. Even a crash before staging now leaves the exact original
+    // and a durable reason to reject the replacement on the next boot.
+    if (!fenced) await link(file, capture(file));
+    const body = fenced ? await readGuarded(file) : await readFile(capture(file), "utf8");
     // Inspect the original record before schema normalization can discard fields.
     const raw: Run = JSON.parse(body);
     const hash = digest(body);
-    if (!fenced && guarded(raw)) {
-      await fence(file, hash, body);
-      fenced = true;
+    if (!fenced) {
+      if (guarded(raw)) {
+        await fence(file, hash, body);
+        fenced = true;
+      } else if (digest(await readFile(file, "utf8")) !== hash) {
+        throw new Error("Run changed during snapshot capture");
+      }
+      await rm(capture(file));
     }
     this.versions.set(file, { hash, fenced });
     return raw;
   }
 
   async write(file: string, run: Run, create: boolean) {
+    await absent(capture(file));
     const body = JSON.stringify(run) + "\n";
     const version = this.versions.get(file);
     if (create && version) throw new Error("Run snapshot already exists");
@@ -126,6 +138,7 @@ export class RunSnapshots {
     try {
       if (!(await lstat(file)).isFile() || digest(await readFile(file, "utf8")) !== version.hash) return false;
       await absent(staging(file));
+      await absent(capture(file));
       return true;
     } catch {
       return false;
@@ -136,6 +149,7 @@ export class RunSnapshots {
     const version = this.versions.get(file);
     if (!version || version.fenced) throw new Error("Cannot remove guarded or unknown run snapshot");
     await absent(staging(file));
+    await absent(capture(file));
     if (digest(await readFile(file, "utf8")) !== version.hash) throw new Error("Stale run deletion");
     await rm(file, { force: true });
     this.versions.delete(file);

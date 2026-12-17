@@ -570,6 +570,36 @@ describe("guarded snapshots", () => {
     await recovered.close();
   });
 
+  it("pins the original before parsing even if the process stops before staging", async () => {
+    const run = await fixture();
+    const dir = path.join(run.workspaceDir, "runs");
+    await mkdir(dir);
+    const file = path.join(dir, run.id + ".json");
+    const plain = JSON.stringify(run);
+    restrict(run);
+    const original = JSON.stringify(run);
+    await writeFile(file, original);
+    const parse = JSON.parse;
+    const stop = vi.spyOn(JSON, "parse").mockImplementation((text, reviver) => {
+      if (text === original) throw new Error("interrupted before staging");
+      return parse(text, reviver);
+    });
+    try {
+      await expect(new RunSnapshots().read(file)).rejects.toThrow(/interrupted/);
+    } finally {
+      stop.mockRestore();
+    }
+    await writeFile(file + ".legacy", plain);
+    await rename(file + ".legacy", file);
+    expect(await readFile(file + ".captured", "utf8")).toEqual(original);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const recovered = new RunStore(dir);
+    await recovered.init();
+    expect(recovered.list()).toEqual([]);
+    await expect(recovered.create(JSON.parse(plain))).rejects.toThrow(/Unfinished/);
+    await recovered.close();
+  });
+
   it("preserves captured evidence if an old writer strips a guard during first load", async () => {
     const run = await fixture();
     const dir = path.join(run.workspaceDir, "runs");

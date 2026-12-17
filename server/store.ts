@@ -74,7 +74,7 @@ export class RunStore {
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     for (const name of await readdir(this.dir)) {
-      if (name.endsWith(".json.fencing")) console.error(`[playbooks] unfinished snapshot transition ${name}. Preserve both generations for recovery.`);
+      if (name.endsWith(".json.fencing") || name.endsWith(".json.captured")) console.error(`[playbooks] unfinished snapshot transition ${name}. Preserve both generations for recovery.`);
       if (!name.endsWith(".json")) continue;
       try {
         const raw = await this.snapshots.read(path.join(this.dir, name));

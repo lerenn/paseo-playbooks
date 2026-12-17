@@ -17,7 +17,8 @@ Keep ordinary runs in their existing files. For planning restrictions,
 automatic retrospective suppression, pending cancellation cleanup and
 review evidence, publish a nonempty directory at the original file path.
 An older store cannot read the directory as JSON or rename a file onto it.
-Capture the previous file and verify its digest before publishing the
+Capture the original inode with an exclusive hard link before reading any
+bytes. Verify the previous file digest before publishing the
 directory. Preserve the source bytes of existing guarded files on upgrade.
 Refuse review receipts, rejections and blocked review history before
 normalization or repair until a reader enforcing those decisions is present.
@@ -31,7 +32,7 @@ format. The checksum detects damage and stale writes, not malicious edits.
 ## Consequences
 
 Use a single dispatcher and a filesystem supporting same-directory atomic
-rename and exclusive creation. Before switching versions, drain and revoke
+rename, hard links and exclusive creation. Before switching versions, drain and revoke
 the previous writer's dispatch access. A file boundary cannot recall an
 external call. Preserve unacknowledged calls for reconciliation.
 
@@ -46,6 +47,7 @@ If a writer failed with a `writing` directory, preserve all files. With
 exclusive ownership verified, copy only the committed `snapshot.v1` for
 that run to a fresh recovery directory, verify its digest and compare its
 receipts with the expected history. Never use `writing/next` as a commit.
-A sibling `.json.fencing` marks an unresolved first transition. Retain all
+A sibling `.json.captured` or `.json.fencing` marks an unresolved first
+transition. Retain all
 generations and reconcile their origin and commitments before proceeding.
 Never replay an ambiguous effect or restore an older unguarded generation.
