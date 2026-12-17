@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { isAgentlessAttempt, isManagerless, isPipeline, PlanningOnlySchema, PlaybookSchema, scriptAttemptId, type PlanningOnly, type Run } from "../shared/types";
+import { isAgentlessAttempt, isManagerless, isPipeline, isTerminal, PlanningOnlySchema, PlaybookSchema, RunDefinitionSchema, scriptAttemptId, type PlanningOnly, type Run } from "../shared/types";
 import { note } from "./event-core";
 
 const ENABLED = "planning_only_enabled";
@@ -13,7 +13,7 @@ function requireProof(condition: unknown, detail: string): asserts condition {
 // defaults and property order on first load agree with subsequent snapshot reads.
 function binding(run: Run): string {
   return createHash("sha256").update(JSON.stringify([
-    run.id, run.createdAt, run.projectId, run.workspaceId, run.definition, PlaybookSchema.parse(run.playbook), run.inputs,
+    run.id, run.createdAt, run.projectId, run.workspaceId, RunDefinitionSchema.parse(run.definition), PlaybookSchema.parse(run.playbook), run.inputs,
   ])).digest("hex");
 }
 
@@ -128,6 +128,13 @@ export function validatePlanningOnly(run: Run) {
   requireProof(run.history.filter(e => e.type === ENABLED).length === 1, "ambiguous activation");
   requireProof(!run.gates.some(g => g.status === "pending" && !["manager", p.investigation, p.review].includes(g.stepId)),
     "unexpected downstream gate");
+  if (!isTerminal(run.status)) {
+    const waiting = [p.investigation, p.review].filter(id => run.steps[id]?.status === "waiting");
+    const questions = run.gates.filter(g => g.status === "pending" && (g.kind === "ask" || g.kind === "loop_limit"));
+    requireProof(questions.length === waiting.length && questions.length <= 1 &&
+      questions.every(g => g.stepId === waiting[0] && g.gotoTarget === p.investigation),
+      "inconsistent planning gate");
+  }
   const path = scope(run);
   requireProof(p.runId === run.id && p.sha === run.definition?.sha && p.binding === binding(run) &&
     path.investigation === p.investigation && path.review === p.review &&
@@ -143,6 +150,7 @@ export function validatePlanningOnly(run: Run) {
       const current = state.attempts.at(-1);
       const live = ["running", "reported", "waiting"].includes(state.status);
       requireProof(!live || (current && !isAgentlessAttempt(current.agentId) && !p.held), "invalid planning attempt");
+      if (state.status === "running") requireProof(current?.readonlySnapshot && !current.guardUnarmed, "missing checkout proof");
       if (id === p.review && (live || state.status === "ready")) requireProof(reviewable(run, p), "review lacks investigation evidence");
       continue;
     }

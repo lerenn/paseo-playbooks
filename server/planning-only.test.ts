@@ -30,7 +30,7 @@ steps:
     on:
       existing_pr: complete
       manual: { end: stopped }
-      needs_input: { ask: "Clarify the plan" }
+      needs_input: { ask: "Clarify the plan", choices: { answered: { comment: required } }, decider: { by: role, role: advisor } }
   - id: adopt_check
     needs: [investigate]
     script: { run: adopt-check.sh, poll: 1m }
@@ -104,7 +104,7 @@ async function fixture(nested = true) {
   const run = engine.newRun({
     id: "run_sample", playbook: entry.playbook!, workspaceId: "ws", workspaceDir: dir, projectId: "project",
     branch: null, managerAgentId: "owner", inputs: {}, now,
-    definition: { source: "origin", ref: "origin/main", sha, note: null, warning: null },
+    definition: { source: "origin", sha, ref: "origin/main", note: null, warning: null },
   });
   if (nested) {
     finish(run, "selftest", "ok");
@@ -184,6 +184,10 @@ describe("planning control and persistence", () => {
     finish(run, review, "revise");
     engine.releaseDelayed(run, later);
     finish(run, inv, "needs_input");
+    engine.decideGate(run, run.gates[0]!.id, { decision: "answered", comment: "clarified", by: null, via: "panel", now });
+    finish(run, inv, "needs_input");
+    expect(run.gates).toHaveLength(2);
+    engine.escalateGate(run, run.gates[1]!.id, "Human decision required", now);
     const { store, runtime } = await setup(run);
     const tool = managerTools(runtime).find(tool => tool.name === "restrict_to_planning")!;
     const args = { runId: run.id, expectedSha: sha, expectedSeq: run.seq, reason: "Draft only" };
@@ -194,6 +198,9 @@ describe("planning control and persistence", () => {
     const current = store.get(run.id)!;
     expect(current).toMatchObject({ playbook: run.playbook, steps: run.steps, gates: run.gates,
       definition: run.definition, managerAgentId: "owner", planningOnly: { actor: "owner", sha, held: null } });
+    const inconsistent = structuredClone(current);
+    inconsistent.steps[inv]!.status = "ready";
+    expect(() => start(inconsistent, inv)).toThrow(/inconsistent planning gate/);
     expect(current.history.slice(0, -1)).toEqual(run.history);
     expect(current.history.at(-1)?.detail).toContain("Draft only");
     await store.close();
