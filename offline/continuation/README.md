@@ -52,13 +52,26 @@ source, never a notification. No new subscription is created.
    verifies restoration and binds a writer. Its raw JSON lookup returns
    `bound` with the exact receipt, `absent` only after durably fencing that
    unbound request, or `unknown`. Uncertainty holds the reservation. A lost
-   reply is recovered only by lookup. Provision and grant use the same
-   receipt. A grant is historical evidence, never authority to send.
-4. `claim` rechecks the grant and restored agent and session. Only the caller
+   reply is recovered only by lookup. Pin the first verified binding even
+   while admission withholds the action.
+4. On lookup, claim and dispatch, the optional `Authority.admission` read must
+   verify an open committed allocation and find the **full original request**
+   in its current eligible set. Capture the receipt verified during that
+   same read. Compare it with the separate storage lookup and any prior pin.
+   The host returns the exact action key, intent and request ID, its checked
+   admission term, the current time and a fresh per-call read ID. Even two
+   reads at the same time require distinct IDs. Missing or stale evidence
+   holds the reservation. A recorded grant is historical evidence only.
+5. `claim` rechecks the restored agent and session. Only the caller
    that persisted the claim receives a single-use function. It rechecks
    current evidence and returns a simulated operation ID. It sends nothing.
    A crash loses this right. Reconcile only the original destination receipt.
    Even a negative reply cannot recreate a send right.
+
+The host must keep one frozen view through each check and conditional effect.
+A read ID detects a replayed answer. It cannot authenticate the source or
+turn cached facts into a current decision. A host without an authoritative
+admission term or an uninterrupted barrier must withhold proof.
 
 This is a conservative single-host model. Withdrawn reservations with no
 fenced absence, inconsistent proofs and ambiguous effects need explicit

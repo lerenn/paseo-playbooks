@@ -73,6 +73,7 @@ it("waits for terminal, gate and pause, recovers a lost event and settles one or
   expect(x.db.reserve(reservation, tick(12)).phase).toBe("reserved");
   expect(x.peer.reconcile(cycle, tick(13)).grant).toBeUndefined();
   x.bind();
+  x.admit();
   expect(x.db.reconcile(cycle, tick(14), raw).grant).toEqual(fixture);
   const send = x.peer.claim(cycle, tick(15))!;
   expect(x.db.claim(cycle, tick(15))).toBeUndefined();
@@ -89,6 +90,54 @@ it("waits for terminal, gate and pause, recovers a lost event and settles one or
   expect(JSON.stringify(settled)).not.toContain("secret");
   expect(r).toEqual(saved);
 });
+
+it.each(["lookup", "claim", "send"] as const)(
+  "holds at %s when admission withholds the action despite positive host facts and a durable bind", boundary => {
+    const r = run();
+    const x = setup(() => workflow(r));
+    expect(x.db.park(cycle, tick(8))).toEqual([]);
+    answer(r);
+    x.h.snapshotRevision = 12;
+    const queued = x.db.reconcile(cycle, tick(11));
+    x.db.reserve(reservation, tick(14));
+    for (const t of [14, 15]) expect(x.db.reconcile(cycle, tick(t)).grant).toBeUndefined();
+    x.bind();
+    x.admit();
+    const current = x.authority.admission!;
+    let allowed = boundary !== "lookup";
+    x.authority.admission = query => allowed ? current(query) : undefined;
+    const initial = x.db.reconcile(cycle, tick(16), raw);
+    if (boundary === "lookup") {
+      expect(initial.phase).toBe("reserved");
+      expect(initial.grant).toBeUndefined();
+      expect(initial.reasons).toContain("admission unresolved");
+      x.restart();
+      expect(x.peer.claim(cycle, tick(16))).toBeUndefined();
+      allowed = true;
+      expect(x.db.reconcileAll(tick(17))[0]).toMatchObject({
+        phase: "ready", request: queued.request, reservation, grant: fixture,
+      });
+      return;
+    }
+    expect(initial.phase).toBe("ready");
+    allowed = boundary !== "claim";
+    const send = x.peer.claim(cycle, tick(17));
+    if (boundary === "claim") {
+      expect(send).toBeUndefined();
+      expect(x.db.read(cycle).operation).toBeUndefined();
+      expect(x.db.read(cycle).phase).toBe("reserved");
+    } else {
+      allowed = false;
+      expect(send!(tick(18))).toBeUndefined();
+      allowed = true;
+      expect(send!(tick(18))).toBeUndefined();
+      x.restart();
+      expect(x.db.claim(cycle, tick(19))).toBeUndefined();
+      expect(x.db.read(cycle).resolution).toBe("lookup original delivery or escalate");
+    }
+    expect(x.db.read(cycle).grant).toEqual(fixture);
+    expect(x.db.read(cycle).gates).toEqual(queued.gates);
+  });
 
 it("keeps a second gate pending across unpause, late hints and duplicate decisions", () => {
   const r = run(2);
@@ -220,6 +269,7 @@ it.each(["completed", "failed", "canceled", "archived", "transfer", "gate missin
     x.db.reconcile(cycle, tick(9));
     x.db.reserve(reservation, tick(10));
     x.bind();
+    x.admit();
     x.db.reconcile(cycle, tick(11));
     const send = x.db.claim(cycle, tick(12))!;
     switch (reason) {

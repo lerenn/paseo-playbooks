@@ -8,6 +8,16 @@ import { lookupResult, matchesReceipt, type Receipt, type Reservation, type Retu
 export interface Authority {
   current(cycleId: string): Snapshot | undefined;
   lookup?(reservation: Reservation): string;
+  /** Read the open committed allocation and exact eligible action under the same barrier.
+   * Return the receipt verified during this read. Uncertain evidence yields undefined. */
+  admission?(query: { requestId: string; reservationId: string; readId: string; now: number }): {
+    readId: string;
+    checkedAt: number;
+    admissionTerm: number;
+    committed: true;
+    grant: Receipt;
+    ready: { requestId: string; actionKey: string; intent: string };
+  } | undefined;
   delivered?(operation: string): { operation: string; receiptId: string } | undefined;
 }
 
@@ -30,6 +40,7 @@ interface Cycle {
   resolution?: "lookup original delivery or escalate";
   request?: ReturnRequested;
   reservation?: Reservation;
+  pendingBinding?: Receipt;
   grant?: Receipt;
   claimTerm?: number;
   operation?: string;
@@ -69,6 +80,12 @@ function withdraw(c: Cycle, ...reasons: string[]) {
   c.phase = "withdrawn";
   c.reasons = reasons;
   delete c.request;
+}
+
+function hold(c: Cycle, reason: string) {
+  if (c.phase === "ready") c.phase = "reserved";
+  c.reasons = [reason];
+  return {};
 }
 
 /**
@@ -194,10 +211,7 @@ export class Journal {
     }
     const cut = attempt(() => this.source.current(s.cycleId));
     const h = cut?.host;
-    if (!cut || !h) {
-      s.reasons = ["authority unavailable"];
-      return {};
-    }
+    if (!cut || !h) return hold(s, "authority unavailable");
     const c = cut.consumer;
     const { veto, holds, action } = assess(cut, now);
     if (!preserves(s, c, h) || h.retired !== true) withdraw(s, "checkpoint or generation changed");
@@ -248,8 +262,9 @@ export class Journal {
       }
     }
 
+    const pinned = s.grant ?? s.pendingBinding;
     if (s.phase === "withdrawn") {
-      if (s.reservation && !s.grant && this.lookup(s.reservation).status === "absent") delete s.reservation;
+      if (s.reservation && !pinned && this.lookup(s.reservation).status === "absent") delete s.reservation;
       return {};
     }
     if (input.kind === "reserve") {
@@ -262,24 +277,28 @@ export class Journal {
     }
     if (!s.reservation) return {};
     const result = this.lookup(s.reservation);
-    if (result.status === "absent" && !s.grant) {
+    if (result.status === "absent" && !pinned) {
       delete s.reservation;
       withdraw(s, "reservation fenced absent");
       return {};
     }
-    if (result.status !== "bound" || (s.grant && !isDeepStrictEqual(s.grant, result.receipt)) ||
-        (input.kind === "observe" && input.receipt !== undefined && !matchesReceipt(input.receipt, result.receipt))) {
-      s.reasons = ["binding unresolved"];
-      return {};
+    if (result.status !== "bound" || (pinned && !isDeepStrictEqual(pinned, result.receipt))) {
+      return hold(s, "binding unresolved");
     }
-    const restored = h.restoredSessionId === h.sessionId && h.restoredAgentId === h.agentId;
-    if (!restored) s.reasons = ["exact session not verified"];
-    if (s.phase === "reserved") {
-      s.grant = result.receipt;
-      s.phase = "ready";
-      return {};
+    // A durable bind survives an admission hold. Never drop or replace its writer.
+    if (!pinned) s.pendingBinding = result.receipt;
+    if (input.kind === "observe" && input.receipt !== undefined && !matchesReceipt(input.receipt, result.receipt)) {
+      return hold(s, "binding unresolved");
     }
-    if (!restored) return {};
+    if (!this.admitted(s, result.receipt, h.admissionTerm, now)) return hold(s, "admission unresolved");
+    const firstGrant = !s.grant;
+    s.grant ??= result.receipt;
+    delete s.pendingBinding;
+    if (h.restoredSessionId !== h.sessionId || h.restoredAgentId !== h.agentId) {
+      return hold(s, "exact session not verified");
+    }
+    if (s.phase === "reserved") s.phase = "ready";
+    if (firstGrant) return {};
     if (s.phase === "ready" && input.kind === "claim") {
       this.db.prepare("INSERT INTO claimed VALUES (?)").run(s.actionKey!);
       s.operation = digest([s.intent, s.grant]);
@@ -298,6 +317,16 @@ export class Journal {
   private lookup(reservation: Reservation) {
     const raw = attempt(() => this.source.lookup?.({ ...reservation }));
     return raw ? lookupResult(raw, reservation) : { status: "unknown" as const };
+  }
+
+  private admitted(s: Cycle, grant: Receipt, admissionTerm: number, now: number) {
+    const { requestId, reservationId } = grant;
+    const readId = randomUUID();
+    return attempt(() => isDeepStrictEqual(
+      this.source.admission?.({ requestId, reservationId, readId, now }),
+      { readId, checkedAt: now, admissionTerm, committed: true, grant,
+        ready: { requestId, actionKey: s.actionKey, intent: s.intent } },
+    )) === true;
   }
 }
 

@@ -30,6 +30,7 @@ it.each(["idle", "collected", "stopped"] as const)("returns a %s conversation on
   const x = queued(state);
   x.db.reserve(reservation, tick(10));
   x.bind();
+  x.admit();
   expect(x.db.reconcile(cycle, tick(11)).grant).toEqual(fixture);
   const once = x.db.claim(cycle, tick(12))!;
   const operation = once(tick(13))!;
@@ -102,6 +103,7 @@ it("serializes competing capacity offers and accepts one authoritative writer on
   expect(x.peer.reserve(other, tick(11)).reservation).toEqual(reservation);
   expect(x.peer.reconcile(cycle, tick(11), raw).grant).toBeUndefined();
   x.bind();
+  x.admit();
   const rival = JSON.stringify({ ...fixture, writerId: "second" });
   expect(x.peer.reconcile(cycle, tick(11), rival).grant).toBeUndefined();
   x.restart();
@@ -111,6 +113,77 @@ it("serializes competing capacity offers and accepts one authoritative writer on
   x.bind({ ...fixture, writerId: "second" });
   expect(x.db.claim(cycle, tick(12))).toBeUndefined();
   expect(x.db.read(cycle).grant).toEqual(fixture);
+});
+
+it("pins the first binding while admission is unavailable and rejects a conflicting absence or writer", () => {
+  const x = reserved();
+  x.bind();
+  expect(x.db.reconcile(cycle, tick(11), raw).grant).toBeUndefined();
+  x.restart();
+  x.authority.lookup = () => '{"status":"absent"}';
+  expect(x.peer.reconcile(cycle, tick(12)).reservation).toEqual(reservation);
+  const rival = { ...fixture, writerId: "replacement" };
+  x.bind(rival);
+  x.admit(rival);
+  expect(x.db.reconcile(cycle, tick(13)).grant).toBeUndefined();
+  x.bind();
+  x.admit();
+  expect(x.db.reconcile(cycle, tick(14)).grant).toEqual(fixture);
+});
+
+it.each(["unavailable", "exception", "missing term", "provider term", "uncommitted", "read ID", "time",
+  "receipt", "reservation", "request", "action", "intent", "missing readiness"])(
+  "rejects invalid current admission evidence at every boundary (%s)", fault => {
+    const x = reserved();
+    x.bind();
+    x.admit();
+    const good = x.authority.admission!;
+    const bad: typeof good = query => {
+      const proof = structuredClone(good(query)!);
+      switch (fault) {
+        case "exception": throw new Error();
+        case "missing term": Reflect.deleteProperty(proof, "admissionTerm"); break;
+        case "provider term": proof.admissionTerm = fixture.providerTerm; break;
+        case "uncommitted": Object.assign(proof, { committed: false }); break;
+        case "read ID": proof.readId = "stale"; break;
+        case "time": proof.checkedAt--; break;
+        case "receipt": proof.grant.receiptId = "other"; break;
+        case "reservation": proof.grant.reservationId = "other"; break;
+        case "request": proof.ready.requestId = "other"; break;
+        case "action": proof.ready.actionKey = "other"; break;
+        case "intent": proof.ready.intent = "other"; break;
+        case "missing readiness": Reflect.deleteProperty(proof, "ready"); break;
+      }
+      return proof;
+    };
+    const missing = fault === "unavailable" ? undefined : bad;
+    x.authority.admission = missing;
+    expect(x.db.reconcile(cycle, tick(11)).grant).toBeUndefined();
+    x.authority.admission = good;
+    expect(x.db.reconcile(cycle, tick(11)).phase).toBe("ready");
+    x.authority.admission = missing;
+    expect(x.peer.claim(cycle, tick(12))).toBeUndefined();
+    x.authority.admission = good;
+    const send = x.db.claim(cycle, tick(12))!;
+    x.authority.admission = missing;
+    expect(send(tick(13))).toBeUndefined();
+    x.authority.admission = good;
+    expect(send(tick(13))).toBeUndefined();
+    expect(x.peer.claim(cycle, tick(14))).toBeUndefined();
+  });
+
+it("requires a fresh read even for the same action and timestamp", () => {
+  const x = reserved();
+  x.bind();
+  x.admit();
+  const current = x.authority.admission!;
+  let saved: ReturnType<typeof current>;
+  x.authority.admission = query => saved ??= current(query);
+  expect(x.db.reconcile(cycle, tick(11)).phase).toBe("ready");
+  expect(x.peer.claim(cycle, tick(11))).toBeUndefined();
+  saved = undefined;
+  const send = x.db.claim(cycle, tick(11))!;
+  expect(send(tick(11))).toBeUndefined();
 });
 
 it("holds an open reservation on missing or uncertain evidence and releases only fenced absence", () => {
@@ -172,12 +245,14 @@ it("distinguishes an invalid cycle from a fresh return and refuses the old offer
   expect(x.db.reconcile("cycle-2", tick(12), raw).grant).toBeUndefined();
   const current = { ...fixture, ...second, writerId: "writer-c", receiptId: "receipt-2" };
   x.bind(current);
+  x.admit(current);
   expect(x.db.reconcile("cycle-2", tick(13)).grant).toEqual(current);
 });
 
 it("does not mint a second logical send for the same turn in another park cycle", () => {
   const x = reserved();
   x.bind();
+  x.admit();
   x.db.reconcile(cycle, tick(11));
   const operation = x.db.claim(cycle, tick(12))!(tick(13))!;
   x.authority.delivered = () => ({ operation, receiptId: "effect" });
@@ -217,6 +292,7 @@ it.each(["authorized", "quota", "slots", "dependencies", "approval", "expiry", "
   "rechecks %s at the last send boundary", problem => {
     const x = reserved();
     x.bind();
+    x.admit();
     x.db.reconcile(cycle, tick(11));
     const send = x.db.claim(cycle, tick(12))!;
     switch (problem) {
@@ -240,6 +316,7 @@ it.each(["authorized", "quota", "slots", "dependencies", "approval", "expiry", "
 it("cannot reconstruct a volatile send right or infer settlement from uncertain evidence", () => {
   const x = reserved();
   x.bind();
+  x.admit();
   x.restart();
   expect(x.db.reconcileAll(tick(11))[0]?.phase).toBe("ready");
   x.restart();
@@ -256,8 +333,10 @@ it("cannot reconstruct a volatile send right or infer settlement from uncertain 
 it("blocks an unverified session after grant and requires the original binding at claim", () => {
   const x = reserved();
   x.bind();
+  x.admit();
   x.h.restoredSessionId = undefined;
   const initial = x.db.reconcile(cycle, tick(11));
+  expect(initial.phase).toBe("reserved");
   expect(initial.reasons).toContain("exact session not verified");
   expect(x.peer.reconcile(cycle, tick(11), raw)).toEqual(initial);
   expect(x.db.claim(cycle, tick(12))).toBeUndefined();
@@ -309,9 +388,11 @@ it("keeps a transiently inadmissible turn and fences its old offers", () => {
 it("fences an old admission leader without changing a provider receipt or replaying a claim", () => {
   const x = reserved();
   x.bind();
+  x.admit();
   x.db.reconcile(cycle, tick(11));
   const send = x.db.claim(cycle, tick(12))!;
   x.h.admissionTerm++;
+  x.admit();
   expect(send(tick(13))).toBeUndefined();
   x.restart();
   const held = x.db.reconcileAll(tick(14))[0]!;

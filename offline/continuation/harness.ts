@@ -58,5 +58,13 @@ export function setup(subject: () => Subject) {
       h.restoredAgentId = h.agentId;
       h.restoredSessionId = receipt.sessionId;
     },
+    admit(grant = fixture) {
+      const { actionKey, intent } = db.read(grant.cycleId);
+      const admissionTerm = h.admissionTerm;
+      authority.admission = ({ readId, now }) => ({
+        readId, checkedAt: now, admissionTerm, committed: true, grant,
+        ready: { requestId: grant.requestId, actionKey: actionKey!, intent: intent! },
+      });
+    },
   };
 }
