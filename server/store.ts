@@ -109,7 +109,7 @@ export class RunStore {
   }
 
   /** Runs one mutation at a time per run, then persists. The callback's result is returned. */
-  mutate<T>(id: string, fn: (run: Run) => T | Promise<T>): Promise<T> {
+  mutate<T>(id: string, fn: (run: Run) => T | Promise<T>, options?: { requirePersistence: boolean }): Promise<T> {
     const previous = this.queues.get(id) ?? Promise.resolve();
     const next = previous.then(async () => {
       const run = this.runs.get(id);
@@ -122,6 +122,8 @@ export class RunStore {
       // A mutation that changed nothing (a tick with nothing to do) writes nothing: same file, same snapshot.
       if (events.length === 0 && isDeepStrictEqual(run, working)) return result;
       if (events.length > 0) await this.commit(run, working, events);
+      // During shutdown ordinary cleanup can still run in memory. A guarded operation must commit.
+      if (options?.requirePersistence && this.closed) throw new Error("Run store closed before commit");
       await this.write(working);
       this.runs.set(id, working);
       for (const listener of this.changeListeners) {

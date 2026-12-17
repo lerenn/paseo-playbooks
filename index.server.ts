@@ -15,6 +15,7 @@ import {
   archiveRunRpc,
   dismissLaunchRpc,
   cancelRunRpc,
+  cancelWithoutRetroRpc,
   createExampleRpc,
   pauseRunRpc,
   resumeRunRpc,
@@ -281,9 +282,16 @@ export default function contribute(server: PluginServerContext) {
     return { deferred: true };
   });
   handle(returnGateRpc, async ({ runId, gateId, note, hostLabel }) => ({ returned: await runtime.returnGate(runId, gateId, hostLabel, note?.trim() || null, "human") }));
-  handle(cancelRunRpc, async ({ runId, reason }) => ({
-    status: (await runtime.cancelRun(runId, reason?.trim() || "canceled from the panel", "from the panel")).status,
+  handle(cancelRunRpc, async ({ runId, reason, expectedSeq }) => ({
+    status: (await runtime.cancelRun(runId, reason?.trim() || "canceled from the panel", "from the panel", { expectedSeq })).status,
   }));
+  handle(cancelWithoutRetroRpc, async ({ runId, expectedSeq, reason, hostLabel }) => {
+    const run = await runtime.cancelRun(runId, reason ?? "canceled from the panel", "from the panel", {
+      skipAutomaticRetroBy: hostLabel.trim() ? `panel (${hostLabel.trim()})` : "panel",
+      expectedSeq,
+    });
+    return { status: run.status, skippedAutomaticRetro: true as const };
+  });
   handle(startAfterTaskRpc, async ({ runId, taskId }) => {
     const run = await runtime.startAfterTask(runId, taskId);
     return { status: run.after[taskId]?.status ?? "pending" };

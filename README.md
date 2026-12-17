@@ -54,6 +54,31 @@ Adoption preserves paused state, pending gates, steps and outputs. Read `get_run
 
 Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
 
+### Cancel a run without its automatic retrospective
+
+In the run menu choose **Cancel run…** and then **Cancel and skip automatic retro**.
+The extra action is available when the saved definition has one pending automatic
+`retro` task backed by the `retro` playbook with `auto.on_canceled: true`.
+
+For agents, first check that the current `cancel_run` schema supports
+`skipAutomaticRetro` and read `seq` with `get_run`. For example, if it returns 42,
+send the following arguments to `cancel_run`.
+
+```json
+{"runId":"run_abcdef","reason":"Stopped before work began","skipAutomaticRetro":true,"expectedSeq":42}
+```
+
+Check for `skippedAutomaticRetro: true`. Older tools can ignore unknown fields.
+Never send this request to an older daemon. On refusal or uncertain delivery,
+read the run again. Ordinary cancellation on an ended run can stop its other
+tasks. Omission or false keeps normal behavior regardless of the reason.
+
+This works with pinned runs without refreshing them. Other tasks keep their
+triggers. A restart restores normal retrospective behavior. The run records
+the skip in the task detail and history. If `get_run` shows
+`cancellationCleanupPending`, check the plugin logs and allow recovery to finish
+before restarting the run or rolling back the plugin.
+
 ## Example
 
 This playbook implements a request, reviews and tests in parallel, and asks a human before

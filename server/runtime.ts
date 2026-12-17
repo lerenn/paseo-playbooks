@@ -1086,6 +1086,16 @@ export class Runtime {
    * treat the ones that cannot as lost, wake idle managers of stalled runs, flush wake-ups.
    */
   private async reconcileRuns(): Promise<void> {
+    // Finish committed stops before resuming any workers (including fan-out children).
+    for (const run of this.store.list()) {
+      if (run.status !== "canceled" || !run.cancellationCleanup) continue;
+      try {
+        await this.applyEffects(run.id, run.cancellationCleanup, "recover");
+        await this.finishCancellation(run.id);
+      } catch (error) {
+        console.error(`[playbooks] recovery of cancellation cleanup for ${run.id} failed:`, errorText(error));
+      }
+    }
     // Logged before anything ticks: a step found ready now was dropped by the previous plugin process.
     await this.logRecoveredSteps().catch((error) => console.error("[playbooks] recovery log failed:", errorText(error)));
     for (const run of this.store.list()) {
@@ -2151,7 +2161,8 @@ export class Runtime {
     }
   }
 
-  private async applyEffects(runId: string, effects: engine.Effects): Promise<void> {
+  private async applyEffects(runId: string, effects: Pick<engine.Effects, "cancelAgents" | "archiveAgents">, cleanup?: "commit" | "recover"): Promise<void> {
+    let failed = false;
     for (const agentId of effects.cancelAgents) {
       this.clearTimeout(agentId);
       // Archiving stops it too.
@@ -2165,25 +2176,39 @@ export class Runtime {
         continue;
       }
       if (isFanoutAttempt(agentId)) {
-        await this.cancelFanoutChildren(runId, agentId, "its fan-out step was canceled or reset, or its run ended");
+        await this.cancelFanoutChildren(runId, agentId, "its fan-out step was canceled or reset, or its run ended").catch((error) => {
+          if (!cleanup) throw error;
+          failed = true;
+          console.error(`[playbooks] fan-out cleanup of ${runId} failed:`, errorText(error));
+        });
         continue;
       }
-      await this.api()
-        .agents.ref(agentId)
-        .reload()
-        .catch((error) => console.error(`[playbooks] could not stop agent ${agentId}:`, errorText(error)));
+      const agent = this.api().agents.ref(agentId);
+      if (cleanup === "recover") {
+        // A crash can also occur after an interrupt but before clearing the receipt.
+        const current = await agent.refresh();
+        if (!current || current.agent.archivedAt || current.agent.status !== "running") continue;
+      }
+      await agent.reload().catch((error) => {
+        failed = true;
+        console.error(`[playbooks] could not stop agent ${agentId}:`, errorText(error));
+      });
     }
-    for (const agentId of effects.archiveAgents) await this.archiveStepAgent(agentId);
+    for (const agentId of effects.archiveAgents) {
+      await this.archiveStepAgent(agentId, () => { failed = true; });
+    }
+    if (cleanup && failed) throw new Error("Agent cleanup pending recovery");
   }
 
   /** Archives a step agent the run no longer needs, which ends its session; already archived is fine. */
-  private async archiveStepAgent(agentId: string): Promise<void> {
+  private async archiveStepAgent(agentId: string, onFailure?: () => void): Promise<void> {
     const agent = this.api().agents.ref(agentId);
     try {
       const current = await agent.refresh();
       if (!current || current.agent.archivedAt) return;
       await agent.archive();
     } catch (error) {
+      onFailure?.();
       console.error(`[playbooks] could not archive agent ${agentId}:`, errorText(error));
     }
   }
@@ -4279,6 +4304,30 @@ export class Runtime {
     const run = this.store.get(runId);
     const step = run?.playbook.steps.find((candidate) => candidate.fanout && run.steps[candidate.id]?.attempts.at(-1)?.agentId === attemptId);
     if (!run || !step?.fanout) return;
+    const tracked = !!run.cancellationCleanup;
+    let pending = false;
+    const stopChild = async (child: Run | undefined) => {
+      if (!child) return true;
+      if (run.cancellationCleanup) {
+        const seq = run.cancellationCleanup.childSeq[child.id];
+        if (seq === undefined || child.history.some((entry) => entry.seq > seq && entry.type === "run_restarted")) {
+          // A different execution owns this ID now. Neither stop it nor report it as canceled.
+          await this.store.mutate(runId, (current) => engine.noteEvent(current, "child_stop_superseded", step.id, child.id, nowIso()));
+          return false;
+        }
+      }
+      if (isTerminal(child.status)) return true;
+      try {
+        await this.cancelRun(child.id, `its parent run's fan-out step "${step.id}" stopped: ${reason}`,
+          "because its parent run's fan-out stopped", { trackCleanup: tracked });
+        return true;
+      } catch (error) {
+        console.error(`[playbooks] could not cancel child run ${child.id}:`, errorText(error));
+        if (!tracked || isTerminal(this.store.get(child.id)?.status ?? child.status)) return true;
+        pending = true;
+        return false;
+      }
+    };
     const flying = run.steps[step.id]!.fanout?.pool && engine.poolPassInFlight(run.steps[step.id]!.fanout!);
     if (flying) {
       for (const [workspaceId, list] of this.reservations) {
@@ -4286,10 +4335,12 @@ export class Runtime {
         if (rest.length !== list.length) rest.length > 0 ? this.reservations.set(workspaceId, rest) : this.reservations.delete(workspaceId);
       }
       const passRun = flying.runId ? this.store.get(flying.runId) : undefined;
-      if (passRun && !isTerminal(passRun.status)) await this.cancelRun(passRun.id, `its parent run's fan-out step "${step.id}" stopped: ${reason}`, "because its parent run's fan-out stopped").catch((error: unknown) => console.error(`[playbooks] could not cancel refill run ${passRun.id}:`, errorText(error)));
-      await this.store.mutate(runId, (current) => engine.endPass(current, step.id, "canceled", reason, nowIso()));
+      if (await stopChild(passRun)) await this.store.mutate(runId, (current) => engine.endPass(current, step.id, "canceled", reason, nowIso()));
     }
-    if (!step.fanout.cancelChildren) return;
+    if (!step.fanout.cancelChildren) {
+      if (pending) throw new Error("Refill cancellation pending recovery");
+      return;
+    }
     const children = run.steps[step.id]!.fanout?.children.filter((child) => !engine.isChildDone(child)) ?? [];
     const outcomes = new Map<string, "canceled" | "not_started">();
     for (const child of children) {
@@ -4302,7 +4353,7 @@ export class Runtime {
         if (rest.length !== list.length) rest.length > 0 ? this.reservations.set(workspaceId, rest) : this.reservations.delete(workspaceId);
       }
       const childRun = this.store.get(child.runId);
-      if (childRun && !isTerminal(childRun.status)) await this.cancelRun(child.runId, `its parent run's fan-out step "${step.id}" stopped: ${reason}`, "because its parent run's fan-out stopped").catch((error: unknown) => console.error(`[playbooks] could not cancel child run ${child.runId}:`, errorText(error)));
+      if (!(await stopChild(childRun))) continue;
       outcomes.set(child.key, childRun || child.status === "running" ? "canceled" : "not_started");
     }
     await this.store.mutate(runId, (current) => {
@@ -4313,8 +4364,9 @@ export class Runtime {
         target.error = reason;
         target.endedAt = nowIso();
       }
-      engine.noteEvent(current, "fanout_canceled", step.id, `${outcomes.size} child run(s) stopped: ${reason}`, nowIso());
+      if (outcomes.size) engine.noteEvent(current, "fanout_canceled", step.id, `${outcomes.size} child run(s) stopped: ${reason}`, nowIso());
     });
+    if (pending) throw new Error("Child cancellation pending recovery");
   }
 
   // ---------------------------------------------------------------- replaced fan-out children
@@ -4391,7 +4443,11 @@ export class Runtime {
       });
     }
     else if (reservation) reservation.parent = link;
-    if (wasActive) await this.cancelRun(input.runId, `replaced by run ${input.newRunId}${input.reason ? `: ${input.reason}` : ""}`, input.cancelBy).catch((error: unknown) => console.error(`[playbooks] could not cancel replaced child run ${input.runId}:`, errorText(error)));
+    // The old main run may have ended while its replacement was linked. Never stop its after-tasks.
+    const latest = this.store.get(input.runId);
+    if (wasActive && latest && !isTerminal(latest.status) && !latest.history.some((entry) => entry.seq > old.seq && entry.type === "run_restarted")) {
+      await this.cancelRun(input.runId, `replaced by run ${input.newRunId}${input.reason ? `: ${input.reason}` : ""}`, input.cancelBy).catch((error: unknown) => console.error(`[playbooks] could not cancel replaced child run ${input.runId}:`, errorText(error)));
+    }
     await this.bus.emit("fanout.child_replaced", { runId: target.parent.id, stepId: target.stepId, key: link.key, replacedRunId: input.runId, newRunId: input.newRunId, reason: input.reason, restarts: result.restarts }, { runId: target.parent.id, source: "fanout" }).catch((error: unknown) => console.error("[playbooks] could not emit fanout.child_replaced:", errorText(error)));
     return report(true);
   }
@@ -5637,7 +5693,7 @@ export class Runtime {
     if (step.kind === "fanout") throw new UserError(`step "${stepId}" is a fan-out step: the plugin starts the runs of "${step.fanout!.playbook}" itself and wakes you when they have all ended`);
     if (step.kind === "handoff") throw new UserError(`step "${stepId}" is a hand-off step: the plugin hands its job to "${step.handoff}" and wakes you with the result`);
     if (step.kind !== "agent" || !step.role) throw new UserError(`step "${stepId}" is a gate; call request_gate`);
-    if (run.steps[stepId]!.status !== "ready") {
+    if (run.steps[stepId]!.status !== "ready" || !isStepLive(run, stepId)) {
       throw new UserError(`step "${stepId}" is ${run.steps[stepId]!.status}, not ready (ready now: ${engine.readySteps(run).join(", ") || "none"})`);
     }
     // The plugin's own start and the manager's can meet: only one creates the agent.
@@ -5742,6 +5798,11 @@ export class Runtime {
       }
     }
     const reused = resumeRef !== null && fallbackReason === null;
+    // Configuration, the workspace probe or a checkout snapshot can outlive an after-task.
+    const live = this.store.get(run.id);
+    if (!live || !isStepLive(live, stepId) || live.steps[stepId]?.status !== "ready") {
+      throw new UserError(`step "${stepId}" is no longer waiting to start`);
+    }
     let agent = reused ? resumeRef : await createAgent();
     let started: ReturnType<typeof engine.startAttempt>;
     const why = fallback ? "pace_fallback" : chosen ? "model" : "chain";
@@ -6404,14 +6465,49 @@ export class Runtime {
     throw new UserError(`unknown run "${runId}"`);
   }
 
+  private async finishCancellation(runId: string): Promise<void> {
+    await this.store.mutate(runId, (run) => { delete run.cancellationCleanup; }, { requirePersistence: true });
+  }
+
   /** `by` (e.g. "from the panel") tells the manager who canceled; null when the manager did it or is gone. */
-  async cancelRun(runId: string, reason: string, by: string | null): Promise<Run> {
-    const { effects, canceled } = await this.store.mutate(runId, (current) => ({
-      effects: engine.cancelRun(current, reason, nowIso()),
-      canceled: current,
-    }));
+  async cancelRun(runId: string, reason: string, by: string | null, options?: { expectedSeq?: number; skipAutomaticRetroBy?: string; trackCleanup?: boolean }): Promise<Run> {
+    // Two callers targeting the main run must never turn into a second cancel of its after-tasks.
+    const target = this.runToCancel(runId);
+    const ended = isTerminal(target.status);
+    const { expectedSeq, skipAutomaticRetroBy } = options ?? {};
+    if (skipAutomaticRetroBy !== undefined && expectedSeq === undefined) throw new UserError("Skipping retro requires expectedSeq.");
+    const skip = skipAutomaticRetroBy === undefined ? undefined : { actor: skipAutomaticRetroBy, expectedSeq: expectedSeq! };
+    // Cascaded stops inherit durable cleanup only. Their own after-task policy still applies.
+    const tracked = !!skip || options?.trackCleanup === true;
+    const { effects, canceled } = await this.store.mutate(runId, (current) => {
+      if (ended !== isTerminal(current.status) || (expectedSeq !== undefined && expectedSeq !== current.seq) ||
+          current.history.some((entry) => entry.seq > target.seq && entry.type === "run_restarted")) {
+        throw new UserError("Cancellation target changed. Check get_run.");
+      }
+      if (current.cancellationCleanup) throw new UserError("Cancellation cleanup is still in progress.");
+      if (skip && current.playbook.after.some((task) => task.id === "retro" && task.steps.some((id) => this.startingSteps.has(`${runId}/${id}`)))) {
+        throw new UserError("A retrospective step is still starting. Check get_run.");
+      }
+      const effects = engine.cancelRun(current, reason, nowIso(), skip);
+      if (tracked) {
+        const childSeq: Record<string, number> = {};
+        for (const state of Object.values(current.steps)) {
+          if (!state.fanout || !effects.cancelAgents.includes(state.attempts.at(-1)?.agentId ?? "")) continue;
+          const refill = engine.poolPassInFlight(state.fanout)?.runId;
+          for (const id of [refill, ...state.fanout.children.map((child) => child.runId)]) {
+            if (id) childSeq[id] = this.store.get(id)?.seq ?? 0;
+          }
+        }
+        current.cancellationCleanup = { cancelAgents: effects.cancelAgents, archiveAgents: effects.archiveAgents, childSeq };
+      }
+      return { effects, canceled: current };
+    }, { requirePersistence: tracked });
     // Cancellation is committed. A failed cleanup or notification must not turn it into a tool error.
-    await this.applyEffects(runId, effects).catch((error: unknown) => console.error(`[playbooks] cancellation cleanup of ${runId} failed:`, errorText(error)));
+    let cleaned = true;
+    await this.applyEffects(runId, effects, tracked ? "commit" : undefined).catch((error: unknown) => {
+      cleaned = false;
+      console.error(`[playbooks] cancellation cleanup of ${runId} failed:`, errorText(error));
+    });
     await this.admitQueued(runId).catch((error: unknown) => console.error(`[playbooks] admission after cancellation of ${runId} failed:`, errorText(error)));
     const run = this.store.get(runId) ?? canceled;
     if (by && !isPipeline(run) && run.managerAgentId) {
@@ -6428,7 +6524,11 @@ export class Runtime {
         console.error(`[playbooks] could not notify the manager of canceled run ${runId}:`, errorText(error));
       }
     }
-    return this.store.get(runId) ?? run;
+    if (tracked && cleaned) await this.finishCancellation(runId).catch((error: unknown) =>
+      console.error(`[playbooks] could not clear cancellation cleanup for ${runId}:`, errorText(error)));
+    // A restart after cleanup belongs to a different operation.
+    const result = this.store.get(runId);
+    return skip && result?.status !== "canceled" ? run : result ?? run;
   }
 
   /** Whether the parent run of a child is exempt from burn rate limiting: the child is too. */
@@ -6862,7 +6962,11 @@ export class Runtime {
     const replacement = managerGone ? await this.createReplacementManager(homeId, run.playbook) : null;
     // A pending after-task (held, not started) is canceled by the restart: its quota reservation goes with it, the run's own check makes a new one.
     if (runningAfterTasks(run).length > 0) this.reservedQuota.delete(`run:${runId}`);
-    const effects = await this.store.mutate(runId, (current) => {
+    // Serialize with delivery. Discard only undelivered stop notices for the superseded run.
+    const effects = await this.managerOperation(runId, () => this.store.mutate(runId, (current) => {
+      current.inbox = current.inbox.filter((line) =>
+        !line.startsWith(`[playbooks] ${runId} · The run was canceled `) &&
+        !line.startsWith(`[playbooks] ${runId} · The after-tasks were canceled `));
       const fx = engine.restartRun(current, stepId, { comment, by, now: nowIso(), model: model ?? null });
       if (worktree) current.worktree = worktree;
       if (move) {
@@ -6875,7 +6979,7 @@ export class Runtime {
         current.managerWatch.sessionReloadAt = null;
       }
       return fx;
-    });
+    }));
     // A restarted run under a burn rate limit is held at once (visible as held, in the queue by priority), not when its first step tries to start.
     await this.rateCheck(this.store.get(runId)!).catch((error: unknown) => console.error(`[playbooks] could not check the rate limits of restarted run ${runId}:`, errorText(error)));
     await this.admitQueued(runId);

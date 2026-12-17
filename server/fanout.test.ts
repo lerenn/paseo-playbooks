@@ -545,6 +545,71 @@ describe("replaced fan-out children", () => {
   const restart = (ctx: Ctx, n: number, item: string) => ctx.runtime.startPlaybook({ id: `mgr${n}`, workspaceId: `wt${n}`, cwd: ctx.dir }, "child", { item, base: "fixed" });
   const item = (ctx: Ctx, runId: string, key: string) => stepOf(ctx, runId).fanout!.children.find((child) => child.key === key)!;
 
+  const after = `
+after:
+  - id: retro
+    playbook: { name: retro }
+    auto: { on_canceled: true }
+  - id: notify
+    gate: { question: Notify? }
+    auto: { on_canceled: true }
+`;
+  const retro = "steps:\n  - id: reflect\n    gate: { question: Reflect? }\n";
+
+  it.each([false, true])("recovers a failed child stop only for the original execution (restarted=%s)", async (restarted) => {
+    const ctx = await setup({ "parent.yaml": parent(SPAWN) + after, "child.yaml": CHILD, "retro.yaml": retro });
+    const run = await startParent(ctx);
+    await until(() => ctx.created.length === 2);
+    const child = await createChild(ctx, 1, "a");
+    await until(() => item(ctx, run.id, "a").status === "running");
+    const stop = ctx.runtime.cancelRun.bind(ctx.runtime);
+    const spy = vi.spyOn(ctx.runtime, "cancelRun").mockImplementation(async (...args) => {
+      if (args[0] === child.id) throw new Error("simulated failed child commit");
+      return stop(...args);
+    });
+    await stop(run.id, "stop", null, { expectedSeq: ctx.store.get(run.id)!.seq, skipAutomaticRetroBy: "agent mgr0" });
+    spy.mockRestore();
+    expect(item(ctx, run.id, "a").status).toBe("running");
+    expect(ctx.store.get(run.id)!.cancellationCleanup!.childSeq[child.id]).toBeDefined();
+    if (restarted) {
+      await ctx.runtime.cancelRun(child.id, "operator", null);
+      await ctx.runtime.restartRun(child.id, "work", null, "operator");
+    }
+    await ctx.runtime.dispose();
+    const reloaded = new RunStore(ctx.store.dir);
+    await reloaded.init();
+    const runtime = new Runtime(reloaded, { autoStartAgents: false });
+    runtimes.push(runtime);
+    await runtime.attach(ctx.paseo as never);
+    expect(reloaded.get(child.id)!.status).toBe(restarted ? "running" : "canceled");
+    expect(reloaded.get(run.id)!.history.some((entry) => entry.type === "child_stop_superseded")).toBe(restarted);
+    expect(reloaded.get(run.id)!.cancellationCleanup).toBeUndefined();
+    expect(reloaded.get(run.id)!.after.retro!.startedAt).toBeNull();
+  });
+
+  it("does not retarget a delayed replacement to the old child's remaining after-tasks", async () => {
+    const ctx = await setup({ "parent.yaml": parent(SPAWN), "child.yaml": CHILD + after, "retro.yaml": retro });
+    const run = await startParent(ctx);
+    await until(() => ctx.created.length === 2);
+    const a = await createChild(ctx, 1, "a");
+    await until(() => item(ctx, run.id, "a").status === "running");
+    const next = await restart(ctx, 9, "a");
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const barrier = ctx.store.mutate(next.id, () => held);
+    const replacing = ctx.runtime.replaceChild({ runId: a.id, newRunId: next.id, reason: null, by: null, cancelBy: null });
+    try {
+      await until(() => item(ctx, run.id, "a").runId === next.id);
+      await ctx.runtime.cancelRun(a.id, "stop", null, { expectedSeq: ctx.store.get(a.id)!.seq, skipAutomaticRetroBy: "panel" });
+    } finally {
+      release();
+      await barrier;
+    }
+    expect((await replacing).changed).toBe(true);
+    expect(ctx.store.get(a.id)!.after.notify!.status).toBe("running");
+    expect(ctx.store.get(a.id)!.after.retro!.startedAt).toBeNull();
+  });
+
   it("keeps the item running under the replacement of a canceled child, and joins only when the last of the chain ends", async () => {
     const { ctx, run, a, b } = await started();
     await ctx.runtime.cancelRun(a.id, "Restarting on the fixed playbook", `by agent mgr1`);

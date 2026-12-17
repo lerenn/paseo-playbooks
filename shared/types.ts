@@ -1387,6 +1387,13 @@ export const RunSchema = z.object({
   /** Cumulative times each goto edge fired; `loops` is reset when an outer goto re-enters the block holding the edge. */
   loopTotals: z.record(z.string(), z.number().int()).default({}),
   gates: z.array(GateSchema),
+  /** A guarded cancellation committed before cleanup. Reconcile this even on inactive runs. */
+  cancellationCleanup: z.object({
+    cancelAgents: z.array(z.string()),
+    archiveAgents: z.array(z.string()),
+    /** History positions at cancellation. A later restart supersedes that child's stop. */
+    childSeq: z.record(z.string(), z.number().int()),
+  }).optional(),
   /** State of each after-task, by id. Runs created before after-tasks have none. */
   after: z.record(z.string(), RunAfterTaskSchema).default({}),
   inbox: z.array(z.string()),
@@ -1732,6 +1739,7 @@ export function restartBlocker(run: Run, stepId: string): string | null {
   const step = run.playbook.steps.find((candidate) => candidate.id === stepId);
   if (!step) return `unknown step "${stepId}"`;
   if (!isTerminal(run.status)) return `run ${run.id} is ${run.status}; only a finished run can be restarted`;
+  if (run.cancellationCleanup) return `run ${run.id} is finishing cancellation cleanup`;
   if (startedAfterTasks(run).length > 0) return `run ${run.id} is wrapping up (after-tasks running); wait or cancel them first`;
   if (step.afterTask) return `"${stepId}" belongs to the after-task "${step.afterTask}"; restart from a step of the main graph`;
   const missing = step.needs.filter((need) => !isStepDone(run.steps[need]?.status ?? "pending"));

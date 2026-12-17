@@ -1073,7 +1073,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
           if (run.managerAgentId === agent.id) await runtime.clearInbox(run.id, agent.id);
           const slow = new SlowIndex(runtime.allRuns()).of(run);
           const summary = view === "full" ? runFull(run, steps, slow) : runCompact(run, steps, slow);
-          const data = { ...summary, ...runtime.pipelineState(run), workspaceId: run.workspaceId, projectId: run.projectId,
+          const data = { ...summary, seq: run.seq, ...(run.cancellationCleanup ? { cancellationCleanupPending: true } : {}), ...runtime.pipelineState(run), workspaceId: run.workspaceId, projectId: run.projectId,
             ...(run.managerAgentId === agent.id && run.inbox.length ? { pendingMessages: run.inbox } : {}),
             ...(run.jobs.length ? {
             jobs: await Promise.all(jobStatus(run, view === "full").map(async (item, index) => {
@@ -1234,14 +1234,23 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "cancel_run",
       description:
-        "Cancel a playbook run and stop its running step agents; its manager is told. On a run that has ended, cancels its running after-tasks (its status stays). Without runId: the run you manage, else the active run of your workspace (see list_runs).",
-      input: z.object({ runId: IdArg.optional(), reason: z.string().describe("Why, shown on the run") }),
-      execute: ({ runId, reason }, { agent }) =>
+        "Cancel a playbook run and stop its running step agents; its manager is told. On a run that has ended, cancels its running after-tasks (its status stays). Without runId: the run you manage, else the active run of your workspace (see list_runs). To skip only the pending automatic retro playbook, pass skipAutomaticRetro: true, explicit runId and expectedSeq from get_run. Never retry a refusal without checking the run.",
+      input: z.strictObject({
+        runId: IdArg.optional(),
+        reason: z.string().describe("Why, shown on the run"),
+        skipAutomaticRetro: z.boolean().optional(),
+        expectedSeq: z.number().int().nonnegative().optional(),
+      }),
+      execute: ({ runId, reason, skipAutomaticRetro, expectedSeq }, { agent }) =>
         guard(async () => {
+          if (skipAutomaticRetro && (!runId || expectedSeq === undefined)) throw new UserError("Skipping retro requires runId and expectedSeq from get_run.");
+          if (!skipAutomaticRetro && expectedSeq !== undefined) throw new UserError("expectedSeq requires skipAutomaticRetro: true.");
           const target = runId ? runtime.runToCancel(runId) : defaultRunToCancel(runtime.allRuns(), agent.id, agent.workspaceId);
           if (!target) throw new UserError(`unknown run "${runId}"`);
           const isManager = target.managerAgentId === agent.id;
-          const run = await runtime.cancelRun(target.id, reason, isManager ? null : `by agent ${agent.id}`);
+          const skip = skipAutomaticRetro ? { skipAutomaticRetroBy: `agent ${agent.id}`, expectedSeq: expectedSeq! } : undefined;
+          const run = await runtime.cancelRun(target.id, reason, isManager ? null : `by agent ${agent.id}`, skip);
+          if (skip) return ok(`Run ${run.id} canceled. Automatic retro skipped.`, { ...(isManager ? runChange(run) : runListing(run)), skippedAutomaticRetro: true, cancellationCleanupPending: !!run.cancellationCleanup });
           return ok(
             isTerminal(run.status) && run.status !== "canceled" ? `After-tasks of run ${run.id} canceled; the run stays ${run.status}.` : `Run ${run.id} canceled.`,
             isManager ? runChange(run) : runListing(run),

@@ -10,6 +10,7 @@ import { parse as parseYaml, stringify as toYaml } from "yaml";
 import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, Transition, VarValue, When } from "../shared/types";
 import { isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
+import { canSkipAutomaticRetro } from "../shared/cancellation";
 import { stepPromptBindings, type StepPromptMaterial } from "./step-prompt-delta";
 
 export class EngineError extends Error {}
@@ -1756,16 +1757,33 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
   return { gate, alreadyDecided: false, effects: fx };
 }
 
+export interface SkipAutomaticRetro {
+  actor: string;
+  expectedSeq: number;
+}
+
 /**
  * Cancels the run and returns the agents to interrupt. While after-tasks run (the run has
  * ended), cancels them instead: the run's status does not change.
  */
-export function cancelRun(run: Run, reason: string, now: string): Effects {
+export function cancelRun(run: Run, reason: string, now: string, skip?: SkipAutomaticRetro): Effects {
+  if (skip) {
+    if (skip.expectedSeq !== run.seq) throw new EngineError("Run changed. Check get_run before canceling.");
+    if (!skip.actor.trim() || !reason.trim()) throw new EngineError("Skipping the retrospective requires an actor and a reason.");
+    const lastStart = run.history.findLast((event) => event.type === "run_restarted" || (event.type === "after_started" && event.detail === "retro"));
+    if (lastStart?.type === "after_started" || !canSkipAutomaticRetro(run)) throw new EngineError("Expected one pending automatic retro playbook enabled on cancellation.");
+  }
   const fx = effects();
   run.pausedAt = null;
   run.providerSafetyStop = null;
   if (!isTerminal(run.status)) {
     finish(run, "canceled", reason, now, fx);
+    if (skip) {
+      // Make retro ineligible before any other task can launch or refresh the graph.
+      const detail = `Automatic retro skipped on cancellation by ${skip.actor}: ${reason}`;
+      run.after.retro = { status: "canceled", startedAt: null, endedAt: now, detail };
+      log(run, now, "after_skipped", null, detail);
+    }
     skipAutoTasks(run, "the run was canceled", now, true);
     startAutoTasks(run, now, fx);
     return fx;
