@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { scriptAttemptId, type Run } from "../shared/types";
 import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
-import { enablePlanningOnly, validatePlanningOnly } from "./planning-only";
+import { enablePlanningOnly, guardDecider, validatePlanningOnly } from "./planning-only";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
 import { managerTools, runCompact, runFull } from "./tools";
@@ -408,5 +408,64 @@ describe("automatic planning paths", () => {
     expect(engine.readySteps(run)).toEqual([inv]);
     finish(run, inv, "fix_needed", { ...plan, existing_pr_urls: "ambiguous" });
     held(run);
+  });
+});
+
+describe("dispatch evidence", () => {
+  it("rechecks the actual decider role, live gate and registered agent before sending", async () => {
+    const run = await fixture();
+    finish(run, inv, "needs_input");
+    const gate = run.gates.at(-1)!;
+    const original = structuredClone(gate);
+    gate.decider = structuredClone(gate.decider);
+    gate.decider.role = "worker";
+    expect(() => restrict(run)).toThrow(/decider/);
+    gate.decider.role = original.decider.role;
+    restrict(run);
+    guardDecider(run, original, null);
+    gate.decider.role = "worker";
+    expect(() => engine.startGateDecider(run, gate.id, "worker", now)).toThrow(/decider/);
+    gate.decider.role = original.decider.role;
+    engine.startGateDecider(run, gate.id, "advisor", now);
+    guardDecider(run, original, "advisor");
+    expect(() => guardDecider(run, original, "other")).toThrow(/decider/);
+    engine.escalateGate(run, gate.id, "wait", now);
+    expect(() => guardDecider(run, original, "advisor")).toThrow(/decider/);
+  });
+
+  it("verifies historical attempts again before recovery or dispatch", async () => {
+    const run = await fixture();
+    finish(run, inv, "fix_needed", plan);
+    finish(run, check, "review", { adopted: "false", pr_urls: "none" });
+    finish(run, review, "revise");
+    engine.releaseDelayed(run, later);
+    restrict(run);
+    const lost = structuredClone(run);
+    lost.steps[check]!.attempts.length = 0;
+    expect(() => validatePlanningOnly(lost)).toThrow(/attempt proof/);
+    run.steps[check]!.attempts[0]!.report!.outputs.adopted = "true";
+    expect(() => validatePlanningOnly(run)).toThrow(/non-adoption/);
+    expect(() => start(run, inv)).toThrow(/non-adoption/);
+  });
+
+  it("refuses a stale send to the same agent on a subsequent attempt", async () => {
+    const run = await fixture();
+    restrict(run);
+    finish(run, inv, "fix_needed", plan);
+    finish(run, review, "revise");
+    engine.releaseDelayed(run, later);
+    const agentId = run.steps[inv]!.attempts[0]!.agentId;
+    engine.startAttempt(run, inv, { agentId, brief: "", now: later, readonlySnapshot: "clean", reportToken: "second" });
+    const { runtime } = await setup(run);
+    const api = runtime as unknown as { guardDispatch(runId: string, stepId: string, agentId: string, attempt: number): void };
+    expect(() => api.guardDispatch(run.id, inv, agentId, 1)).toThrow(/stale dispatch/);
+    expect(() => api.guardDispatch(run.id, inv, agentId, 2)).not.toThrow();
+  });
+
+  it("will not dispatch when only the activation receipt survives", async () => {
+    const run = await fixture();
+    restrict(run);
+    delete run.planningOnly;
+    expect(() => start(run, inv)).toThrow(/missing restriction/);
   });
 });

@@ -1,4 +1,4 @@
-import { enablePlanningOnly, guardPlanning } from "./planning-only";
+import { enablePlanningOnly, guardDecider, guardPlanning } from "./planning-only";
 import { workspaceExecutions, type WorkspaceExecution } from "./workspace-executions";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -685,6 +685,7 @@ export class Runtime {
   /** `run/step` whose agent is being created (the plugin's auto-start and the manager's start_step must not both create one). */
   private readonly startingSteps = new Set<string>();
   private readonly restricting = new Set<string>();
+  private readonly startingDeciders = new Set<string>();
   private readonly refreshingScripts = new Map<string, number>();
   private readonly stepPromptBaselines = new Map<string, Map<string, {
     agentId: string; attempt: number; sessionId: string | null; preamble: string; material: StepPromptMaterial;
@@ -1160,7 +1161,7 @@ export class Runtime {
           continue;
         }
         // The restart cut its turn: carry on in the same conversation rather than start over.
-        if (agent && !agent.agent.archivedAt && !attempt.report && (await this.resumeStep(run.id, stepId, attempt.agentId))) continue;
+        if (agent && !agent.agent.archivedAt && !attempt.report && (await this.resumeStep(run.id, stepId, attempt.agentId, attempt.n))) continue;
         await this.onStepTurnEnded(run.id, attempt.agentId, "lost");
       }
       // A report the restart cut between its recording and its application: applied now, or left reported for the manager.
@@ -1190,23 +1191,23 @@ export class Runtime {
     }
   }
 
-  private guardDispatch(runId: string, stepId: string, agentId: string) {
+  private guardDispatch(runId: string, stepId: string, agentId: string, attemptNo: number) {
     const run = this.store.get(runId);
     if (!run) throw new UserError("Unknown run before dispatch");
-    if (!run.planningOnly) return;
     guardPlanning(run, stepId);
+    if (!run.planningOnly) return;
     const state = run.steps[stepId];
-    if (state?.status !== "running" || state.attempts.at(-1)?.agentId !== agentId) {
+    if (state?.status !== "running" || state.attempts.at(-1)?.agentId !== agentId || state.attempts.at(-1)?.n !== attemptNo) {
       throw new UserError("Planning only: stale dispatch");
     }
   }
 
   /** Asks a step agent whose turn a daemon restart cut to carry on. Returns false if it could not be sent. */
-  private async resumeStep(runId: string, stepId: string, agentId: string): Promise<boolean> {
+  private async resumeStep(runId: string, stepId: string, agentId: string, attemptNo: number): Promise<boolean> {
     try {
       const run = this.store.get(runId);
       const attempt = run?.steps[stepId]?.attempts.at(-1);
-      this.guardDispatch(runId, stepId, agentId);
+      this.guardDispatch(runId, stepId, agentId, attemptNo);
       const message = resumeAfterRestart(stepId);
       await this.api().agents.ref(agentId).send(run && attempt?.reportToken
         ? withPreamble(`${message}\n\n${attempt.prompt}`, run) : message);
@@ -2233,13 +2234,24 @@ export class Runtime {
   }
 
   private async startDecider(runId: string, gateId: string): Promise<void> {
+    if (this.restricting.has(runId) || this.startingDeciders.has(runId)) return;
+    this.startingDeciders.add(runId);
+    try {
+      await this.dispatchDecider(runId, gateId);
+    } finally {
+      this.startingDeciders.delete(runId);
+    }
+  }
+
+  private async dispatchDecider(runId: string, gateId: string): Promise<void> {
     const run = this.store.get(runId)!;
     const gate = run.gates.find((candidate) => candidate.id === gateId)!;
-    guardPlanning(run, gate.stepId);
+    guardDecider(run, gate, null);
     const role = run.playbook.roles[gate.decider.role ?? ""];
     if (!role) throw new UserError(`role "${gate.decider.role}" is not in the run's playbook`);
     const choices = choicesOfGate(gate, engine.stepDef(run, gate.stepId));
     const config = await this.stepAgentConfig(run, { id: gate.stepId, agent: gate.decider.agent ?? role.agent }, GATE_TOOL_NAMES);
+    guardDecider(this.store.get(runId)!, gate, null);
     const agent = await this.api()
       .workspaces.ref(run.workspaceId)
       .agents.create({
@@ -2248,8 +2260,16 @@ export class Runtime {
         title: `${run.playbook.title} · ${role.title} · ${gate.id}`,
         labels: { [RUN_LABEL]: run.id, [GATE_LABEL]: gate.id },
       });
-    await this.store.mutate(runId, (current) => engine.startGateDecider(current, gateId, agent.id, nowIso()));
-    guardPlanning(this.store.get(runId)!, gate.stepId);
+    try {
+      await this.store.mutate(runId, (current) => {
+        guardDecider(current, gate, null);
+        engine.startGateDecider(current, gateId, agent.id, nowIso());
+      });
+      guardDecider(this.store.get(runId)!, gate, agent.id);
+    } catch (error) {
+      await this.archiveStepAgent(agent.id).catch(() => undefined);
+      throw error;
+    }
     await agent.send(gateDeciderPrompt(run, gate, choices));
   }
 
@@ -5677,7 +5697,7 @@ export class Runtime {
    * directions. Automatic kinds reserve their attempt in the store before effects. */
   async restrictToPlanning(managerId: string, runId: string, expectedSeq: number, expectedSha: string, reason: string): Promise<Run> {
     this.ownedRun(managerId, runId);
-    if (this.restricting.has(runId) || this.refreshingScripts.has(runId) || [...this.startingSteps].some(key => key.startsWith(runId + "/"))) {
+    if (this.restricting.has(runId) || this.startingDeciders.has(runId) || this.refreshingScripts.has(runId) || [...this.startingSteps].some(key => key.startsWith(runId + "/"))) {
       throw new UserError("Planning only: a dispatch or restriction is in progress. Inspect get_run again.");
     }
     this.restricting.add(runId);
@@ -5858,7 +5878,7 @@ export class Runtime {
     const prompt = preamble ? `${preamble}\n\n${started.prompt}` : started.prompt;
     // Keep the full prompt on the attempt. A replacement or daemon recovery has no delta baseline.
     const send = async (target: typeof agent, continuation: string | null, identity: string | null) => {
-      this.guardDispatch(run.id, stepId, target.id);
+      this.guardDispatch(run.id, stepId, target.id, attemptNo);
       await target.send(continuation ?? prompt);
       const current = this.store.get(run.id);
       const attempt = current?.steps[stepId]?.attempts.at(-1);
@@ -6776,17 +6796,20 @@ export class Runtime {
     if (!state || !attempt) throw new UserError(`step "${stepId}" has no attempt to nudge`);
     if (isAgentlessAttempt(attempt.agentId)) throw new UserError(`step "${stepId}" is a ${isScriptAttempt(attempt.agentId) ? "script" : isFanoutAttempt(attempt.agentId) ? "fan-out" : "hand-off"} step: there is no agent to nudge`);
     if (!isStepLive(run, stepId)) throw new UserError(`step "${stepId}" can no longer change: run ${run.id} is ${run.status}`);
-    if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model));
+    if (model) return this.moveStep(runId, stepId, message, await this.checkModel(model), attempt.n);
     if (state.status === "reported") {
       // The agent works again: its next turn end reports again (after a timeout, its report replaces the timeout failure).
-      await this.store.mutate(runId, (current) => engine.reopenAttempt(current, stepId, nowIso()));
+      await this.store.mutate(runId, (current) => {
+        if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attempt.n) throw new UserError("Planning only: stale nudge");
+        engine.reopenAttempt(current, stepId, nowIso());
+      });
       this.armTimeout(this.store.get(runId)!, stepId);
     } else if (state.status !== "running") {
       const ask = run.gates.find((gate) => gate.kind === "ask" && gate.stepId === stepId && gate.status === "pending");
       if (ask) throw new UserError(`step "${stepId}" asks (${ask.id}): answer it through its ask with resume, never with nudge_step`);
       throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can be nudged`);
     }
-    this.guardDispatch(runId, stepId, attempt.agentId);
+    this.guardDispatch(runId, stepId, attempt.agentId, attempt.n);
     await this.api().agents.ref(attempt.agentId).send(message, { activeTurnBehavior: "steer" });
   }
 
@@ -6795,12 +6818,13 @@ export class Runtime {
    * takes over the same attempt (no retry used), started with the attempt's prompt and the message.
    * The old agent is archived. Used when the step's provider is out of tokens and no fallback is left.
    */
-  private async moveStep(runId: string, stepId: string, message: string, model: ModelChoice): Promise<{ agentId: string; target: string }> {
+  private async moveStep(runId: string, stepId: string, message: string, model: ModelChoice, attemptNo: number): Promise<{ agentId: string; target: string }> {
     const run = this.store.get(runId)!;
     const step = engine.stepDef(run, stepId);
     if (step.kind !== "agent" || !step.role) throw new UserError(`step "${stepId}" is not an agent step: it has no model`);
     const state = run.steps[stepId]!;
     const attempt = state.attempts.at(-1)!;
+    if (run.planningOnly && attempt?.n !== attemptNo) throw new UserError("Planning only: stale model move");
     if (state.status !== "running" && state.status !== "reported") throw new UserError(`step "${stepId}" is ${state.status}; only a running or reported step can move to another model (start_step takes model too)`);
     if (attempt.report) throw new UserError(`step "${stepId}" attempt ${attempt.n} already reported ${attempt.report.outcome}: call complete_step (or nudge_step without model)`);
     const config = await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
@@ -6816,10 +6840,13 @@ export class Runtime {
       });
     const oldAgent = attempt.agentId;
     this.clearTimeout(oldAgent);
-    await this.store.mutate(runId, (current) => engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() }));
+    await this.store.mutate(runId, (current) => {
+      if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attempt.n) throw new UserError("Planning only: stale model move");
+      engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() });
+    });
     const handover = `A previous agent of this attempt (agent ${oldAgent}, on ${attempt.target || "another model"}) stopped before reporting; you take over on ${config.provider}. Check what it already did (git log, git status, the PRs) before redoing work. Its conversation can be read with read_agent_conversation.`;
     const prompt = [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : ""].filter(Boolean).join("\n\n");
-    this.guardDispatch(runId, stepId, agent.id);
+    this.guardDispatch(runId, stepId, agent.id, attempt.n);
     await agent.send(withPreamble(prompt, this.store.get(runId)!));
     this.armTimeout(this.store.get(runId)!, stepId);
     if (oldAgent !== agent.id) await this.archiveStepAgent(oldAgent);
@@ -7495,9 +7522,9 @@ export class Runtime {
       const reason = turnEnd === "failed" && page ? failureText(page.entries as never) : turnEnd === "completed" ? lastMessage : null;
       outOfTokens = turnEnd === "failed" ? isQuotaError(reason) : isQuotaMessage(reason);
       if (outOfTokens && !isPaused(run)) {
-        if (await this.failOverStep(runId, found.stepId, agentId, reason ?? "", { canWait })) return;
+        if (await this.failOverStep(runId, found.stepId, agentId, reason ?? "", { canWait, attemptNo: found.attempt.n })) return;
       }
-      if (turnEnd === "completed" && !outOfTokens && !found.attempt.reminded && !isPaused(run) && (await this.remindToReport(runId, found.stepId, agentId))) return;
+      if (turnEnd === "completed" && !outOfTokens && !found.attempt.reminded && !isPaused(run) && (await this.remindToReport(runId, found.stepId, agentId, found.attempt.n))) return;
     }
     const violation = await this.checkoutViolation(run, found.attempt);
     const ended = await this.store.mutate(runId, (current) => {
@@ -7541,13 +7568,13 @@ export class Runtime {
    * on the next target of its chain, with the same prompt and without using a retry. False if no
    * target is left or the new agent could not start (the failure then goes to the manager).
    */
-  private async failOverStep(runId: string, stepId: string, agentId: string, reason: string, options: { canWait?: boolean; resuming?: boolean } = {}): Promise<boolean> {
+  private async failOverStep(runId: string, stepId: string, agentId: string, reason: string, options: { canWait?: boolean; resuming?: boolean; attemptNo: number }): Promise<boolean> {
     const run = this.store.get(runId);
     const attempt = run?.steps[stepId]?.attempts.at(-1);
     if (!run || !attempt || attempt.agentId !== agentId || !attempt.target || isAgentlessAttempt(agentId)) return false;
     const step = engine.stepDef(run, stepId);
     if (step.kind !== "agent" || !step.role) return false;
-    this.guardDispatch(runId, stepId, agentId);
+    this.guardDispatch(runId, stepId, agentId, options.attemptNo);
     const exhausted = attempt.target;
     const probe = structuredClone(run);
     if (!options.resuming) engine.markTarget(probe, exhausted, nowIso());
@@ -7606,7 +7633,7 @@ export class Runtime {
     }
     const role = run.playbook.roles[step.role]!;
     let agent;
-    this.guardDispatch(runId, stepId, agentId);
+    this.guardDispatch(runId, stepId, agentId, attempt.n);
     try {
       agent = await this.api()
         .workspaces.ref(run.workspaceId)
@@ -7622,10 +7649,11 @@ export class Runtime {
       return false;
     }
     this.clearTimeout(agentId);
-    await this.store.mutate(runId, (current) =>
-      engine.failOverAttempt(current, stepId, { target: exhausted, agentId: agent.id, newTarget: config.provider ?? "", now: nowIso(), reason, resumed: options.resuming === true }),
-    );
-    this.guardDispatch(runId, stepId, agent.id);
+    await this.store.mutate(runId, (current) => {
+      if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attempt.n) throw new UserError("Planning only: stale failover");
+      engine.failOverAttempt(current, stepId, { target: exhausted, agentId: agent.id, newTarget: config.provider ?? "", now: nowIso(), reason, resumed: options.resuming === true });
+    });
+    this.guardDispatch(runId, stepId, agent.id, attempt.n);
     await agent.send(withPreamble(attempt.prompt, this.store.get(runId)!)).catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error)));
     this.armTimeout(this.store.get(runId)!, stepId);
     await this.archiveStepAgent(agentId);
@@ -7643,25 +7671,26 @@ export class Runtime {
     if (!attempt?.waiting) return;
     this.clearTimeout(attempt.agentId);
     const due = Date.parse(attempt.waiting.until) - Date.now();
-    const timer = setTimeout(() => void this.onWaitEnded(run.id, stepId, attempt.agentId), Math.max(0, due));
+    const timer = setTimeout(() => void this.onWaitEnded(run.id, stepId, attempt.agentId, attempt.n), Math.max(0, due));
     (timer as unknown as { unref?: () => void }).unref?.();
     this.timers.set(attempt.agentId, timer);
   }
 
   /** The wait is over: restart the attempt on the first provider that is back, wait again if none is, or fail once `max_wait` is spent. */
-  private async onWaitEnded(runId: string, stepId: string, agentId: string): Promise<void> {
+  private async onWaitEnded(runId: string, stepId: string, agentId: string, attemptNo: number): Promise<void> {
     this.timers.delete(agentId);
     const run = this.store.get(runId);
     const attempt = run?.steps[stepId]?.attempts.at(-1);
     if (!run || attempt?.agentId !== agentId || !attempt.waiting || run.steps[stepId]!.status !== "running") return;
+    if (run.planningOnly && attempt.n !== attemptNo) return;
     // A paused run starts nothing: look again in a minute.
     if (isPaused(run)) {
-      const timer = setTimeout(() => void this.onWaitEnded(runId, stepId, agentId), 60_000);
+      const timer = setTimeout(() => void this.onWaitEnded(runId, stepId, agentId, attempt.n), 60_000);
       (timer as unknown as { unref?: () => void }).unref?.();
       this.timers.set(agentId, timer);
       return;
     }
-    if (await this.failOverStep(runId, stepId, agentId, "tokens still out", { resuming: true })) return;
+    if (await this.failOverStep(runId, stepId, agentId, "tokens still out", { resuming: true, attemptNo: attempt.n })) return;
     // No wait left (max_wait spent, or the new agent could not start): the failure goes to the manager.
     await this.store.mutate(runId, (current) => {
       const last = engine.currentAttempt(current, stepId);
@@ -7676,11 +7705,13 @@ export class Runtime {
    * plugin reload during a long turn makes report_step_result "not found" until the agent's next
    * prompt reopens the session; this prompt is that reopening. Returns false if it could not be sent.
    */
-  private async remindToReport(runId: string, stepId: string, agentId: string): Promise<boolean> {
+  private async remindToReport(runId: string, stepId: string, agentId: string, attemptNo: number): Promise<boolean> {
     await this.store.mutate(runId, (current) => {
+      if (current.planningOnly && current.steps[stepId]?.attempts.at(-1)?.n !== attemptNo) return;
       current.steps[stepId]!.attempts.at(-1)!.reminded = true;
     });
     try {
+      this.guardDispatch(runId, stepId, agentId, attemptNo);
       await this.api().agents.ref(agentId).send(reportReminder(stepId));
     } catch (error) {
       console.error(`[playbooks] could not remind step "${stepId}" of ${runId} to report:`, errorText(error));
@@ -8051,6 +8082,7 @@ export class Runtime {
     });
     if (!marked) return;
     try {
+      this.guardDispatch(runId, stepId, agentId, attempt.n);
       await this.api().agents.ref(agentId).send(silenceReminder(stepId, silentMin, leftMin), { activeTurnBehavior: "steer" });
     } catch (error) {
       console.error(`[playbooks] could not remind silent step "${stepId}" of ${runId}:`, errorText(error));

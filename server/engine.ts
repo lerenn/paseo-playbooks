@@ -3,7 +3,7 @@
  * applies the returned effects (cancel agents, wake the manager).
  */
 import { descendantsOf } from "../shared/graph";
-import { guardPlanning, holdPlan, mayPlan, reviewable } from "./planning-only";
+import { guardDecider, guardPlanning, holdPlan, mayPlan, reviewable } from "./planning-only";
 import { record } from "./event-core";
 import { blockEntrySteps, blockStepIds, holdsBlock, innermostBlock } from "../shared/slots";
 import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
@@ -1686,6 +1686,7 @@ export function returnGate(run: Run, ref: string, by: string, note: string | nul
 export function startGateDecider(run: Run, gateId: string, agentId: string, now: string): void {
   const gate = run.gates.find((candidate) => candidate.id === gateId);
   if (!gate) return;
+  guardDecider(run, gate, null);
   gate.deciderAgentId = agentId;
   log(run, now, "gate_decider_started", gate.stepId, `${gate.id}: ${deciderText(gate.decider)}, agent ${agentId}`);
 }
