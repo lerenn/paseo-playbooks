@@ -1,0 +1,12 @@
+title: Review README findings
+hidden: true
+description: Ask for a decision only when the document review reports a blocking issue.
+steps:
+  - id: check
+    playbook: { name: review-document }
+    inputs: { document: README.md }
+    on: { needs_revision: complete }
+  - id: confirm
+    needs: [check]
+    when: { steps.check.outcome: needs_revision }
+    gate: { question: Schedule a revision of README.md? }

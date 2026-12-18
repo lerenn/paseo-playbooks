@@ -56,6 +56,27 @@ steps: [{ id: draft, role: { name: implementer } }]
     expect(entries.find(({ id }) => id === "bad")?.errors.join(" ")).toContain("inputs.typo");
   });
 
+  it("only accepts claims on declared required string keys", async () => {
+    const template = (field: string, group = "delivery") => `inputs:
+  ticket: { type: string, required: true }
+  optional: { type: string, default: "" }
+  flags: { type: list, required: true }
+start:
+  claim: { group: "${group}", input: ${field} }
+  after: [{ check: { name: verify } }]
+steps: [{ id: draft, role: { name: implementer } }]
+`;
+    const dir = await workspace({
+      "good.yaml": template("ticket"), "missing.yaml": template("missing"),
+      "optional.yaml": template("optional"), "type.yaml": template("flags"),
+      "group.yaml": template("ticket", ""),
+    });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(e => e.id === "good")?.playbook?.startClaim).toEqual({ group: "delivery", input: "ticket" });
+    for (const id of ["missing", "optional", "type", "group"])
+      expect(entries.find(e => e.id === id)?.errors.join()).toContain("claim");
+  });
+
   it.each([
     ["", true],
     [", reentry: { reuse_agent: true }", true],
@@ -1095,5 +1116,31 @@ after:
     await workspace({ "solo.yaml": "steps:\n  - { id: a, role: { name: reviewer } }\n" }, false, ".paseo/playbooks", dir);
     const [entry] = (await loadPlaybooks(dir)).entries;
     expect(entry!.errors.join("\n")).toMatch(/\.paseo\/playbooks\/roles\/reviewer\/role\.yaml: file not found/);
+  });
+});
+
+describe("fanout admission", () => {
+  it.each([
+    ["admission: { limit_input: slots, keys_input: keys, manual: false }", true],
+    ["admission: { limit_input: typo }", false],
+    ["admission: { limit_input: slots, keys_input: typo }", false],
+    ["admission: { limit_input: slots, manual: 'false' }", false],
+    ["admission: { limit_input: slots, extra: yes }", false],
+    ["admission: true", false], ["limit_input: slots", false], ["initial: true", false],
+  ])("checks %s", async (option, valid) => {
+    const dir = await workspace({
+      "child.yaml": "steps: [{ id: change, role: { name: implementer } }]",
+      "batch.yaml": `steps:
+  - id: batch
+    inputs: { keys: '["a"]', slots: "1" }
+    fanout:
+      playbook: child
+      items: "{{ inputs.keys }}"
+      ${option}
+`,
+    });
+    const batch = (await loadPlaybooks(dir)).entries.find(e => e.id === "batch")!;
+    expect(Boolean(batch.playbook), batch.errors.join()).toBe(valid);
+    if (valid) expect(batch.playbook!.steps[0]?.fanout?.admission).toEqual({ limitInput: "slots", keysInput: "keys", manual: false });
   });
 });

@@ -557,6 +557,11 @@ it. It does not apply to a playbook step. Prompts read the same count as `{{ loo
 must come before it through `needs`). A test is a value, a list (any of), or `{ empty: true }` / `{ empty: false }`
 (output unset or empty / set); all tests of a `when` must hold.
 
+A nested playbook also exposes its result. For example, use `when: { steps.merge.outcome: [head_changed, main_ci_failed] }`
+and `inputs: { reason: "{{ steps.merge.outcome }}" }` after `needs: [merge]`. Route the child’s alternate outcomes with
+`on` using `complete` to let the caller continue. Normal completion returns the first declared outcome. A skipped
+block has no result. Re-entering the block clears the previous result.
+
 #### Branches: if / else-if / else
 
 A `branch` step lists cases in order. The plugin takes the first case whose `if` holds (the last has no `if`: the
@@ -649,6 +654,9 @@ workspace** with the parent manager by default, keeps at most `max_active` going
 - A child run is never started twice for one key: the plugin records each child (key, run id) in the step before creating
   it. After a daemon restart it follows the recorded children; a child whose creation was cut by the restart is
   `not_started`.
+- To enforce a smaller limit supplied at launch, use `admission: { limit_input: slots, keys_input: keys, manual: false }` under `fanout`. Declare the referenced step inputs. The positive integer slot count cannot exceed `max_active` and includes pending, starting and running children. A list that exceeds the available slots fails as a unit. The optional keys input is a JSON list of 1–200 unique nonempty string keys, each at most 100 characters with no surrounding whitespace. It restricts every admission path. Refills end when all keys have been admitted. With `after: ended`, a child that could not start also frees a slot for scoped work. Child failure still counts in the join.
+- `manual` defaults to true. Disable it for checked batches to prevent the panel or a manager from adding unchecked work. Bounded batches use `restart_run` on the original child to preserve its inputs. Wait for a free slot and any running refill to finish before restarting.
+- Set `initial: true` in `fanout.pool.refill` to run a first pass on an empty starting list. That pass counts against `max_refills` and can report blocked items through the existing idle output. Use a fresh check of external prerequisites on every pass.
 - `max_active` counts children being started or running. A child playbook's `concurrency` is respected: a child waits for a
   free slot. Duplicate-run refusal applies (a child with the same inputs as an active run is `not_started`).
 - **Outcomes**: `all_completed` (continues), `some_failed` (any child failed, was canceled or not started; fails the run
@@ -783,6 +791,17 @@ a neutral value such as `none`), or mark it `required: true`. There is no `defau
 - Relation to loops: `on: { more: { goto: … } }` after a batch fan-out still works unchanged. A pool replaces "wait for the
   whole batch, then loop back" for these playbooks: the refill steps live in the pass playbook and run while children run.
 
+### Monitor a batch
+
+Call `get_run` with `{"runId":"run_abcdef","view":"batch","watch":true}` as soon as the launch returns a run ID.
+A pending launch returns its status and subscription ID with an empty page. Reconcile on `launch.changed`
+or `batch.changed` and check for a subscription ID before relying on notifications.
+One reusable idle subscription covers current and future descendants, including pipeline batches.
+Read pending gates, child states, job receipts and follow-ups. For more than 40 items pass `nextOffset` as
+`offset` until it is null. Use `list_events` with `treeRunId` and `since` set to the first page’s `lastSeq` to
+inspect changes. Refresh the snapshot after notifications or gaps. Use `unsubscribe_events` with the returned
+subscription ID when done. A detached job belongs to its destination pipeline, which has its own watch.
+
 ### Singleton playbooks and hand-off steps
 
 A **singleton playbook** is a pipeline that takes work (**jobs**) from other runs: one
@@ -864,8 +883,8 @@ steps:
   (an open job is left alone, `changed: false`); refused for a job that finished with the first outcome or passed every stage, a withdrawn
   job and an ended pipeline. Events: `job.reopened`, then `job.queued` (`via: reopened`).
 - **Hand-off pending (detached jobs that ended):** a handed-off job that a batch settles with an outcome
-  other than the first (`ejected`, `no_deploy`...) is told to nobody: only the batch's manager can start what follows (the
-  playbook's instructions say what, e.g. a rework run). Each such job needs a **follow-up recorded**: `start_playbook` with
+  other than the first (`ejected`, `no_deploy`...) needs a follow-up. The batch manager confirms ownership and
+  gives the job ID to the assigned owner. Only that owner starts corrective work. Each such job needs a **follow-up recorded**: `start_playbook` with
   `forJob: "<jobId>"` (works whether the run starts in a new workspace or, isolated, in yours) records the run it starts; `record_followup { runId, jobId,
   followUpRunId?, note? }` (any agent; `runId` is the pipeline or a batch) records a run started otherwise, or, without
   `followUpRunId`, "none needed" with a `note`. Until then the plugin keeps the batch's manager open (a next batch of the
@@ -956,16 +975,16 @@ pipeline has taken the job the step is done and the run simply goes on (typicall
 ```yaml
   - id: release
     needs: [approve]
-    handoff: { name: release_trains }
+    handoff: { name: release_trains, receipt: true }
     inputs: { pr_url: ~ }             # the singleton's inputs
     timeout: 5m                       # only to hand the job over (or none)
 ```
 
-- A hand-off has **no output** and no `on`: the run does not wait for the other playbook and
-  receives nothing back. `outputs`, `on` and the old `handoff.wait` are refused with an error
-  saying so; reading `steps.<id>.outputs.*` from it is refused too.
-- The plugin starts it and completes it, with the singleton's first outcome; the manager never
-  calls `start_step` or `complete_step` for it. It completes with `failure` only if the job
+- With `receipt: true`, the hand-off returns `queued` and two string outputs, `steps.release.outputs.pipeline_id`
+  and `steps.release.outputs.job_id`. Check the job on that pipeline for the actual delivery result. The receipt
+  persists across recovery of the same submission.
+- By default a hand-off returns the singleton’s first outcome without outputs. In either mode, custom `outputs`,
+  `on` and `handoff.wait` are refused. The plugin starts and completes the step. It fails only if the job
   cannot be handed over (retried within `retries`).
 - The job then belongs to the pipeline: it survives the run completing, failing, being canceled
   or reset, is never withdrawn by it, and how it ends is recorded on the pipeline only (the run
@@ -1543,6 +1562,17 @@ any terminal result. Use `outcome: success` to require completion.
 requires an operator-installed check on the daemon. A deferred start returns
 the reserved run ID. Use `get_run` with that ID to see blockers, and Dismiss
 in the Runs list to cancel an unclaimed reservation.
+
+Add `start.claim: { group: delivery, input: ticket }` alongside `after` to reserve a
+required string key within a project. All entry points that share the claim must
+declare the same group. The daemon trims the key and ignores case. A conflicting
+launch reports the existing run ID. Inspect its scope before acting. A deferred
+launch keeps its claim until dismissal, failure or completion of the run.
+
+A bounded fan-out can start a claimed child with one installed check when the
+child key matches the claim input. The check runs even for empty arguments.
+Only a ready result with no blockers proceeds. A `not_started` item requires
+reconciliation. Restarting a child requires its original live pool and a slot.
 
 ## Role skills
 

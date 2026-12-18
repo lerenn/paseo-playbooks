@@ -136,6 +136,10 @@ export function unsetStrictInputs(playbook: Playbook, given: Record<string, VarV
     const fan = step.fanout;
     if (!fan || step.when?.length) continue;
     const templates: [string, string][] = [["fanout.items", fan.items], ...Object.entries(fan.inputs).map(([name, t]): [string, string] => [`fanout.inputs.${name}`, t])];
+    if (fan.admission) {
+      templates.push(["fanout.admission.limit_input", `{{ inputs.${fan.admission.limitInput} }}`]);
+      if (fan.admission.keysInput) templates.push(["fanout.admission.keys_input", `{{ inputs.${fan.admission.keysInput} }}`]);
+    }
     if (fan.key !== undefined) templates.push(["fanout.key", fan.key]);
     if (fan.workspaceName !== undefined) templates.push(["fanout.workspace_name", fan.workspaceName]);
     for (const [name, t] of Object.entries(fan.pool?.inputs ?? {})) templates.push([`fanout.pool.refill.inputs.${name}`, t]);
@@ -600,6 +604,12 @@ function baseContext(run: Run): Record<string, unknown> & { run: Record<string, 
   const gateStepIds = new Set(run.playbook.steps.filter((step) => step.kind === "gate").map((step) => step.id));
   return {
     playbook: { inputs: run.inputs },
+    // Keep virtual block results separate so "build" cannot shadow "build.compile".
+    blockOutcomes: Object.fromEntries(Object.entries(run.playbook.blocks).flatMap(([prefix, block]) => {
+      const ids = blockStepIds(run.playbook, prefix);
+      if (!ids.some(id => run.steps[id]?.status === "completed") || !ids.every(id => isStepDone(run.steps[id]!.status))) return [];
+      return [[prefix, run.blockOutcomes?.[prefix] ?? block.outcomes?.[0] ?? "success"]];
+    })),
     steps: Object.fromEntries(
       Object.entries(run.steps).map(([id, state]) => {
         const latest = state.attempts.at(-1);
@@ -609,7 +619,7 @@ function baseContext(run: Run): Record<string, unknown> & { run: Record<string, 
           : undefined;
         const gate = gateStepIds.has(id) ? run.gates.findLast((candidate) => candidate.stepId === id && candidate.kind === "gate" && candidate.decidedVia !== null) : undefined;
         const gateOutcome = gate && gate.status !== "pending" ? gate.status : undefined;
-        return [id, { outputs: state.outputs, summary: state.summary, outcome: state.branch ?? gateOutcome ?? latest?.outcome ?? "", attempt }];
+        return [id, { outputs: state.outputs, summary: state.summary, outcome: state.status === "skipped" ? "" : state.branch ?? gateOutcome ?? attempt?.outcome ?? "", attempt }];
       }),
     ),
     run: { id: run.id, status: run.status, failure: run.failure },
@@ -1103,6 +1113,15 @@ function endFlow(run: Run, step: Step, status: "completed" | "failed", detail: s
 
 // ---------------------------------------------------------------- after-tasks
 
+function resetBlockResults(run: Run, steps: Iterable<string>): void {
+  if (!run.blockOutcomes) return;
+  for (const id of steps) {
+    for (const prefix of Object.keys(run.blockOutcomes)) {
+      if (id.startsWith(`${prefix}.`)) delete run.blockOutcomes[prefix];
+    }
+  }
+}
+
 function launchTask(run: Run, taskId: string, now: string, fx: Effects): string[] {
   if (run.planningOnly) throw new EngineError("Planning only. After-tasks are disabled.");
   const task = afterTaskDef(run, taskId);
@@ -1303,6 +1322,7 @@ function endBlock(run: Run, step: Step, prefix: string, outcome: string | undefi
     }
   }
   const block = run.playbook.blocks[prefix];
+  if (outcome) (run.blockOutcomes ??= {})[prefix] = outcome;
   const routed = outcome !== undefined && outcome !== block?.outcomes?.[0];
   fx.notes.push(`${by} ended block "${prefix}"${routed ? ` with "${outcome}"` : ""}${skipped.length ? `; skipped: ${skipped.join(", ")}` : ""}.`);
   const transition = routed ? block?.on?.[outcome!] : undefined;
@@ -1361,6 +1381,7 @@ function performGoto(run: Run, source: string, target: string, feedback: string,
   run.loops[key] = (run.loops[key] ?? 0) + 1;
   run.loopTotals[key] = (run.loopTotals[key] ?? 0) + 1;
   const reset = new Set([target, ...descendantsOf(run.playbook.steps, target)]);
+  resetBlockResults(run, reset);
   for (const stepId of reset) {
     const state = run.steps[stepId]!;
     if (state.status === "running") {
@@ -1934,6 +1955,7 @@ export function restartRun(run: Run, stepId: string, input: { comment: string | 
   for (const taskId of unstarted) finishTask(run, taskId, "canceled", "restart", now, fx);
   if (unstarted.length > 0) setRateHold(run, null, now);
   const reset = new Set([stepId, ...descendantsOf(run.playbook.steps.filter((step) => !step.afterTask), stepId)]);
+  resetBlockResults(run, reset);
   for (const step of run.playbook.steps) {
     if (step.afterTask) continue;
     const state = run.steps[step.id]!;
@@ -2932,8 +2954,20 @@ export function activeChildren(state: FanoutState): FanoutChild[] {
 
 /** The pending children to start now: as many as `max_active` leaves room for, in list order. */
 export function childrenToStart(state: FanoutState, maxActive: number): FanoutChild[] {
-  const room = Math.max(0, maxActive - activeChildren(state).length);
+  const room = Math.max(0, Math.min(maxActive, state.admissionLimit ?? maxActive) - activeChildren(state).length);
   return state.children.filter((child) => child.status === "pending").slice(0, room);
+}
+
+/** Recheck under the parent's mutation lock. A pass can have stale capacity by the time it returns. */
+function admissionError(state: FanoutState, fresh: FanoutChild[]): string | null {
+  if (state.admissionLimit === undefined) return null;
+  const outside = state.admissionKeys && fresh.find((child) => !state.admissionKeys!.includes(child.key));
+  if (outside) return `fanout key "${outside.key}" is outside the admission scope`;
+  const count = fresh.length;
+  const held = state.children.filter((child) => !isChildDone(child)).length;
+  return held + count > state.admissionLimit
+    ? `fanout admission limit ${state.admissionLimit}: ${held} pending or active, cannot admit ${count} more`
+    : null;
 }
 
 const MAX_KEY = 100;
@@ -3016,6 +3050,21 @@ export function startFanout(run: Run, stepId: string, input: { agentId: string; 
   if (raw === undefined || raw === "") return fail(`\`items\` gave nothing: ${config.items} is not set`);
   const list = parseList(raw);
   if (!list.ok) return fail(`\`items\` is not a usable list: ${list.error}`);
+  let admissionLimit: number | undefined;
+  let admissionKeys: string[] | undefined;
+  if (config.admission) {
+    const name = config.admission.limitInput;
+    const text = String(values[name] ?? "");
+    admissionLimit = Number(text);
+    if (!/^[1-9]\d*$/.test(text) || admissionLimit > config.maxActive)
+      return fail(`fanout.admission.limit_input "${name}" must be an integer from 1 to ${config.maxActive}`);
+    if (config.admission.keysInput) {
+      const keys = parseList(values[config.admission.keysInput]);
+      if (!keys.ok || !keys.items.length || keys.items.some((key) => typeof key !== "string" || !key || key.length > MAX_KEY || key !== key.trim()) || new Set(keys.items).size !== keys.items.length)
+        return fail(`fanout.admission.keys_input "${config.admission.keysInput}" must be a non-empty list of unique string keys (at most ${MAX_KEY} characters each, no surrounding whitespace)`);
+      admissionKeys = keys.items.map(String);
+    }
+  }
   const children: FanoutChild[] = [];
   const seen = new Map<string, number>();
   for (const [index, item] of list.items.entries()) {
@@ -3025,7 +3074,13 @@ export function startFanout(run: Run, stepId: string, input: { agentId: string; 
     children.push(child);
   }
   state.fanout = { attempt: attempt.n, loop: state.loop, startedAt: input.now, children, pool: config.pool ? { refills: 0, lastRefillAt: null, added: 0, handled: [], wakeAt: null, status: "open", stopReason: null, passes: [] } : null };
-  log(run, input.now, "fanout_started", stepId, `${children.length} item(s), at most ${config.maxActive} active`);
+  if (admissionLimit !== undefined) {
+    state.fanout.admissionLimit = admissionLimit;
+    state.fanout.admissionKeys = admissionKeys;
+    const error = admissionError({ ...state.fanout, children: [] }, children);
+    if (error) return fail(error);
+  }
+  log(run, input.now, "fanout_started", stepId, `${children.length} item(s), at most ${admissionLimit ?? config.maxActive} active`);
   return { error: null };
 }
 
@@ -3124,6 +3179,7 @@ export function replaceFanoutChild(
 export function addFanoutItem(run: Run, stepId: string, item: unknown, now: string, by: string | null): { key: string; index: number } {
   const step = stepDef(run, stepId);
   if (!step.fanout) throw new EngineError(`step "${stepId}" is not a fan-out step`);
+  if (step.fanout.admission?.manual === false) throw new EngineError(`fan-out step "${stepId}" requires admission through its playbook`);
   const state = run.steps[stepId]!;
   const attempt = state.attempts.at(-1);
   if (state.status !== "running" || !state.fanout || !attempt || !isFanoutAttempt(attempt.agentId)) throw new EngineError(`fan-out step "${stepId}" is not running (${state.status}): an item joins only a running fan-out`);
@@ -3138,6 +3194,8 @@ export function addFanoutItem(run: Run, stepId: string, item: unknown, now: stri
   const clash = fanout.children.find((candidate) => candidate.key === child.key);
   if (clash) throw new EngineError(`the key "${child.key}" is already in fan-out step "${stepId}" (${clash.status.replace("_", " ")}): an item is added once`);
   if (child.status === "not_started") throw new EngineError(`the item cannot be added: ${child.error}`);
+  const error = admissionError(fanout, [child]);
+  if (error) throw new EngineError(error);
   fanout.children.push(child);
   // A pool that waits on blockers re-plans for the new item (all adds before the pass starts share one wake-up).
   if (fanout.pool?.status === "open" && step.fanout.pool?.idle && !fanout.pool.wakeAt) fanout.pool.wakeAt = now;
@@ -3156,8 +3214,9 @@ export function poolPassInFlight(state: FanoutState): PoolPass | undefined {
 
 /** Children whose ending no completed pass has accounted for yet and that the pool's `after` counts: what makes a pass due. */
 export function poolTriggers(state: FanoutState, config: PoolConfig): FanoutChild[] {
+  if (state.admissionKeys && state.children.length === state.admissionKeys.length) return [];
   const handled = new Set(state.pool?.handled ?? []);
-  return state.children.filter((child) => !handled.has(child.key) && (child.status === "completed" || (config.after === "ended" && (child.status === "failed" || child.status === "canceled"))));
+  return state.children.filter((child) => !handled.has(child.key) && (child.status === "completed" || (config.after === "ended" && (child.status === "failed" || child.status === "canceled" || (state.admissionKeys && child.status === "not_started")))));
 }
 
 /** The keys of every item that is done (completed, failed, canceled or never started). */
@@ -3170,11 +3229,16 @@ function lastPass(state: FanoutState): PoolPass | undefined {
   return state.pool?.passes.findLast((pass) => pass.status === "completed" || pass.status === "failed" || pass.status === "canceled");
 }
 
+function initialPassDue(state: FanoutState, config: PoolConfig): boolean {
+  return !!config.initial && !state.children.length && !lastPass(state);
+}
+
 /**
  * A pool with `idle` is waiting on blockers: open, no pass runs, nothing unhandled, and the latest pass completed saying blocked items
  * remain. Children may still run (their ending triggers a pass as usual); the fan-out does not end while it waits.
  */
 export function poolWaiting(state: FanoutState, config: PoolConfig | undefined): boolean {
+  if (state.admissionKeys && state.children.length === state.admissionKeys.length) return false;
   const pool = state.pool;
   if (!pool || !config?.idle || pool.status !== "open" || poolPassInFlight(state)) return false;
   const last = lastPass(state);
@@ -3185,6 +3249,7 @@ export function poolWaiting(state: FanoutState, config: PoolConfig | undefined):
 export function poolPassDue(state: FanoutState, config: PoolConfig, nowMs: number): boolean {
   const pool = state.pool;
   if (!pool || pool.status !== "open" || poolPassInFlight(state)) return false;
+  if (initialPassDue(state, config)) return pool.refills < config.maxRefills;
   const triggers = poolTriggers(state, config);
   if (triggers.length === 0) return poolWaitingDue(state, config, nowMs);
   if (pool.refills >= config.maxRefills) return false;
@@ -3223,7 +3288,7 @@ export function beginPass(run: Run, stepId: string, config: PoolConfig, input: {
   const state = run.steps[stepId]!.fanout!;
   const pool = state.pool!;
   // A re-plan of a waiting pool (no child ending behind it) does not count against max_refills: polling for a long wait would exhaust it.
-  const counted = poolTriggers(state, config).length > 0;
+  const counted = initialPassDue(state, config) || poolTriggers(state, config).length > 0;
   const reason = counted ? null : pool.wakeAt ? "an item was added while the pool waited on blockers" : "the pool waited on blockers: periodic re-plan";
   const pass: PoolPass = {
     n: (pool.passes.at(-1)?.n ?? 0) + 1,
@@ -3373,6 +3438,8 @@ export function applyPass(run: Run, stepId: string, config: PoolConfig, outputs:
     fresh.push(built.child);
   }
   // One state change: the children and the pass's record of them, so a crash leaves neither without the other.
+  const error = admissionError(state, fresh);
+  if (error) return fail(error);
   state.children.push(...fresh);
   pass.status = "completed";
   pass.endedAt = now;
@@ -3432,7 +3499,7 @@ export function fanoutJoined(state: FanoutState, config?: NonNullable<Step["fano
   if (!state.children.every(isChildDone)) return false;
   if (!state.pool || !config) return true;
   if (poolPassInFlight(state) || poolWaiting(state, config)) return false;
-  return state.pool.status === "stopped" || poolTriggers(state, config).length === 0;
+  return state.pool.status === "stopped" || (!initialPassDue(state, config) && poolTriggers(state, config).length === 0);
 }
 
 /** The join's result: the outcome (`all_completed`, or `some_failed` when any item did not complete), a summary and the outputs. */

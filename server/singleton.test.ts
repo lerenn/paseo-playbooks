@@ -1100,7 +1100,7 @@ steps:
     expect(pipelineOf(s.store).history.some((entry) => entry.type === "job_followup_pending")).toBe(true);
     // The manager is reminded when its turn ends, and not archived.
     await s.runtime.onManagerTurnEnded(batch.managerAgentId);
-    await until(() => s.sent.some((entry) => entry.agentId === batch.managerAgentId && /no follow-up is recorded/.test(entry.text)));
+    await until(() => s.sent.some((entry) => entry.agentId === batch.managerAgentId && /awaiting a recorded follow-up/.test(entry.text) && /Only the assigned owner/.test(entry.text) && /followUpLaunches/.test(entry.text)));
     expect(s.archived).not.toContain(batch.managerAgentId);
     // Nothing to record for a job that is not detached-and-ended; an unknown job is refused.
     await expect(s.runtime.recordFollowUp("job_nope", { runId: null, note: "x", by: null })).rejects.toThrow(/no pipeline has a job/);
@@ -1330,6 +1330,32 @@ describe("conversation-owned pipelines", () => {
   const start = (runtime: Runtime, id: string, takeOver = false) =>
     invoke(runtime, id, "start_playbook", { playbook: "apply", managerMode: "caller", takeOver });
 
+  it("watches a whole pipeline once, including future batches, and restores a snapshot without clearing the inbox", async () => {
+    const { runtime, store } = await setup();
+    await start(runtime, "release");
+    const pipe = pipelineOf(store);
+    const watch = () => invoke(runtime, "release", "get_run", { runId: pipe.id, view: "batch", watch: true });
+    const [one, two] = await Promise.all([watch(), watch()]);
+    expect(one.isError, one.text).not.toBe(true);
+    expect(two.structuredContent).toEqual(one.structuredContent);
+    expect(await runtime.bus.list("release")).toHaveLength(1);
+    const caller = await runtime.startPlaybook({ id: "origin", workspaceId: "ws1", cwd: "/" }, "pr", { pr_url: "1" });
+    await until(() => batchAt(store, "dev") !== undefined);
+    const batch = batchAt(store, "dev")!;
+    await runtime.requestGate(batch.managerAgentId, batch.id, "dev", "Applied?", "");
+    await store.mutate(pipe.id, r => { r.inbox.push("still pending"); });
+    const snapshot = await watch();
+    expect(snapshot.structuredContent).toMatchObject({ runs: 2, pendingGates: 1, jobs: 1,
+      items: expect.arrayContaining([expect.objectContaining({ runId: batch.id }), expect.objectContaining({ source: caller.id, status: "open" })]) });
+    expect(store.get(pipe.id)!.inbox).toContain("still pending");
+    expect(await runtime.bus.list("release")).toHaveLength(1);
+    expect((await runtime.bus.recent({ treeRunId: pipe.id })).events.some(event => event.type === "job.queued")).toBe(true);
+    expect((await runtime.bus.recent({ treeRunId: caller.id })).events.some(event => event.type === "job.queued")).toBe(false);
+    await store.mutate(batch.id, current => { current.pausedAt = now(); });
+    const batchChanges = await runtime.bus.recent({ treeRunId: pipe.id, types: ["batch.changed"] });
+    expect(batchChanges.events.at(-1)?.payload).toMatchObject({ runId: batch.id, pipelineId: pipe.id, held: true });
+  });
+
   it("serializes concurrent claims and handoffs, keeps the queue, and never resets an ended pipeline", async () => {
     const { runtime, store, created } = await setup();
     const [a, b] = await Promise.all([start(runtime, "a"), start(runtime, "b"),
@@ -1447,4 +1473,80 @@ it("retains origin through settlement and reports unavailable delivery without c
   const pipeline = pipelineOf(store);
   expect(runtime.followUpPending(pipeline, pipeline.jobs[0]!)).toBe(true);
   expect(pipeline.jobs[0]!.followUps).toEqual([]);
+});
+
+describe("detached handoff receipts", () => {
+  const request = FORGET.replace("{ name: apply }", "{ name: apply, receipt: true }")
+    .replace("    gate: { question: Next? }", '    role: { name: reviewer }\n    inputs: { job: "{{ steps.apply.outputs.job_id }}", pipeline: "{{ steps.apply.outputs.pipeline_id }}" }');
+  it.each(["tick", "timeout"])("recovers a saved receipt before settlement on %s", async trigger => {
+    const { store, runtime } = await setup({ "apply.yaml": APPLY, "forget.yaml": request });
+    const run = await runtime.startPlaybook({ id: "m1", workspaceId: "ws1", cwd: "/" }, "forget", { pr_url: "1" });
+    await until(() => store.get(run.id)!.steps.apply!.status === "completed");
+    const pipe = pipelineOf(store);
+    const expected = { job_id: pipe.jobs[0]!.id, pipeline_id: pipe.id };
+    expect(pipe.jobs[0]!.status).toBe("open");
+    expect(store.get(run.id)!.steps.apply!.outputs).toEqual(expected);
+    expect(store.get(run.id)!.steps.apply!.attempts.at(-1)?.outcome).toBe("queued");
+    await store.mutate(run.id, current => {
+      const state = current.steps.apply!;
+      state.status = "running";
+      state.outputs = {};
+      state.completedSeq = null;
+      const attempt = state.attempts.at(-1)!;
+      attempt.report = null;
+      attempt.outcome = null;
+      attempt.job = null;
+      attempt.endedAt = null;
+      current.steps.after!.status = "pending";
+    });
+    if (trigger === "tick") await runtime["tick"]();
+    else await runtime["onTimeout"](run.id, "apply", store.get(run.id)!.steps.apply!.attempts.at(-1)!.agentId, 1);
+    await until(() => store.get(run.id)!.steps.apply!.status === "completed");
+    expect(store.get(run.id)!.steps.apply!.outputs).toEqual(expected);
+    expect(pipelineOf(store).jobs).toHaveLength(1);
+  });
+  it("reconciles an interrupted acknowledgement without retrying a committed job", async () => {
+    const { store, runtime } = await setup({ "apply.yaml": APPLY, "forget.yaml": request });
+    const ack = vi.spyOn(runtime as unknown as { acknowledgeJob: Runtime["acknowledgeJob"] }, "acknowledgeJob")
+      .mockImplementationOnce(() => { throw new Error("interrupted acknowledgement"); });
+    const run = await runtime.startPlaybook({ id: "m1", workspaceId: "ws1", cwd: "/" }, "forget", { pr_url: "1" });
+    await until(() => store.get(run.id)!.steps.apply!.status === "completed");
+    const pipe = pipelineOf(store);
+    expect(ack).toHaveBeenCalledTimes(2);
+    expect(pipe.jobs).toHaveLength(1);
+    expect(store.get(run.id)!.steps.apply!.attempts).toHaveLength(1);
+    expect(store.get(run.id)!.steps.apply!.outputs).toEqual({ job_id: pipe.jobs[0]!.id, pipeline_id: pipe.id });
+  });
+  it.each(["cancel", "pause", "timeout"])("does not submit after %s while creating a pipeline", async action => {
+    const files = { "apply.yaml": APPLY, "forget.yaml": request.replace("    handoff:", "    retries: 1\n    handoff:") };
+    const { store, runtime, paseo } = await setup(files);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const create = paseo.workspaces.create;
+    const blocked = vi.spyOn(paseo.workspaces, "create").mockImplementationOnce(async input => {
+      await pending;
+      return create(input);
+    });
+    const starting = runtime.startPlaybook({ id: "m1", workspaceId: "ws1", cwd: "/" }, "forget", { pr_url: "1" });
+    await until(() => blocked.mock.calls.length > 0);
+    const source = store.list().find(run => run.playbook.id === "forget")!;
+    const attempt = source.steps.apply!.attempts.at(-1)!;
+    try {
+      if (action === "cancel") await runtime.cancelRun(source.id, "withdrawn", null);
+      if (action === "pause") await runtime.pauseRun(source.id);
+      if (action === "timeout") await runtime["onTimeout"](source.id, "apply", attempt.agentId, 1);
+    } finally { release(); }
+    await starting;
+    await until(() => !!pipelineOf(store) && !runtime["ticking"]);
+    expect(pipelineOf(store).jobs).toHaveLength(0);
+    const state = store.get(source.id)!.steps.apply!;
+    expect(state.attempts).toHaveLength(1);
+    expect(state.attempts[0]!.job).toBeNull();
+    expect(state.status).not.toBe("completed");
+  });
+  it("rejects misspelled options and future pipeline results", async () => {
+    const errors = (text: string) => errorsOf({ "apply.yaml": APPLY, "f.yaml": text }, "f");
+    expect(await errors(request.replace("receipt: true", "recepit: true"))).toContain("recepit");
+    expect(await errors(request.replace("outputs.job_id", "outputs.report"))).toContain("no output");
+  });
 });

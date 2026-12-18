@@ -371,6 +371,8 @@ export const StepSchema = z.object({
   script: z.string().optional(),
   /** Hand-off steps: the singleton playbook the step hands a job to. */
   handoff: z.string().optional(),
+  /** Detached admission acknowledges only the queued job, never its future result. */
+  handoffReceipt: z.boolean().optional(),
   /** Runs the step only when every condition holds; otherwise it is skipped. Unset = always. */
   when: z.array(WhenSchema).optional(),
   /**
@@ -393,6 +395,8 @@ export const StepSchema = z.object({
       workspaceName: z.string().optional(),
       /** At most this many child runs active at once. */
       maxActive: z.number().int().positive(),
+      /** Limit all outstanding work, including pending children, from a declared input. */
+      admission: z.object({ limitInput: z.string(), keysInput: z.string().optional(), manual: z.boolean() }).optional(),
       /** Cancel the still-active child runs when the parent run is canceled or fails, or the step is reset. */
       cancelChildren: z.boolean(),
       /** Create background workspaces for items and refill runs. */
@@ -406,6 +410,8 @@ export const StepSchema = z.object({
           inputs: z.record(z.string(), z.string()),
           /** The pass playbook's output holding the list of items. */
           itemsOutput: z.string(),
+          /** Check an empty starting list with a first pass. */
+          initial: z.boolean().optional(),
           /** Which child endings trigger a pass: `completed` (successes only) or `ended` (also failed and canceled). */
           after: z.enum(["completed", "ended"]),
           /** At most this many passes. */
@@ -627,6 +633,8 @@ export const PlaybookSchema = z.object({
     .default({}),
   /** `manager.mode`: `none` = no manager agent, the plugin drives the run. Unset on runs from before it (= always_on). */
   startAfter: StartAfterSchema.optional(),
+  /** Project-scoped claim shared by new-workspace launchers. */
+  startClaim: z.object({ group: z.string(), input: z.string() }).optional(),
   managerMode: ManagerModeSchema.default("always_on"),
   /** How long an exhausted `provider/model` is skipped before it is tried again (`providers.exhausted_for`), in ms. */
   exhaustedForMs: z.number().default(DEFAULT_EXHAUSTED_FOR_MS),
@@ -1012,6 +1020,10 @@ export const FanoutStateSchema = z.object({
   loop: z.number().int().min(0).default(0),
   startedAt: z.string().default(""),
   children: z.array(FanoutChildSchema),
+  /** Resolved once for this attempt. Older fan-outs only cap active children. */
+  admissionLimit: z.number().int().positive().max(50).optional(),
+  /** Fixed scope for a bounded batch. No more passes when every key has a child. */
+  admissionKeys: z.array(z.string()).optional(),
   /** Work pool steps: the refill passes' state. Null for a batch. */
   pool: PoolStateSchema.nullable().default(null),
 });
@@ -1414,6 +1426,8 @@ export const RunSchema = z.object({
   /** The warden's findings for this run (empty unless `warden.enabled`). */
   warden: WardenStateSchema.default({ findings: {} }),
   steps: z.record(z.string(), RunStepSchema),
+  /** Explicit exits of expanded playbooks in the current pass. */
+  blockOutcomes: z.record(z.string(), z.string()).optional(),
   /** Times each goto edge fired, keyed "source->target", and extra loops granted at a loop-limit gate. */
   loops: z.record(z.string(), z.number().int()),
   loopAllowance: z.record(z.string(), z.number().int()),

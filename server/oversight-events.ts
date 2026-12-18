@@ -52,6 +52,18 @@ function gateBody(event: BusEvent): string {
 
 export const OVERSIGHT_TYPES: EventTypeDef[] = [
   {
+    type: "launch.changed",
+    description: "A saved workspace launch changed state or became a saved run. Read get_run for details.",
+    payload: z.object({ runId: z.string(), status: z.string() }),
+    line: (event) => `- launch.changed: ${event.runId} is ${event.payload.status}. Check get_run.`,
+  },
+  {
+    type: "batch.changed",
+    description: "A pipeline batch changed status or entered or left a hold.",
+    payload: z.object({ runId: z.string(), pipelineId: z.string(), status: z.string(), held: z.boolean() }),
+    line: (event) => `- batch.changed: ${event.runId} of ${event.payload.pipelineId} is ${event.payload.status}${event.payload.held ? " (held)" : ""}. Check get_run.`,
+  },
+  {
     type: "gate.opened",
     description: "A gate step, ask or loop-limit gate opened.",
     payload: z.object(gateFields),

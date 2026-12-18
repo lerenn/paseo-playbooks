@@ -562,6 +562,10 @@ describe("start_playbook right after another start with the same inputs", () => 
     const accepted = await call("project_manager", "ws-hidden", { playbook: "plain" });
     expect(accepted.structuredContent).toMatchObject({ status: "preparing" });
     const runId = accepted.structuredContent!.runId!;
+    const watch = () => invoke(runtime, "get_run", { runId, view: "batch", watch: true });
+    const waiting = await watch();
+    const { subscriptionId } = waiting.structuredContent as { subscriptionId: string };
+    expect(waiting.structuredContent).toMatchObject({ status: "preparing", subscriptionId: expect.any(String), items: [] });
     const subscribe = (id: string) => invoke(runtime, "subscribe_events", { types: ["run.completed"], filter: { runId: id } });
     expect((await subscribe("run_000000")).isError).toBe(true);
     expect((await subscribe(runId)).structuredContent).toMatchObject({ subscription: { filter: { runId } } });
@@ -570,6 +574,11 @@ describe("start_playbook right after another start with the same inputs", () => 
     release();
     await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "manager-started" }));
     const run = await runtime.startPlaybook({ id: "mgr-1", workspaceId: "new-1", cwd: dir }, "plain", {});
+    expect((await watch()).structuredContent).toMatchObject({ subscriptionId, runs: 1 });
+    const events = (await runtime.bus.recent({ treeRunId: runId, types: ["launch.changed"] })).events;
+    expect(events.map(event => event.payload.status)).toContain("manager-started");
+    expect(events.at(-1)?.payload.status).toBe("saved");
+    await runtime.unsubscribeEvents("hub", subscriptionId);
     expect(run.id).toBe(runId);
     await store.mutate(runId, (current) => {
       const now = new Date().toISOString();
@@ -644,6 +653,36 @@ describe("deferred starts", () => {
     await git(dir, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "Playbooks"]);
     return fixture;
   }
+
+  it("atomically claims work across entry points and agents through deferral, reload, dismissal and replay", async () => {
+    const { call, dir, newWorkspaces, runtime, store, paseo } = await queueFixture();
+    const definition = `start:
+  claim: { group: delivery, input: key }
+  after: [{ run: { id: run_dependency, outcome: success } }]
+inputs: { key: { type: string, required: true }, batch: { type: string } }
+${STEPS}`;
+    for (const name of ["direct", "pool"]) await writeFile(path.join(dir, ".paseo/plugins/playbooks", name + ".yaml"), definition);
+    const requests = [
+      { playbook: "direct", inputs: { key: "Item-1" }, request_id: "direct-one" },
+      { playbook: "pool", inputs: { key: "item-1", batch: "other" }, request_id: "pool-one" },
+    ];
+    const results = await Promise.all(requests.map((request, index) => call("owner" + index, "ws-user", request)));
+    const winner = results.findIndex(r => r.structuredContent?.runId);
+    expect(winner).toBeGreaterThanOrEqual(0);
+    const owner = results[winner]!.structuredContent!.runId!;
+    const loser = 1 - winner;
+    expect(results[loser]!.text).toContain("already claimed by " + owner);
+    expect(await runtime.overviewLaunches()).toHaveLength(1);
+    await runtime.dispose();
+    const restored = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(restored);
+    await restored.attach(paseo as never);
+    expect((await call("owner" + winner, "ws-user", requests[winner]!, restored)).structuredContent).toMatchObject({ runId: owner, reused: true });
+    expect((await call("other", "ws-user", requests[loser]!, restored)).text).toContain("already claimed by " + owner);
+    await restored.dismissLaunch(owner);
+    expect((await call("other", "ws-user", requests[loser]!, restored)).structuredContent).toMatchObject({ status: "deferred" });
+    expect(newWorkspaces).toHaveLength(0);
+  });
 
   it("preserves the reservation and its typed inputs across reload, and remembers dismissal", async () => {
     const { call, dir, newWorkspaces, runtime, store, paseo } = await queueFixture();

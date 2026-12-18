@@ -1,3 +1,4 @@
+import { batchSnapshot, completedOutcome, TREE_EVENTS } from "./run-tree";
 import { StartAfterSchema } from "../shared/start-conditions";
 import { createHash } from "node:crypto";
 import { SlowIndex, slowEntries, slowEntry } from "./slow";
@@ -101,6 +102,7 @@ export function runChange(run: Run, stepId?: string) {
     runId: run.id,
     ...(run.planningOnly ? { planningOnly: run.planningOnly } : {}),
     status: run.status,
+    ...(run.status === "completed" && { outcome: completedOutcome(run) }),
     failure: run.failure,
     active: isActive(run),
     paused: isPaused(run),
@@ -222,6 +224,7 @@ export function runCompact(run: Run, only?: string[], slow: Record<string, SlowI
     runId: run.id,
     playbook: run.playbook.id,
     status: run.status,
+    ...(run.status === "completed" && { outcome: completedOutcome(run) }),
     failure: run.failure,
     ...managerView(run),
     ...runTimes(run, now),
@@ -278,6 +281,7 @@ export function runFull(run: Run, only?: string[], slow: Record<string, SlowInfo
     runId: run.id,
     playbook: run.playbook.id,
     status: run.status,
+    ...(run.status === "completed" && { outcome: completedOutcome(run) }),
     failure: run.failure,
     ...managerView(run),
     /** True while the main graph or an after-task still runs. */
@@ -322,7 +326,7 @@ export function runFull(run: Run, only?: string[], slow: Record<string, SlowInfo
             ...(step.kind === "script" ? { script: step.script, checks: attempt?.checks ?? 0, nextCheckAt: attempt?.nextCheckAt ?? null } : {}),
             ...(step.kind === "branch" ? { chosen: state.branch } : {}),
             ...(step.kind === "fanout" && state.fanout && state.status !== "pending" && state.status !== "ready"
-              ? { fanout: { playbook: step.fanout!.playbook, loop: state.fanout.loop, ...engine.fanoutCounts(state.fanout), ...(state.fanout.pool ? { pool: { refills: state.fanout.pool.refills, lastRefillAt: state.fanout.pool.lastRefillAt, added: state.fanout.pool.added, status: state.fanout.pool.status, waiting: engine.poolWaiting(state.fanout, step.fanout!.pool), ...(state.fanout.pool.stopReason ? { stopReason: state.fanout.pool.stopReason } : {}), passes: state.fanout.pool.passes.map((pass) => ({ n: pass.n, status: pass.status, runId: pass.runId, startedAt: pass.startedAt, endedAt: pass.endedAt, doneKeys: pass.keys, added: pass.added, skipped: pass.skipped, output: pass.output, error: pass.error })) } } : {}), children: state.fanout.children.map((child) => ({ key: child.key, status: child.status, runId: child.runId, ...(child.error ? { error: child.error } : {}), ...(child.previous.length ? { previous: child.previous.map((entry) => ({ runId: entry.runId, status: entry.status, reason: entry.reason })) } : {}) })), passes: state.fanoutPast.length } }
+              ? { fanout: { playbook: step.fanout!.playbook, loop: state.fanout.loop, ...engine.fanoutCounts(state.fanout), ...(state.fanout.admissionLimit ? { admissionLimit: state.fanout.admissionLimit, admissionKeys: state.fanout.admissionKeys } : {}), ...(state.fanout.pool ? { pool: { refills: state.fanout.pool.refills, lastRefillAt: state.fanout.pool.lastRefillAt, added: state.fanout.pool.added, status: state.fanout.pool.status, waiting: engine.poolWaiting(state.fanout, step.fanout!.pool), ...(state.fanout.pool.stopReason ? { stopReason: state.fanout.pool.stopReason } : {}), passes: state.fanout.pool.passes.map((pass) => ({ n: pass.n, status: pass.status, runId: pass.runId, startedAt: pass.startedAt, endedAt: pass.endedAt, doneKeys: pass.keys, added: pass.added, skipped: pass.skipped, output: pass.output, error: pass.error })) } } : {}), children: state.fanout.children.map((child) => ({ key: child.key, status: child.status, runId: child.runId, ...(child.error ? { error: child.error } : {}), ...(child.previous.length ? { previous: child.previous.map((entry) => ({ runId: entry.runId, status: entry.status, reason: entry.reason })) } : {}) })), passes: state.fanoutPast.length } }
               : {}),
             ...(state.status === "skipped" ? { skipped: run.history.findLast((event) => event.type === "step_skipped" && event.stepId === id)?.detail ?? null } : {}),
             report: attempt?.report ?? null,
@@ -392,7 +396,7 @@ function describeEntry(entry: PlaybookEntry) {
       gate: step.gate ?? null,
       ...(step.kind === "script" ? { script: step.script, poll: step.pollMs ? `${step.pollMs / 1000}s` : null } : {}),
       ...(step.kind === "handoff" ? { handoff: step.handoff } : {}),
-      ...(step.fanout ? { fanout: { playbook: step.fanout.playbook, maxActive: step.fanout.maxActive, cancelChildren: step.fanout.cancelChildren, ...(step.fanout.pool ? { pool: { refill: { playbook: step.fanout.pool.playbook, itemsOutput: step.fanout.pool.itemsOutput, after: step.fanout.pool.after, maxRefills: step.fanout.pool.maxRefills, debounceMs: step.fanout.pool.debounceMs } } } : {}) } } : {}),
+      ...(step.fanout ? { fanout: { playbook: step.fanout.playbook, maxActive: step.fanout.maxActive, ...(step.fanout.admission ? { admission: step.fanout.admission } : {}), cancelChildren: step.fanout.cancelChildren, ...(step.fanout.pool ? { pool: { refill: { playbook: step.fanout.pool.playbook, ...(step.fanout.pool.initial ? { initial: true } : {}), itemsOutput: step.fanout.pool.itemsOutput, after: step.fanout.pool.after, maxRefills: step.fanout.pool.maxRefills, debounceMs: step.fanout.pool.debounceMs } } } : {}) } } : {}),
       ...(step.when ? { when: whenView(step.when) } : {}),
       ...(step.branch ? { branch: step.branch.cases.map((candidate) => (candidate.when ? { case: candidate.name, if: whenView(candidate.when) } : { case: candidate.name, else: true })) } : {}),
       afterTask: step.afterTask ?? null,
@@ -923,6 +927,7 @@ export function runListing(run: Run, slow: Record<string, SlowInfo> = {}) {
     playbook: run.playbook.id,
     title: run.playbook.title,
     status: run.status,
+    ...(run.status === "completed" && { outcome: completedOutcome(run) }),
     /** Why a failed run failed, e.g. "manager lost (archived)". */
     failure: run.failure,
     active: isActive(run),
@@ -1073,14 +1078,28 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "get_run",
       description:
-        'Show a run\'s state. Read-only on a run you do not manage (any run id works); the tools that change it refuse it. Pass runId when managing multiple runs. Without runId, your active (or latest) run. view "compact" (default): per step its status, outcome, attempts, turn end and the start of its summary, plus gates, loops and after-tasks. view "full": every step\'s definition, full report, outputs and summary, the run inputs and the gates in full (e.g. for a retro brief). steps limits either view to those steps. Each step has startedAt, endedAt (ISO; endedAt absent while it runs), durationMs and, while it still runs, live: true (durationMs is then the time so far); a retried step shows its current attempt plus totalMs across attempts (view full also attemptTimes per attempt). The run has startedAt, endedAt, durationMs the same way. Time spent in a dependency wait (waiting on other PRs or runs) is left out of every durationMs; `waitedMs` says how long it was. While rate limiting (provider quota headroom, optional step or playbook caps) holds new steps of the run, `rateHold` {kind, reason, provider, window, since, retryAt, estimatedCost, headroom, position, priority} says why (kind headroom: the quota headroom does not cover the estimated cost yet; kind pace: the run was admitted but the pace no longer allows this many runs, so it is paused between steps and resumes by priority then age; position 1 is next in the queue by priority, then age), and `rateNote` warns that a provider the run uses reports no usage so its work is not paced and until when; running steps are not interrupted and the plugin resumes the run by itself (do not start, retry or restart anything). The open findings of the warden, when it is on, are in `warden` (check, subject, detail, since, reportedAt). A step slower than usual (the attention triangle of the panel) has `slow` {elapsedMs, baselineMs, factor, ratio, samples, running}; `slowSteps` lists them.',
+        'Show a run\'s state. view "batch" returns the run tree, queued items, jobs, pending follow-ups and gates. watch:true installs one reusable idle subscription before the batch snapshot. Follow nextOffset for remaining items. Read-only on a run you do not manage (any run id works); the tools that change it refuse it. Pass runId when managing multiple runs. Without runId, your active (or latest) run. view "compact" (default): per step its status, outcome, attempts, turn end and the start of its summary, plus gates, loops and after-tasks. view "full": every step\'s definition, full report, outputs and summary, the run inputs and the gates in full (e.g. for a retro brief). steps limits either view to those steps. Each step has startedAt, endedAt (ISO; endedAt absent while it runs), durationMs and, while it still runs, live: true (durationMs is then the time so far); a retried step shows its current attempt plus totalMs across attempts (view full also attemptTimes per attempt). The run has startedAt, endedAt, durationMs the same way. Time spent in a dependency wait (waiting on other PRs or runs) is left out of every durationMs; `waitedMs` says how long it was. While rate limiting (provider quota headroom, optional step or playbook caps) holds new steps of the run, `rateHold` {kind, reason, provider, window, since, retryAt, estimatedCost, headroom, position, priority} says why (kind headroom: the quota headroom does not cover the estimated cost yet; kind pace: the run was admitted but the pace no longer allows this many runs, so it is paused between steps and resumes by priority then age; position 1 is next in the queue by priority, then age), and `rateNote` warns that a provider the run uses reports no usage so its work is not paced and until when; running steps are not interrupted and the plugin resumes the run by itself (do not start, retry or restart anything). The open findings of the warden, when it is on, are in `warden` (check, subject, detail, since, reportedAt). A step slower than usual (the attention triangle of the panel) has `slow` {elapsedMs, baselineMs, factor, ratio, samples, running}; `slowSteps` lists them.',
       input: z.object({
         runId: IdArg.optional(),
-        view: z.enum(["compact", "full"]).default("compact").describe('"compact" (default) or "full" (reports, outputs, inputs, gate details)'),
+        view: z.enum(["compact", "full", "batch"]).default("compact").describe('"compact" (default) or "full" (reports, outputs, inputs, gate details) or "batch" (run tree and jobs)'),
+        watch: z.boolean().optional().describe("For batch only. Subscribe to this run and its descendants. Remove with unsubscribe_events when finished."),
+        offset: z.number().int().min(0).optional().describe("Batch page offset"),
         steps: z.array(z.string()).optional().describe("Only these step ids (default: all)"),
       }),
-      execute: ({ runId, view, steps }, { agent }) =>
+      execute: ({ runId, view, steps, watch, offset }, { agent }) =>
         guard(async () => {
+          if (view === "batch") {
+            if (steps) throw new UserError("steps does not apply to a batch snapshot");
+            const id = runId ?? runtime.readableRun(agent.id, undefined).id;
+            const sub = watch ? await runtime.subscribeEvents(agent.id, TREE_EVENTS, { treeRunId: id }) : undefined;
+            const { lastSeq } = await runtime.bus.recent({ limit: 1 });
+            const launch = await runtime.pendingLaunch(id);
+            const snapshot = launch ? { ...launch, items: [], nextOffset: null } :
+              batchSnapshot(runtime.readableRun(agent.id, id), runtime.allRuns(), (pipeline, job) => runtime.followUpPending(pipeline, job), offset);
+            const report = { ...snapshot, lastSeq, subscriptionId: sub?.id };
+            return ok(JSON.stringify(report), report);
+          }
+          if (watch || offset !== undefined) throw new UserError("watch and offset require view: batch");
           if (runId) {
             const launch = await runtime.pendingLaunch(runId);
             if (launch) return ok(JSON.stringify(launch, null, 2), launch);
@@ -1200,6 +1219,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
       description:
         "The recent events log (the last 500, kept across restarts), oldest first, each with a monotonic seq, type, time, run and payload. Pass since: the seq of the last event you saw to catch up on what you missed (after a restart, or when you were down); lastSeq is the newest. types takes exact names or globs. Without since: the last `limit` events. If oldestSeq is above your since + 1, older events were dropped.",
       input: z.object({
+        treeRunId: IdArg.optional().describe("Only events for this run and its descendants at emission"),
         since: z.number().int().min(0).optional().describe("Only events with a seq above this"),
         types: z.array(z.string()).optional().describe('Exact names or globs, e.g. ["gate.*"]'),
         limit: z.number().int().min(1).max(500).optional().describe("At most this many (default 50)"),
@@ -1213,7 +1233,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "replace_child",
       description:
-        "A child run of a fan-out step (a run whose parent is a fan-out item, get_run on the parent lists them) was replaced by a NEW run of the same playbook (e.g. its manager canceled it and started another for the same ticket): link them. newRunId (start_playbook gives it; it may still be starting) becomes the current run of runId's item: same key, same slot (max_active is not charged twice), and the item stays running; the fan-out ends only when the last run of the item's chain ends, and the replaced run is not counted as a failure of the item. runId is canceled if it is still active. get_run on the parent shows `children[].previous` (run, status, reason). Callable by the child's manager, the parent's manager or any other agent. Also: start_playbook with `replaces` starts and links in one call; restart_run of a child needs no call (the item follows its run). Refused when runId is not a child of a RUNNING fan-out step (an ended fan-out is not reopened), when newRunId is of another playbook, or already belongs to another item. Idempotent: repeating the same link changes nothing (changed: false); replacing a run that was already replaced by another is refused (pass the current run). Emits fanout.child_replaced.",
+        "For a bounded fan-out with admission, use restart_run on the original child. Other fan-outs can link a replacement. A child run of a fan-out step (a run whose parent is a fan-out item, get_run on the parent lists them) was replaced by a NEW run of the same playbook (e.g. its manager canceled it and started another for the same ticket): link them. newRunId (start_playbook gives it; it may still be starting) becomes the current run of runId's item: same key, same slot (max_active is not charged twice), and the item stays running; the fan-out ends only when the last run of the item's chain ends, and the replaced run is not counted as a failure of the item. runId is canceled if it is still active. get_run on the parent shows `children[].previous` (run, status, reason). Callable by the child's manager, the parent's manager or any other agent. Also: start_playbook with `replaces` starts and links in one call; restart_run of a child needs no call (the item follows its run). Refused when runId is not a child of a RUNNING fan-out step (an ended fan-out is not reopened), when newRunId is of another playbook, or already belongs to another item. Idempotent: repeating the same link changes nothing (changed: false); replacing a run that was already replaced by another is refused (pass the current run). Emits fanout.child_replaced.",
       input: z.object({
         runId: IdArg.describe("The child run being replaced"),
         newRunId: IdArg.describe("The run that replaces it"),
@@ -1235,7 +1255,7 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
     defineAgentTool({
       name: "add_fanout_item",
       description:
-        "Add ONE item to a RUNNING fan-out step, live (also while its pool waits on blockers: a pool with `fanout.pool.idle` stays open when only blocked items remain, and an item added then makes it re-plan at once): e.g. a ticket created after the run started, which would otherwise wait for the next refill pass. The plugin starts one more child run of the step's sub-playbook, with the step's inputs, key and workspace_name templates, exactly as for an item of the list or of a refill; it counts against max_active and waits for a slot like any pending item. The item shows in the step's pool.known / pool.pending / pool.active, so a refill pass is told about it and does not propose it again. `item` has the shape of the step's items: a string (or number) key, or a flat object of scalars when the step sets `fanout.key` (pass an object as an object, not as JSON text). Refused when the step is not a fan-out step or not running, when the run is not yours (only the run's manager calls it; a human uses the panel), when the item is not a usable item or its templates do not render, and when its key is already in the fan-out (pending, active or done). Not for starting a run outside the fan-out: that one would sit outside max_active and the pool would not know it. Emits fanout.item_added and a run event fanout_item_added; get_run shows the child.",
+        "Add ONE item to a RUNNING fan-out step. Bounded admission can refuse manual additions, out-of-scope keys and additions over capacity. Additions are live (also while its pool waits on blockers: a pool with `fanout.pool.idle` stays open when only blocked items remain, and an item added then makes it re-plan at once): e.g. a ticket created after the run started, which would otherwise wait for the next refill pass. The plugin starts one more child run of the step's sub-playbook, with the step's inputs, key and workspace_name templates, exactly as for an item of the list or of a refill; it counts against max_active and waits for a slot like any pending item. The item shows in the step's pool.known / pool.pending / pool.active, so a refill pass is told about it and does not propose it again. `item` has the shape of the step's items: a string (or number) key, or a flat object of scalars when the step sets `fanout.key` (pass an object as an object, not as JSON text). Refused when the step is not a fan-out step or not running, when the run is not yours (only the run's manager calls it; a human uses the panel), when the item is not a usable item or its templates do not render, and when its key is already in the fan-out (pending, active or done). Not for starting a run outside the fan-out: that one would sit outside max_active and the pool would not know it. Emits fanout.item_added and a run event fanout_item_added; get_run shows the child.",
       input: z.object({
         runId: IdArg.describe("The parent run (the one with the fan-out step)"),
         stepId: z.string().describe("The fan-out step"),

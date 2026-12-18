@@ -1,0 +1,14 @@
+title: Review a document
+hidden: true
+inputs:
+  document: { type: enum, values: ["README.md","OVERVIEW.md"], required: true }
+outcomes: [clear, needs_revision]
+steps:
+  - id: review
+    inputs: [document]
+    role: { name: doc_reviewer, prompt: "Check {{ inputs.document }} against the current plugin. Report discrepancies with line references." }
+    outputs:
+      findings: { type: string }
+      blocking: { type: boolean }
+    outcomes: [clear, blocking]
+    on: { blocking: { end: needs_revision } }

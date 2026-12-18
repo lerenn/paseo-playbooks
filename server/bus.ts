@@ -14,6 +14,7 @@ export const BusEventSchema = z.object({
   type: z.string(),
   at: z.string(),
   runId: z.string().nullable(),
+  runTree: z.array(z.string()).optional(),
   /** The producer that emitted it. */
   source: z.string(),
   payload: z.record(z.string(), z.unknown()),
@@ -103,13 +104,14 @@ export function checkTypes(defs: EventTypeDef[], types: string[], filter: Record
   }
   const chosen = defs.filter((def) => matchesType(types, def.type));
   const fields = new Set(chosen.flatMap((def) => Object.keys(def.payload.shape)));
+  if (thresholds && fields.has("runId")) fields.add("treeRunId");
   if (thresholds && chosen.some((def) => def.threshold)) fields.add("olderThanMinutes");
   for (const key of Object.keys(filter)) {
     if (!fields.has(key)) throw new BusError(`filter "${key}" is not a field of ${types.join(", ")} (fields: ${[...fields].sort().join(", ")})`);
   }
 }
 
-const SCOPE_KEYS = ["runId", "projectId", "workspaceDir", "playbook"];
+const SCOPE_KEYS = ["runId", "treeRunId", "projectId", "workspaceDir", "playbook"];
 const RARE_TYPES = ["gate.escalated", "run.failed", "run.manager_lost", "step.waiting_manager_stuck", "manager.question_pending", "provider.usage_unavailable", "provider.usage_restored"];
 
 /**
@@ -179,7 +181,7 @@ export class EventBus {
 
   constructor(
     private readonly files: { events: string; subscriptions: string; pending?: string },
-    private readonly options: { capacity?: number; debounceMs?: number } = {},
+    private readonly options: { capacity?: number; debounceMs?: number; lineage?: (id: string) => string[] } = {},
   ) {}
 
   // ------------------------------------------------------------------ registry
@@ -268,6 +270,7 @@ export class EventBus {
     const parsed = def.payload.safeParse(payload);
     if (!parsed.success) throw new BusError(`bad payload for ${type}: ${parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; ")}`);
     const event: BusEvent = { id: `evt-${this.seq + 1}`, seq: ++this.seq, type, at: meta.at ?? new Date().toISOString(), runId: meta.runId ?? null, source: meta.source, payload: parsed.data };
+    if (event.runId && this.options.lineage) event.runTree = this.options.lineage(event.runId);
     this.log.push(event);
     const capacity = this.options.capacity ?? DEFAULT_CAPACITY;
     if (this.log.length > capacity) this.log = this.log.slice(-capacity);
@@ -307,7 +310,9 @@ export class EventBus {
     if (!matchesType(subscription.types, event.type)) return false;
     for (const [key, value] of Object.entries(subscription.filter)) {
       if (key === "olderThanMinutes") continue;
-      if (event.payload[key] !== value) return false;
+      if (key === "treeRunId") {
+        if (typeof value !== "string" || !(event.runTree ?? [event.runId]).includes(value)) return false;
+      } else if (event.payload[key] !== value) return false;
     }
     return !def.threshold || (subscription.filter.olderThanMinutes ?? def.threshold.default) === event.payload.thresholdMinutes;
   }
@@ -369,6 +374,12 @@ export class EventBus {
     await this.ready();
     if (!this.notifiers.has(sink.kind)) throw new BusError(`no notifier for "${sink.kind}"`);
     this.check(types, filter);
+    if (filter.treeRunId) {
+      const match = this.subscriptions.find(s => s.owner === owner && s.sink.kind === sink.kind && s.sink.target === sink.target &&
+        s.delivery === delivery && s.types.length === types.length && s.types.every(t => types.includes(t)) &&
+        Object.keys(s.filter).length === Object.keys(filter).length && Object.entries(filter).every(([k,v]) => s.filter[k] === v));
+      if (match) return match;
+    }
     if (this.subscriptions.filter((subscription) => subscription.owner === owner).length >= MAX_SUBSCRIPTIONS) throw new BusError(`you already hold ${MAX_SUBSCRIPTIONS} subscriptions: unsubscribe_events one first (see list_subscriptions)`);
     const subscription: Subscription = { id: `sub-${Math.random().toString(36).slice(2, 8)}`, owner, sink, types: [...new Set(types)], filter, delivery, createdAt: new Date().toISOString() };
     this.subscriptions.push(subscription);
@@ -427,10 +438,10 @@ export class EventBus {
   // ------------------------------------------------------------------ the recent log
 
   /** Events after `since` (a seq), oldest first; without `since`, the last `limit`. */
-  async recent(query: { since?: number | undefined; types?: string[] | undefined; limit?: number | undefined } = {}): Promise<{ events: BusEvent[]; lastSeq: number; oldestSeq: number | null }> {
+  async recent(query: { treeRunId?: string; since?: number | undefined; types?: string[] | undefined; limit?: number | undefined } = {}): Promise<{ events: BusEvent[]; lastSeq: number; oldestSeq: number | null }> {
     await this.ready();
     const limit = Math.min(Math.max(query.limit ?? 50, 1), this.options.capacity ?? DEFAULT_CAPACITY);
-    let events = this.log.filter((event) => (query.since === undefined || event.seq > query.since) && (!query.types?.length || matchesType(query.types, event.type)));
+    let events = this.log.filter((event) => (!query.treeRunId || (event.runTree ?? [event.runId]).includes(query.treeRunId)) && (query.since === undefined || event.seq > query.since) && (!query.types?.length || matchesType(query.types, event.type)));
     events = query.since === undefined ? events.slice(-limit) : events.slice(0, limit);
     return { events, lastSeq: this.seq, oldestSeq: this.log[0]?.seq ?? null };
   }

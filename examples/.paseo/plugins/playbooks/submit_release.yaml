@@ -1,0 +1,12 @@
+title: Submit a staged release
+description: Queue a change and return the identifiers needed to check its delivery.
+inputs:
+  change: { type: string, required: true }
+outcomes: [queued]
+outputs:
+  pipeline_id: { type: string, value: "{{ steps.submit.outputs.pipeline_id }}" }
+  job_id: { type: string, value: "{{ steps.submit.outputs.job_id }}" }
+steps:
+  - id: submit
+    handoff: { name: staged_release, receipt: true }
+    inputs: { change: ~ }

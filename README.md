@@ -64,6 +64,24 @@ Adoption preserves paused state, pending gates, steps and outputs. Read `get_run
 
 Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
 
+### Monitor a batch
+
+Call `get_run` with `{"runId":"run_abcdef","view":"batch","watch":true}` as soon as the launch returns a run ID.
+A pending launch returns its status and subscription ID with an empty page. Reconcile on `launch.changed`
+or `batch.changed` and check for a subscription ID before relying on notifications.
+One reusable idle subscription covers current and future descendants, including pipeline batches.
+Read pending gates, child states, job receipts and follow-ups. For more than 40 items pass `nextOffset` as
+`offset` until it is null. Use `list_events` with `treeRunId` and `since` set to the first page’s `lastSeq` to
+inspect changes. Refresh the snapshot after notifications or gaps. Use `unsubscribe_events` with the returned
+subscription ID when done. A detached job belongs to its destination pipeline, which has its own watch.
+
+### Route results and track delivery
+
+Use `when: { steps.merge.outcome: head_changed }` to route a nested playbook’s result. Pass the same result
+as an input with `"{{ steps.merge.outcome }}"`. A retry clears the previous result.
+For a detached submission, `handoff: { name: release_trains, receipt: true }` returns `queued` with a
+`job_id` and `pipeline_id`. Only the destination job can confirm delivery.
+
 ### Cancel a run without its automatic retrospective
 
 In the run menu choose **Cancel run…** and then **Cancel and skip automatic retro**.
@@ -124,6 +142,12 @@ steps:
 More: [the PR workflow](examples/.paseo/plugins/playbooks/pr.yaml),
 [the release workflow](examples/.paseo/plugins/playbooks/release.yaml) and
 [all example playbooks](examples/.paseo/plugins/playbooks/).
+
+## Bounded batches
+
+To cap queued and running work together, add `fanout.admission: { limit_input: slots, keys_input: candidates, manual: false }`. The step inputs supply a positive integer up to `max_active` and an optional fixed list of allowed keys. Only the initial list and the refill playbook can admit work with manual additions disabled. Use `pool.refill.initial: true` to check an empty starting list. See the [queue example](examples/.paseo/plugins/playbooks/queue.yaml).
+
+For playbooks with `start.after`, `start.claim: { group: delivery, input: ticket }` reserves one required string key across cooperating entry points in a project. A bounded fan-out can launch that child when its key matches and its single installed check returns ready. Waiting or failed checks leave a visible `not_started` item. Standalone launches keep their deferred checks.
 
 ## Core concepts
 

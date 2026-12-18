@@ -238,6 +238,7 @@ on:
 
 <h2 id="when">Conditional steps</h2>
 <p><code>when</code> runs a step only for some values of the run's inputs (inside a sub-playbook, of the block's inputs): <code>when: { env: prd }</code>, or a list, <code>when: { env: [stg, prd] }</code>. Values are checked against the input's type; there is no expression language. A step whose condition does not hold is <em>skipped</em> as soon as it would be ready, and counts as done for the steps that need it. Its outputs are unset, so a later step may read them only if it has the same <code>when</code>. A <code>when</code> on a playbook step applies to every step of the block.</p>
+<p>After a nested playbook, use <code>when: { steps.merge.outcome: head_changed }</code> or pass <code>"{{ steps.merge.outcome }}"</code> as an entire input. Use <code>on</code> with <code>complete</code> for alternate outcomes that should continue in the parent. A finished block defaults to its first outcome. A skipped block has no result. Re-entry clears the previous result.</p>
 <p><code>when: { loop: "&gt;=2" }</code> tests the step's own loop count instead of an input: a number (equals), a comparison (<code>"&gt;=2"</code>, <code>"&lt;3"</code>, <code>"==1"</code>) or a list (any holds). An input named <code>loop</code> wins over it, and it does not apply to a playbook step.</p>
 <pre><code>steps:
   - id: go
@@ -345,6 +346,14 @@ on:
 <p>A <strong>fan-out step</strong> starts one run of a playbook of the same folder per item, each in its own new workspace with its own manager, at most <code>max_active</code> at once, and completes when all have ended.</p>
 <p><code>background: true</code> creates background workspaces for items and pool refills. Descendant fan-outs inherit background visibility, including those inside inline playbooks.</p>
 <p>Outcomes: <code>all_completed</code>, <code>some_failed</code> (any child failed, was canceled or not started; fails the run unless <code>on</code> routes it) and <code>failure</code>. A failing child never stops its siblings. Outputs: <code>results</code> (list of <code>{key, runId, outcome}</code>), <code>total</code>, <code>started</code>, <code>completed</code>, <code>failed</code>, <code>canceled</code>, <code>not_started</code>, <code>any_failed</code>. A child is never started twice for one key, restarts included. Canceling or failing the parent (or resetting the step) cancels the active children unless <code>cancel_children: false</code>. The run view draws one lane per child, with earlier passes of a loop kept.</p>
+<p><strong>Bounded admission.</strong> The optional admission block limits pending, starting and running children together. Name a declared step input with a positive integer no greater than <code>max_active</code>. The optional keys input restricts work to unique string keys. New admissions stop once all keys have children. Oversized lists fail as a unit. Disable manual additions for checked batches. Restart an original child when a slot is free. Use <code>initial: true</code> under <code>pool.refill</code> to check an empty initial list. That check uses one refill.</p>
+<pre><code>inputs: { slots: "2", keys: '["a","b"]' }
+fanout:
+  playbook: batch_item
+  items: "{{ inputs.keys }}"
+  inputs: { item_id: "{{ item }}", title: "{{ item }}" }
+  max_active: 3
+  admission: { limit_input: slots, keys_input: keys, manual: false }</code></pre>
 <p><strong>Work pools.</strong> A batch fan-out loops back only after every child ended. Add <code>pool</code> and it stays open: each time children finish, a <em>refill pass</em> (a run of a playbook of the folder that lists the items ready now, given the finished keys) adds the items not yet present as new children, queued while <code>max_active</code> is full. One pass runs at a time; endings during a pass make one follow-up pass. The step ends when nothing runs or waits and the last pass added nothing; <code>max_refills</code> (default 20) and the step <code>timeout</code> bound it. A failing pass stops refilling (running children go on) and the step ends with <code>refill_stopped</code>. The pass must be safe to run many times and must use the finished keys.</p>
 <pre><code>- id: work
   needs: [first]
@@ -417,7 +426,9 @@ role: { name: implementer, agent: { tier: worker, mode: bypassPermissions } }</c
 The Runs list shows blockers and offers Dismiss before provisioning is claimed.
 A <code>run</code> condition can require success or any terminal outcome.
 A <code>check</code> condition names an operator-installed evaluator and passes launch inputs.</p>
+<p>Optional <code>start.claim</code> reserves a required string key across playbooks sharing a group in one daemon project. Keys ignore case and surrounding whitespace. Conflicts report the owning run. A deferred launch holds its claim until dismissal, failure or completion. A bounded fan-out may start a matching child with a single installed check. Only a ready result with no blockers can proceed, including for empty arguments. Other results appear as <code>not_started</code>.</p>
 <pre><code>start:
+  claim: { group: delivery, input: ticket }
   after:
     - run: { id: "{{ inputs.upstream_run }}", outcome: success }
     - check: { name: anyshift-prs, inputs: { own: "{{ inputs.pr_urls }}" } }
@@ -532,6 +543,7 @@ steps:
     needs: [change]
     gate: { question: Ship it? }   # a human decides, in the panel</code></pre>
 
+<p>Call <code>get_run</code> with <code>view: "batch"</code> and <code>watch: true</code> to attach one idle watch to the run and its descendants. The watch works during a pending launch, when the page is empty. Refresh on <code>launch.changed</code> and <code>batch.changed</code>. Use <code>nextOffset</code> as <code>offset</code> to read more items. Reconcile from a fresh snapshot after a missed event. Use <code>list_events</code> with <code>treeRunId</code> and <code>since</code> to inspect recent changes. Unsubscribe after the work ends.</p>
 <h2 id="singletons">Singleton playbooks and hand-offs</h2>
 <p>A <strong>singleton playbook</strong> is a pipeline that takes work (<em>jobs</em>) from other runs: one long-lived run per project, in one shared workspace. Its top-level steps are <strong>stages</strong>, ordered by <code>needs</code>; jobs move through them. Its inputs, outputs and outcomes are each job's.</p>
 <pre><code>title: Release trains
@@ -573,7 +585,7 @@ steps:
 <li>Every role must be <code>readonly</code> (batches share one checkout). No <code>concurrency</code>, no <code>after</code>; a singleton is never a sub-playbook or an after-task. When no batch runs, its workspace is fast-forwarded to <code>branch</code> and its playbook read again.</li>
 </ul>
 <p>A <strong>hand-off step</strong> gives a job, and with it the task, to a singleton. It is not a sub-step: once the pipeline has taken the job the step is done and the run goes on (typically it ends there):</p>
-<p>A hand-off has no outputs and no <code>on</code>: the run does not wait for the other playbook and receives nothing back (<code>outputs</code>, <code>on</code> and the old <code>handoff.wait</code> are refused with an error saying so, and reading <code>steps.&lt;id&gt;.outputs.*</code> from it is refused). The plugin starts and completes it with the singleton's first outcome, or <code>failure</code> if the job cannot be handed over. The job then belongs to the pipeline: it survives the run completing, failing, being canceled or reset, and how it ends is recorded on the pipeline only. The run keeps the trace: the hand-off's attempt records the target and the job id, shown on the step in the panel. A hand-off that leads back to its own playbook is refused.</p>
+<p>Set <code>handoff: { name: release_trains, receipt: true }</code> to return <code>queued</code> and the two string outputs <code>pipeline_id</code> and <code>job_id</code>. Inspect that job on the destination pipeline to confirm delivery. By default the step returns the singleton’s first outcome without outputs. Neither form accepts custom <code>outputs</code>, <code>on</code> or <code>handoff.wait</code>. A failed submission returns <code>failure</code>. The job belongs to the pipeline and survives cancellation or restart of the origin run. A hand-off that leads back to its own playbook is refused.</p>
 <p>To rework an ejected job, the batch's manager calls <code>start_playbook</code> with <code>newWorkspace: true</code>: the new run gets its own workspace and Playbook Manager.</p>
 <p>The panel and the Playbooks screen show a singleton's stages (waiting list and current batch) and its batches; a hand-off step shows where its job is.</p>
 </details>

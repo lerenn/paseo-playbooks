@@ -725,3 +725,121 @@ describe("a pool that waits on blockers accepts items (ADR 2026-11-18-pool-wait-
     await until(() => stepOf(ctx, run.id).status === "completed");
   });
 });
+
+describe("bounded admission", () => {
+  function batch(limit = "1", keys = '["a","b"]', initial = "[]", manual = false) {
+    const files = FILES(POOL()
+      .replace("      pool:", `      admission: { limit_input: slots, keys_input: scope, manual: ${manual} }\n      pool:`)
+      .replace("          playbook: refill", "          initial: true\n          playbook: refill"));
+    files["parent.yaml"] = files["parent.yaml"].replace("inputs: [ready, base]",
+      `inputs: { ready: '${initial}', base: main, slots: '${limit}', scope: '${keys}' }`);
+    return files;
+  }
+
+  it("runs a first check for an empty batch, applies the lower limit, then stops at the last key", async () => {
+    const ctx = await setup(batch());
+    const parent = await startParent(ctx);
+    const id = parent.id;
+    await until(() => ctx.created.length === 1);
+    expect(ctx.created[0]?.title).toBe("Refill #1");
+    expect(stepOf(ctx, id).fanout).toMatchObject({ admissionLimit: 1, admissionKeys: ["a", "b"] });
+    await expect(ctx.runtime.addFanoutItem({ runId: id, stepId: "spawn", item: "a", by: "mgr0" })).rejects.toThrow(/requires admission/);
+    const first = await createPass(ctx, 1, "[]");
+    await endPass(ctx, first.id, ["a"]);
+    await until(() => ctx.created.length === 2);
+    const a = await createChild(ctx, 2, "a");
+    await end(ctx, a.id, "completed");
+    await until(() => ctx.created.length === 3);
+    const second = await createPass(ctx, 3, '["a"]');
+    await endPass(ctx, second.id, ["a", "b"]);
+    await until(() => ctx.created.length === 4);
+    const b = await createChild(ctx, 4, "b");
+    expect(kids(ctx, id).map((child) => child.key)).toEqual(["a", "b"]);
+    expect(() => ctx.runtime.checkReplacement(a.id, "child")).toThrow(/bounded admission/);
+    await expect(ctx.runtime.restartRun(a.id, "work", null, "operator")).rejects.toThrow(/all slots are held/);
+    await end(ctx, b.id, "completed");
+    await until(() => stepOf(ctx, id).status === "completed");
+    expect(ctx.created).toHaveLength(4);
+    await expect(ctx.runtime.restartRun(a.id, "work", null, "operator")).rejects.toThrow(/no longer authorizes/);
+  });
+
+  it.each([["a", "b"], ["other"]])("rejects a bad pass as a unit with first key %s", async (...items) => {
+    const ctx = await setup(batch());
+    const { id } = await startParent(ctx);
+    await until(() => ctx.created.length === 1);
+    const pass = await createPass(ctx, 1, "[]");
+    await endPass(ctx, pass.id, items);
+    await until(() => pool(ctx, id).status === "stopped");
+    expect(kids(ctx, id)).toEqual([]);
+    expect(pool(ctx, id).stopReason).toMatch(/admission/);
+  });
+
+  it("counts pending and active items against a manual admission limit", async () => {
+    const ctx = await setup(batch("1", '["a","b"]', '["a"]', true));
+    const { id } = await startParent(ctx);
+    await until(() => ctx.created.length === 1);
+    const snapshot = structuredClone(ctx.store.get(id)!);
+    const child = snapshot.steps.spawn!.fanout!.children[0]!;
+    for (const status of ["pending", "starting", "running"] as const) {
+      child.status = status;
+      expect(() => engine.addFanoutItem(snapshot, "spawn", "b", snapshot.createdAt, null)).toThrow(/admission limit/);
+    }
+    child.status = "failed";
+    expect(() => engine.addFanoutItem(snapshot, "spawn", "c", snapshot.createdAt, null)).toThrow(/outside/);
+    expect(engine.addFanoutItem(snapshot, "spawn", "b", snapshot.createdAt, null).key).toBe("b");
+  });
+
+  it.each([
+    ["0", '["a"]', "[]"], ["3", '["a"]', "[]"], ["1", '["a","a"]', "[]"],
+    ["1", '["a"]', '["b"]'], ["1", '["a","b"]', '["a","b"]'],
+  ])("rejects a bad limit, scope or initial selection: %s %s %s", async (limit, keys, initial) => {
+    const ctx = await setup(batch(limit, keys, initial));
+    const { id } = await startParent(ctx);
+    await until(() => stepOf(ctx, id).status === "failed");
+    expect(ctx.created).toHaveLength(0);
+  });
+});
+
+describe("bounded child preflight", () => {
+  it.each(["ready", "waiting", "blocked", "unavailable", "paused"])("requires an installed ready check (%s)", async status => {
+    const child = CHILD.replace("title: Child", `title: Child
+start:
+  claim: { group: delivery, input: item }
+  after: [{ check: { name: verify, inputs: { dependency: "{{ inputs.dependency }}" } } }]`)
+      .replace("  item: { type:", "  dependency: { type: string, default: '' }\n  item: { type:");
+    const files = FILES(POOL().replace("      pool:", "      admission: { limit_input: slots, manual: false }\n      pool:"));
+    files["parent.yaml"] = files["parent.yaml"].replace("inputs: [ready, base]", `inputs: { ready: '["a"]', base: main, slots: '1' }`);
+    files["child.yaml"] = child;
+    const ctx = await setup(files);
+    if (status !== "unavailable") {
+      const check = path.join(ctx.dir, "verify");
+      const ready = status === "ready" || status === "paused";
+      const result = JSON.stringify({ status: ready ? "ready" : status, blockers: ready ? [] : [{ ref: "source", detail: "unverified" }] });
+      await writeFile(check, `#!/bin/sh
+grep -q '"dependency":""' || exit 1
+echo '${result}'
+`, { mode: 0o700 });
+      await writeFile(path.join(ctx.dir, "start-checks.json"), JSON.stringify({ verify: check }));
+    }
+    const parent = await startParent(ctx);
+    if (status === "paused") {
+      await until(() => ctx.created.length === 1);
+      await ctx.store.mutate(parent.id, current => engine.pauseRun(current, new Date().toISOString()));
+      await expect(createChild(ctx, 1, "a")).rejects.toThrow(/no longer holds/);
+      expect(ctx.store.list().filter(run => run.parent)).toHaveLength(0);
+      return;
+    }
+    if (status === "ready") {
+      await until(() => ctx.created.length === 1);
+      const child = await createChild(ctx, 1, "a");
+      expect(child.parent?.runId).toBe(parent.id);
+      expect(child.playbook.startAfter).toHaveLength(1);
+      await until(() => kid(ctx, parent.id, "a").status === "running");
+      await expect(ctx.runtime.startFromPanel({ workspaceId: "ws0", playbook: "child", inputs: { item: "A", base: "other" }, force: false })).rejects.toThrow(/already claimed/);
+    } else {
+      await until(() => stepOf(ctx, parent.id).status === "completed");
+      expect(kid(ctx, parent.id, "a").status).toBe("not_started");
+      expect(ctx.created).toHaveLength(0);
+    }
+  });
+});

@@ -51,6 +51,10 @@ export function parseList(value: unknown): { ok: true; items: ListItem[]; text: 
 
 /** Follows a dotted path. Keys may contain dots themselves (steps of a sub-playbook are "pr.investigate"). */
 export function lookup(context: TemplateContext, path: string): unknown {
+  const result = /^steps\.(.+)\.outcome$/.exec(path);
+  if (result && context.blockOutcomes && Object.hasOwn(context.blockOutcomes as object, result[1]!)) {
+    return (context.blockOutcomes as Record<string, string>)[result[1]!];
+  }
   const parts = path.split(".");
   let current: unknown = context;
   let i = 0;
