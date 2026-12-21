@@ -273,6 +273,8 @@ const RawPlaybookStepSchema = z.object({ name: z.string().min(1) }).strict();
 const RawHandoffStepSchema = z
   .object({
     name: z.string().min(1),
+    /** Return the durable queue receipt instead of the pipeline's nominal outcome. */
+    receipt: z.boolean().optional(),
     /** Removed (a hand-off never waits): read only to refuse it with what to write instead. */
     wait: z.unknown().optional(),
   })
@@ -293,6 +295,15 @@ const RawFanoutStepSchema = z
     workspace_name: z.string().min(1).optional(),
     /** At most this many child runs active at once. Default 1. */
     max_active: z.number().int().positive().max(50).default(1),
+    /** Bound all outstanding items, including those waiting to start. */
+    admission: z.object({
+      /** Declared step input holding a positive integer no greater than max_active. */
+      limit_input: z.string().regex(/^[A-Za-z_][\w-]*$/),
+      /** Optional JSON array of allowed keys. Refills end once every key has been admitted. */
+      keys_input: z.string().regex(/^[A-Za-z_][\w-]*$/).optional(),
+      /** Allow additions through the tool and panel. */
+      manual: z.boolean().default(true),
+    }).strict().optional(),
     /** Cancel the active child runs when the parent run is canceled or fails, or the step is reset. Default true. */
     cancel_children: z.boolean().default(true),
     /** Create background workspaces for this fan-out and its descendants. */
@@ -309,6 +320,8 @@ const RawFanoutStepSchema = z
             inputs: z.record(z.string(), RawScalarSchema.transform(String)).optional(),
             /** The pass playbook's output holding the list of items (same shape as `items`). Default `items`. */
             items_output: z.string().min(1).default("items"),
+            /** Ask for an initial pass if the starting list is empty. */
+            initial: z.boolean().optional(),
             /** Which finished children trigger a pass: `completed` (default) or `ended` (also failed and canceled). */
             after: z.enum(["completed", "ended"]).default("completed"),
             /** At most this many passes. Default 20, at most 500. */
@@ -388,6 +401,7 @@ type MovedField = keyof typeof MOVED_FIELDS;
 const STEP_DESCRIPTION_MAX = 2000;
 
 const RawStepSchema = z.object({
+    skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     id: z.string(),
     /** Full name (details panel, graph); on a playbook step, the block's frame. Default: the id, capitalised. */
     title: z.string().min(1).optional(),
@@ -496,7 +510,7 @@ const RawWorkspaceSchema = z
     /** Archive the run's own Paseo workspace (with its agents) when the run is archived, if nothing is lost. Default true. */
     archive_with_run: z.boolean().optional(),
     /** Archive the workspace of a run that completed or was canceled this long after it ended (a duration such as 6h), or `never`. Default 6h. */
-    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. Without it: `<playbook title>: <first input>`. */
+    /** Title of the workspace a run creates for itself: text with `{input}` placeholders filled from the run's inputs, e.g. `Ship {ticket}`. The default uses the playbook title and a headline from the inputs. */
     title: z.string().min(1).optional(),
     /** Origin branch used to create an ordinary run workspace. */
     base: z.string().refine((value) => value.startsWith("origin/") && branchNameProblem(value.slice("origin/".length)) === null, {
@@ -570,9 +584,9 @@ type RawIsolation = z.infer<typeof RawIsolationSchema>;
 
 /** `manager.mode` / `manager.lifecycle`: the value, or the message that refuses it. */
 function parseManagerMode(value: string): string {
-  if (value === "always_on" || value === "none") return value;
+  if (value === "caller" || value === "dedicated" || value === "always_on" || value === "none") return value;
   if (value === "on_demand") return "`on_demand` is not supported yet (planned; use `always_on` or `none`)";
-  return `"${value}" is not a manager mode: use \`always_on\` (default) or \`none\``;
+  return `"${value}" is not a manager mode: use \`caller\` (default), \`dedicated\`, \`always_on\` or \`none\``;
 }
 
 /** A playbook's isolation over the defaults': the playbook's own fields win, field by field. */
@@ -910,6 +924,7 @@ const RawGroupSchema = z
   .strict();
 
 const RawPlaybookSchema = z.object({
+    skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     title: z.string().optional(),
     description: z.string().optional(),
     /** Left out of the panel's list: for playbooks only meant as sub-playbooks or after-tasks. */
@@ -924,13 +939,23 @@ const RawPlaybookSchema = z.object({
         compact: ManagerCompactSchema.optional(),
         /** The watchdog for a reported step the manager has not acted on. */
         nudge: RawManagerNudgeSchema.optional(),
-        /** `always_on` (default): a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
+        /** `caller` (default) or `dedicated`: a Playbook Manager agent drives the run. `none`: no manager, the plugin drives it. */
         mode: z.string().optional(),
       })
       .strict()
       .optional(),
     /** Conditions applied before provisioning a standalone launch workspace. */
-    start: z.object({ after: StartAfterSchema }).strict().optional(),
+    start: z.object({
+      /** Conditions checked before a new workspace may be provisioned. */
+      after: StartAfterSchema,
+      /** Reserve one work key across opted-in entry points in this project. */
+      claim: z.object({
+        /** Shared namespace for cooperating playbooks. */
+        group: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+        /** Required string input naming this work item. */
+        input: z.string().min(1),
+      }).strict().optional(),
+    }).strict().optional(),
     workspace: RawWorkspaceSchema.optional(),
     auto_archive: RawAutoArchiveSchema.optional(),
     isolation: RawIsolationSchema.optional(),
@@ -979,13 +1004,24 @@ const RawPlaybookSchema = z.object({
     after: z.array(RawAfterSchema).optional(),
   });
 
+const RawSkillsSchema = z.object({
+  /** Inherit ambient provider skills. False restricts the role to listed names. */
+  inherit: z.boolean().optional(),
+  /** Additional skill names usable by this role. */
+  allow: z.array(z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.:-]*$/)).optional(),
+}).strict();
+
 const RawRoleSchema = z.object({
+    /** Role-specific skill policy. */
+    skills: RawSkillsSchema.optional(),
     title: z.string().optional(),
     readonly: z.boolean().default(false),
     agent: RawAgentSchema.optional(),
   });
 
 const RawDefaultsSchema = z.object({
+    /** Default skill policy for step and gate roles. */
+    skills: RawSkillsSchema.optional(),
     /** Named agent settings roles, steps and playbooks reference with `agent: { tier: <name> }`. */
     tiers: z.record(z.string(), RawTierSchema).optional(),
     agent: RawAgentSchema.optional(),
@@ -1157,7 +1193,7 @@ interface RoleLoad {
   errors: string[];
 }
 
-async function loadRole(root: string, relDir: string, id: string, tiers: Tiers): Promise<RoleLoad> {
+async function loadRole(root: string, relDir: string, id: string, tiers: Tiers, policy?: RawDefaults["skills"]): Promise<RoleLoad> {
   const rel = `${relDir}/roles/${id}`;
   if (!ID.test(id)) return { role: null, errors: [`role "${id}": invalid name (lowercase letters, digits, - and _)`] };
   const raw = await readYaml(path.join(root, "roles", id, "role.yaml"), `${rel}/role.yaml`);
@@ -1175,6 +1211,9 @@ async function loadRole(root: string, relDir: string, id: string, tiers: Tiers):
     role: {
       id,
       title: parsed.data.title ?? id,
+      ...((parsed.data.skills?.inherit ?? policy?.inherit ?? true) ? {} : {
+        allowedSkills: [...new Set([...(policy?.allow ?? []), ...(parsed.data.skills?.allow ?? [])])],
+      }),
       readonly: parsed.data.readonly,
       instructions: instructions.trim(),
       agent: agent ?? {},
@@ -1724,7 +1763,7 @@ async function loadRepo(repo: string, root: string, relDir: string, names: strin
   const defaultsErrors = [...mainErrors, ...managerErrors];
   const roleCache = new Map<string, Promise<RoleLoad>>();
   const role = (id: string) => {
-    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults.tiers ?? {}));
+    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults.tiers ?? {}, defaults.skills));
     return roleCache.get(id)!;
   };
   const loads = new Map<string, Promise<Loaded>>();
@@ -2267,7 +2306,8 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         else if (!target.singleton) err(`${where}: handoff: playbook "${targetId}" is not a singleton (add \`singleton: {}\` to it)`);
       }
       if (target?.singleton) handoffs.set(rawStep.id, target);
-      const outcomes = target ? (target.outcomes.includes("failure") ? target.outcomes : [...target.outcomes, "failure"]) : ["success", "failure"];
+      const receipt = typeof rawStep.handoff !== "string" && rawStep.handoff!.receipt;
+      const outcomes = receipt ? ["queued", "failure"] : target ? (target.outcomes.includes("failure") ? target.outcomes : [...target.outcomes, "failure"]) : ["success", "failure"];
       const on: Record<string, Transition> = {};
       let timeoutMs = defaultTimeout;
       if (rawStep.timeout !== undefined) {
@@ -2278,10 +2318,11 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         id: rawStep.id,
         kind: "handoff",
         handoff: qualifyId(folder.repo, targetId),
+        ...(receipt ? { handoffReceipt: true } : {}),
         needs: rawStep.needs,
         prompt: "",
         inputs: {},
-        outputs: {},
+        outputs: receipt ? { pipeline_id: { type: "string" }, job_id: { type: "string" } } : {},
         outcomes,
         retries: rawStep.retries,
         agent: {},
@@ -2368,7 +2409,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
           if (passTarget && !passTarget.outputs[idleRaw.output]) err(`${where}: fanout.pool.idle.output: playbook "${poolId}" has no output "${idleRaw.output}" (it has: ${Object.keys(passTarget.outputs).join(", ") || "none"}); the pass must output whether blocked items remain`);
           idle = { output: idleRaw.output, pollMs: pollMs ?? 10 * 60_000 };
         }
-        pool = { playbook: qualifyId(folder.repo, poolId), inputs: passInputs, itemsOutput: refill.items_output, after: refill.after, maxRefills: refill.max_refills, debounceMs: debounceMs ?? 0, ...(idle ? { idle } : {}) };
+        pool = { playbook: qualifyId(folder.repo, poolId), inputs: passInputs, itemsOutput: refill.items_output, after: refill.after, maxRefills: refill.max_refills, debounceMs: debounceMs ?? 0, ...(idle ? { idle } : {}), ...(refill.initial ? { initial: true } : {}) };
       }
       const outcomeNames = pool ? POOL_OUTCOMES : FANOUT_OUTCOMES;
       const on: Record<string, Transition> = {};
@@ -2407,6 +2448,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
           ...(fan.key !== undefined ? { key: fan.key } : {}),
           ...(fan.workspace_name !== undefined ? { workspaceName: fan.workspace_name } : {}),
           maxActive: fan.max_active,
+          ...(fan.admission ? { admission: { limitInput: fan.admission.limit_input, manual: fan.admission.manual, ...(fan.admission.keys_input ? { keysInput: fan.admission.keys_input } : {}) } } : {}),
           cancelChildren: fan.cancel_children,
           ...(fan.background === true ? { background: true } : {}),
           ...(pool ? { pool } : {}),
@@ -2697,7 +2739,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       const ancestors = ancestorsOf(steps, step.id);
       const after = step.afterTask ? afterContext : undefined;
       const target = handoffs.get(step.id);
-      checkStepRefs(step, steps, ancestors, new Set(blocks.keys()), err);
+      checkStepRefs(step, steps, ancestors, err);
       checkTextRefs(step, ancestors, steps, inputs, err);
       if (sub) wireBlock(step, raw, sub, steps, ancestors, inputs, err, after);
       else if (target) wireBlock(step, raw, target, steps, ancestors, inputs, err, after);
@@ -2813,6 +2855,10 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       for (const step of finalSteps.filter((candidate) => own.has(candidate.id))) {
         for (const [name, wired] of Object.entries(step.inputs)) {
           for (const ref of templateRefs(wired.source)) {
+            const outcome = stepAttemptRef(ref) ? undefined : /^steps\.([a-z][a-z0-9_.-]*)\.outcome$/.exec(ref)?.[1];
+            if (outcome && !own.has(outcome) && !stage.steps.some(id => id.startsWith(`${outcome}.`))) {
+              err(`step "${step.id}": inputs.${name}: reads outcome of another stage "${outcome}"`);
+            }
             const from = stepAttemptRef(ref)?.step ?? /^steps\.([a-z][a-z0-9_.-]*)\.outputs\./.exec(ref)?.[1];
             if (from !== undefined && !own.has(from)) {
               err(`step "${step.id}": inputs.${name}: reads step "${from}" of another stage; a batch only sees its own stage's steps (pass values between stages as job outputs, with settle_job)`);
@@ -2851,6 +2897,10 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   const warden = resolveWarden(pb.warden, defaults.wardenConfig ?? DEFAULT_WARDEN, "warden", err);
   if (pb.start) {
     if (pb.singleton) err("start.after applies only to standalone new-workspace launches.");
+    if (pb.start.claim) {
+      const def = inputs[pb.start.claim.input];
+      if (!def?.required || def.type !== "string") err("start.claim.input must name a required string input");
+    }
     for (const ref of startConditionRefs(pb.start.after)) {
       if (!ref.startsWith("inputs.") || !Object.hasOwn(pb.inputs ?? {}, ref.slice("inputs.".length))) {
         err(`start.after references an unknown launch input: ${ref}`);
@@ -2889,6 +2939,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     ...(pb.pacing ? { paceOnHold: pb.pacing.on_hold } : {}),
     managerMode,
     ...(pb.start ? { startAfter: pb.start.after } : {}),
+    ...(pb.start?.claim ? { startClaim: pb.start.claim } : {}),
     exhaustedForMs: (defaults.providers?.exhausted_for ? parseDuration(defaults.providers.exhausted_for) : null) ?? DEFAULT_EXHAUSTED_FOR_MS,
     onExhausted: defaults.providers?.on_exhausted ?? "fail",
     maxWaitMs: (defaults.providers?.max_wait ? parseDuration(defaults.providers.max_wait) : null) ?? null,
@@ -3073,7 +3124,7 @@ type SourceRef =
 
 /** Why a hand-off has no outputs to read. */
 function noOutputsHint(step: Step): string {
-  return step.kind === "handoff" ? ` (a hand-off gives the job to another playbook and does not wait for it, so it has no outputs)` : "";
+  return step.handoffReceipt ? " (a receipt has only job_id and pipeline_id)" : step.kind === "handoff" ? ` (a hand-off gives the job to another playbook and does not wait for it, so it has no outputs)` : "";
 }
 
 function parseSourceRef(ref: string): SourceRef | null {
@@ -3129,6 +3180,16 @@ function wireStep(
           err(`${where}: inputs.${name}: step "${attempt.step}" must be a role or script step to read its attempt`);
         } else {
           step.inputs[name] = wiring(explicit, false, attemptRef, attempt.field === "number" ? "number" : "string");
+        }
+        continue;
+      }
+      const result = /^steps\.([a-z][a-z0-9_.-]*)\.outcome$/.exec(singleRef(explicit) ?? "");
+      if (result) {
+        const id = result[1]!;
+        if (!ancestors.has(id) && !after?.mainIds.has(id)) {
+          err(`${where}: inputs.${name}: step "${id}" is not one this step needs (directly or not)`);
+        } else {
+          step.inputs[name] = wiring(explicit, false, result[0], "string");
         }
         continue;
       }
@@ -3256,6 +3317,15 @@ function checkFanoutRefs(step: Step, err: (message: string) => void): void {
     }
   };
   check("fanout.items", fan.items, false);
+  if (fan.admission) {
+    const name = fan.admission.limitInput;
+    const input = Object.hasOwn(step.inputs, name) ? step.inputs[name] : undefined;
+    if (!input) err(`${where}: fanout.admission.limit_input must name a declared step input, got "${name}"`);
+    else if (input.type === "list" || input.type === "boolean") err(`${where}: fanout.admission.limit_input "${name}" must provide an integer, got ${input.type}`);
+    const keys = fan.admission.keysInput;
+    if (keys && !Object.hasOwn(step.inputs, keys)) err(`${where}: fanout.admission.keys_input must name a declared step input, got "${keys}"`);
+    else if (keys && !["string", "list", undefined].includes(step.inputs[keys]?.type)) err(`${where}: fanout.admission.keys_input "${keys}" must provide a list of keys`);
+  }
   const source = singleRef(fan.items);
   const sourceInput = source ? /^inputs\.([A-Za-z_][\w-]*)$/.exec(source)?.[1] : undefined;
   if (sourceInput === undefined) err(`${where}: fanout.items must be exactly one reference to a declared input, e.g. "{{ inputs.ready }}" with \`inputs: { ready: "{{ steps.<id>.outputs.<list> }}" }\``);
@@ -3329,7 +3399,7 @@ function expandBlocks(
     const limit = !isAfter.has(blockId) && sub.concurrency !== undefined ? { concurrency: sub.concurrency } : {};
     const on = steps.find((step) => step.id === blockId)!.on;
     const routes = Object.keys(on).length > 0 ? { on } : {};
-    const outcomes = sub.outcomes.length > 1 ? { outcomes: sub.outcomes } : {};
+    const outcomes = sub.outcomes.length > 1 || sub.outcomes[0] !== "success" ? { outcomes: sub.outcomes } : {};
     info[blockId] = { title: titles.get(blockId) ?? sub.title, playbook: sub.id, ...outcomes, ...routes, ...limit };
     for (const [prefix, nested] of Object.entries(sub.blocks)) {
       if (!subSteps.some((step) => step.id.startsWith(`${prefix}.`))) continue;
@@ -3498,7 +3568,7 @@ function mapTargets(transition: Transition, map: (target: string) => string): Tr
  * this step needs (directly or not), which also rules out cycles; an output must exist and each value fit
  * its type; an outcome must be one the step can end with, and a playbook step has none to test.
  */
-function checkStepRefs(step: Step, steps: Step[], ancestors: Set<string>, blockIds: Set<string>, err: (message: string) => void): void {
+function checkStepRefs(step: Step, steps: Step[], ancestors: Set<string>, err: (message: string) => void): void {
   const byId = new Map(steps.map((candidate) => [candidate.id, candidate]));
   const groups: Array<{ at: string; label: string; conditions: When[] }> = [
     { at: `step "${step.id}"`, label: "when", conditions: step.when ?? [] },
@@ -3520,8 +3590,6 @@ function checkStepRefs(step: Step, steps: Step[], ancestors: Set<string>, blockI
           const coerced = coerceValue(def, value);
           if (!coerced.ok) err(`${at}: ${label}.${condition.input}: ${JSON.stringify(value)}: ${coerced.error}`);
         }
-      } else if (blockIds.has(source.id)) {
-        err(`${at}: ${label}.${condition.input}: step "${id}" is a playbook step, which has no outcome of its own to test; test one of its outputs`);
       } else {
         for (const value of condition.values) {
           if (!source.outcomes.includes(value)) err(`${at}: ${label}.${condition.input}: "${value}" is not an outcome of step "${id}" (${source.outcomes.join(", ")})`);

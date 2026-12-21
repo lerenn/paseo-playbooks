@@ -111,7 +111,7 @@ manager:               # settings of the manager agent when Start creates a new 
   mode: default
   compact: { above_tokens: 150000 }  # when to /compact the manager: never | on_step | on_gate_decided | { above_tokens: N } (default shown)
   nudge: { enabled: true, after: 3m, max_interval: 30m }  # prompt an idle manager that leaves a reported step waiting (defaults shown; a playbook's manager.nudge wins)
-  # lifecycle: always_on   # repo-wide default of a playbook's `manager: { mode }`: always_on (default) | none (here `mode` is the manager agent's permission mode)
+  # lifecycle: caller   # repo-wide default of a playbook's `manager: { mode }`: caller (default) | dedicated | none (here `mode` is the manager agent's permission mode)
 providers:             # provider failover
   exhausted_for: 1h    # an exhausted provider/model is skipped this long, then tried again (default 1h)
   on_exhausted: fail   # when every provider of a role is out of tokens: fail (to the manager, default) | wait (restart by itself)
@@ -132,7 +132,7 @@ workspace:             # what happens to the workspace a run created with newWor
   archive: on_end      # never (default) | on_end: archive it when the run completes or is canceled
   keep_failed: true    # keep it when the run failed or lost its manager (default true)
   archive_with_run: true   # archiving a run also archives the workspace it created, when safe: no uncommitted changes (default true)
-  title: "Ship {ticket}"   # title of that workspace, {input} filled from the run's inputs, {input|pr} turns PR URLs into owner/repo#n (default "<playbook title>: <first input>"; an unfilled placeholder keeps the default)
+  title: "Ship {ticket}"   # title of that workspace, {input} filled from the run's inputs, {input|pr} turns PR URLs into owner/repo#n (fallback after an unfilled template uses the playbook title plus request, ticket or first nonblank, non-boolean input)
   metadata: { "kubernetes-sandbox.execution": { connectionId: standard, profile: docker, privileged: true } }   # passed as `metadata` when the run creates its workspace (new workspace, fan-out child, scheduled start); read by other plugins; string keys, JSON values, no templates, <= 20 keys and 4 KB; the defaults file's keys are merged under the playbook's
   archive_after: 6h        # archive the workspace of a completed/canceled run this long after it ended; never = off (default 6h)
 auto_archive:          # archive a finished run and its manager, restartable with restart_run (off by default)
@@ -276,7 +276,7 @@ title: Pull request
 description: Investigate, implement, open a PR and babysit it until it is green.
 agent: { model: claude-opus-5-5 }          # optional playbook-wide settings
 concurrency: 1                             # optional: max active runs (or held blocks) in the project
-manager: { prompt: Check the PR exists before accepting implement., compact: on_step, mode: always_on }  # optional: prompt is added to the manager's instructions; compact overrides the default; mode: none = no manager agent, the plugin drives the run (see "Runs with no manager")
+manager: { prompt: Check the PR exists before accepting implement., compact: on_step, mode: caller }  # optional: prompt is added to the manager's instructions; compact overrides the default; mode: none = no manager agent, the plugin drives the run (see "Runs with no manager")
 workspace: { archive: on_end }             # optional: overrides defaults/main.yaml's workspace block
 permissions: { on_request: escalate }      # optional: overrides defaults/main.yaml's permissions block (authorize | escalate | deny)
 isolation: { mode: worktree, submodules: none }  # optional: each run works in its own git worktree (see "Isolated runs"); the string form `isolation: worktree` also works
@@ -557,6 +557,11 @@ it. It does not apply to a playbook step. Prompts read the same count as `{{ loo
 must come before it through `needs`). A test is a value, a list (any of), or `{ empty: true }` / `{ empty: false }`
 (output unset or empty / set); all tests of a `when` must hold.
 
+A nested playbook also exposes its result. For example, use `when: { steps.merge.outcome: [head_changed, main_ci_failed] }`
+and `inputs: { reason: "{{ steps.merge.outcome }}" }` after `needs: [merge]`. Route the child’s alternate outcomes with
+`on` using `complete` to let the caller continue. Normal completion returns the first declared outcome. A skipped
+block has no result. Re-entering the block clears the previous result.
+
 #### Branches: if / else-if / else
 
 A `branch` step lists cases in order. The plugin takes the first case whose `if` holds (the last has no `if`: the
@@ -602,7 +607,7 @@ nesting), at most 200 items and 32,000 characters. It is stored and rendered as 
 reports one as a JSON array in the last line's `outputs`; an agent reports it as a JSON string.
 
 A **fan-out step** (`fanout:`) starts one run of a playbook of the same folder per item of a list, each in its **own new
-workspace** with its own Playbook Manager, keeps at most `max_active` going, and completes when every run has ended:
+workspace** with the parent manager by default, keeps at most `max_active` going, and completes when every run has ended:
 
 ```yaml
 - id: spawn
@@ -649,6 +654,9 @@ workspace** with its own Playbook Manager, keeps at most `max_active` going, and
 - A child run is never started twice for one key: the plugin records each child (key, run id) in the step before creating
   it. After a daemon restart it follows the recorded children; a child whose creation was cut by the restart is
   `not_started`.
+- To enforce a smaller limit supplied at launch, use `admission: { limit_input: slots, keys_input: keys, manual: false }` under `fanout`. Declare the referenced step inputs. The positive integer slot count cannot exceed `max_active` and includes pending, starting and running children. A list that exceeds the available slots fails as a unit. The optional keys input is a JSON list of 1–200 unique nonempty string keys, each at most 100 characters with no surrounding whitespace. It restricts every admission path. Refills end when all keys have been admitted. With `after: ended`, a child that could not start also frees a slot for scoped work. Child failure still counts in the join.
+- `manual` defaults to true. Disable it for checked batches to prevent the panel or a manager from adding unchecked work. Bounded batches use `restart_run` on the original child to preserve its inputs. Wait for a free slot and any running refill to finish before restarting.
+- Set `initial: true` in `fanout.pool.refill` to run a first pass on an empty starting list. That pass counts against `max_refills` and can report blocked items through the existing idle output. Use a fresh check of external prerequisites on every pass.
 - `max_active` counts children being started or running. A child playbook's `concurrency` is respected: a child waits for a
   free slot. Duplicate-run refusal applies (a child with the same inputs as an active run is `not_started`).
 - **Outcomes**: `all_completed` (continues), `some_failed` (any child failed, was canceled or not started; fails the run
@@ -783,6 +791,17 @@ a neutral value such as `none`), or mark it `required: true`. There is no `defau
 - Relation to loops: `on: { more: { goto: … } }` after a batch fan-out still works unchanged. A pool replaces "wait for the
   whole batch, then loop back" for these playbooks: the refill steps live in the pass playbook and run while children run.
 
+### Monitor a batch
+
+Call `get_run` with `{"runId":"run_abcdef","view":"batch","watch":true}` as soon as the launch returns a run ID.
+A pending launch returns its status and subscription ID with an empty page. Reconcile on `launch.changed`
+or `batch.changed` and check for a subscription ID before relying on notifications.
+One reusable idle subscription covers current and future descendants, including pipeline batches.
+Read pending gates, child states, job receipts and follow-ups. For more than 40 items pass `nextOffset` as
+`offset` until it is null. Use `list_events` with `treeRunId` and `since` set to the first page’s `lastSeq` to
+inspect changes. Refresh the snapshot after notifications or gaps. Use `unsubscribe_events` with the returned
+subscription ID when done. A detached job belongs to its destination pipeline, which has its own watch.
+
 ### Singleton playbooks and hand-off steps
 
 A **singleton playbook** is a pipeline that takes work (**jobs**) from other runs: one
@@ -817,8 +836,8 @@ steps:
 ```
 
 - **Stages:** each has a waiting list and runs **one batch at a time**. A batch is an
-  ordinary run of the stage's steps, with its own Playbook Manager in the shared workspace;
-  the stage's previous manager is archived when the next batch leaves. Stages run in
+  ordinary run in the shared workspace. An owned pipeline assigns its conversation to new batches.
+  Only a dedicated batch manager can be retired when the next batch leaves. Stages run in
   parallel.
 - **`queue: { mode }`:** `fifo` (default) takes the oldest waiting job alone; `merge` takes
   every waiting job (a merge queue). Only on a singleton's top-level steps.
@@ -864,8 +883,8 @@ steps:
   (an open job is left alone, `changed: false`); refused for a job that finished with the first outcome or passed every stage, a withdrawn
   job and an ended pipeline. Events: `job.reopened`, then `job.queued` (`via: reopened`).
 - **Hand-off pending (detached jobs that ended):** a handed-off job that a batch settles with an outcome
-  other than the first (`ejected`, `no_deploy`...) is told to nobody: only the batch's manager can start what follows (the
-  playbook's instructions say what, e.g. a rework run). Each such job needs a **follow-up recorded**: `start_playbook` with
+  other than the first (`ejected`, `no_deploy`...) needs a follow-up. The batch manager confirms ownership and
+  gives the job ID to the assigned owner. Only that owner starts corrective work. Each such job needs a **follow-up recorded**: `start_playbook` with
   `forJob: "<jobId>"` (works whether the run starts in a new workspace or, isolated, in yours) records the run it starts; `record_followup { runId, jobId,
   followUpRunId?, note? }` (any agent; `runId` is the pipeline or a batch) records a run started otherwise, or, without
   `followUpRunId`, "none needed" with a `note`. Until then the plugin keeps the batch's manager open (a next batch of the
@@ -956,16 +975,16 @@ pipeline has taken the job the step is done and the run simply goes on (typicall
 ```yaml
   - id: release
     needs: [approve]
-    handoff: { name: release_trains }
+    handoff: { name: release_trains, receipt: true }
     inputs: { pr_url: ~ }             # the singleton's inputs
     timeout: 5m                       # only to hand the job over (or none)
 ```
 
-- A hand-off has **no output** and no `on`: the run does not wait for the other playbook and
-  receives nothing back. `outputs`, `on` and the old `handoff.wait` are refused with an error
-  saying so; reading `steps.<id>.outputs.*` from it is refused too.
-- The plugin starts it and completes it, with the singleton's first outcome; the manager never
-  calls `start_step` or `complete_step` for it. It completes with `failure` only if the job
+- With `receipt: true`, the hand-off returns `queued` and two string outputs, `steps.release.outputs.pipeline_id`
+  and `steps.release.outputs.job_id`. Check the job on that pipeline for the actual delivery result. The receipt
+  persists across recovery of the same submission.
+- By default a hand-off returns the singleton’s first outcome without outputs. In either mode, custom `outputs`,
+  `on` and `handoff.wait` are refused. The plugin starts and completes the step. It fails only if the job
   cannot be handed over (retried within `retries`).
 - The job then belongs to the pipeline: it survives the run completing, failing, being canceled
   or reset, is never withdrawn by it, and how it ends is recorded on the pipeline only (the run
@@ -976,7 +995,7 @@ pipeline has taken the job the step is done and the run simply goes on (typicall
 - A hand-off that leads back to its own playbook is refused.
 - **Rework after an eject:** the batch's manager can start a new run of any playbook with
   `start_playbook(playbook, inputs)`. It gets a new workspace (branched off
-  the pipeline's) and its own Playbook Manager; the batch's manager does not manage it. Write
+  the pipeline's) and a dedicated manager when you pass `managerMode: "dedicated"`. Write
   in the singleton's playbook when to do it, e.g. in the prompt of the step that ejects:
   "after `settle_job(… outcome: ejected)`, call `start_playbook` with playbook `pr-to-prod`,
   inputs `{ pr_urls, ticket }` from the job, and `newWorkspace: true`".
@@ -1078,6 +1097,11 @@ after:
   sets `auto: { on_canceled: true }` (the run keeps its `canceled` status). `manual`
   tasks start on a finished run, in any end state, once: from the panel, or with
   `start_after_task` (`runId`, `taskId`) when the human asks an agent in chat.
+- To skip only an automatic `retro` task backed by the `retro` playbook on cancellation,
+  verify the installed `cancel_run` supports `skipAutomaticRetro`. Read `get_run` and pass
+  `runId`, `reason`, `skipAutomaticRetro: true` and its `seq` as `expectedSeq`.
+  Check for `skippedAutomaticRetro: true`. Never fall back to ordinary cancellation.
+  On a stale request, recheck the run. A restart restores normal triggers.
 - No `needs`. Inside an after-task, `end` completes the task (it ends the playbook it is written in), and `fail`, exhausted retries
   or a rejected gate fail the task only (in a sub-playbook, a nested block's `end` still
   ends only that block).
@@ -1428,9 +1452,41 @@ archived, the run does not fail: a new Playbook Manager takes it over and restar
 steps whose agents were archived too. Archiving the manager itself still fails its active
 run; recover it as above.
 
-## Runs with no manager
+## Choosing a manager
 
-`manager: { mode: none }` (default `always_on`; repo-wide default `manager: { lifecycle: none }` in `defaults/main.yaml`;
+By default, the conversation calling `start_playbook` manages the run, even in a new workspace. One conversation can manage multiple runs. Each wake-up identifies the run and workspace. Include `runId` on every manager command.
+
+The launch option `managerMode` overrides `manager.mode` in YAML, then `manager.lifecycle` in repository defaults. Omit all three for `caller`. A launch without a calling agent uses a dedicated manager. Inline blocks share the containing run. Fan-out children inherit its manager unless configured otherwise. Use `dedicated` (legacy `always_on`) for a separate agent or `none` for plugin-driven execution.
+
+```yaml
+manager: { mode: dedicated }
+```
+
+## Managing runs from another conversation
+
+Use the same local `projectId` for `list_playbooks`, `validate_playbooks` and `start_playbook`. They read the target's verified origin default branch. The caller stays in its own conversation. Omit workspace and checkout arguments when specifying a project. A project coordinator can only target its own project.
+
+For example, launch or claim a release pipeline from a conversation on the same daemon.
+
+```json
+{"playbook":"release_trains","projectId":"my-project","managerMode":"caller"}
+```
+
+A first claim creates the singleton only if absent. Repeating it keeps the workspace, queue, decisions and batches. To transfer a live pipeline, pass `takeOver: true`. Supply `expectedManagerId` to guard against a concurrent change. Automatic handoffs never change ownership. New batches inherit the pipeline conversation. Existing batches retain their managers. Unowned pipelines use separate batch managers.
+
+Use `list_runs` with `managedByMe: true` or `orphaned: true` to find work. For a live owner, `adopt_run` requires both takeover and the manager ID observed with `get_run`. An orphan only needs the run ID.
+
+```json
+{"runId":"run_abcdef","takeOver":true,"expectedManagerId":"previous-agent-id"}
+```
+
+Adoption preserves paused state, pending gates, steps and outputs. Read `get_run` for the current batches, approvals and pending follow-ups. Gate requests, failures, escalations and outstanding follow-ups carry run and job IDs. Enqueueing alone does not wake the owner.
+
+Jobs expose `fromRunId`, `fromStepId`, `fromPlaybook` and `fromManagerAgentId`. For older jobs the plugin uses the source record when available. The pipeline or responsible batch manager may call `notify_origin({jobId, message})`. The result reports `delivered`, `archived` or `unavailable`. The release manager remains responsible for recording follow-up via `forJob` or `record_followup`.
+
+### Runs with no manager
+
+`manager: { mode: none }` (default `caller`; repo-wide default `manager: { lifecycle: none }` in `defaults/main.yaml`;
 `on_demand` is not supported yet) makes a run with no Playbook Manager agent: nobody starts it in chat, and
 `managerAgentId` is empty. The plugin starts the ready agent steps (as top-level agents of the run's workspace, not
 subagents), applies every outcome the step agents report, and opens the gates: a human gate shows in the panel
@@ -1506,3 +1562,18 @@ any terminal result. Use `outcome: success` to require completion.
 requires an operator-installed check on the daemon. A deferred start returns
 the reserved run ID. Use `get_run` with that ID to see blockers, and Dismiss
 in the Runs list to cancel an unclaimed reservation.
+
+Add `start.claim: { group: delivery, input: ticket }` alongside `after` to reserve a
+required string key within a project. All entry points that share the claim must
+declare the same group. The daemon trims the key and ignores case. A conflicting
+launch reports the existing run ID. Inspect its scope before acting. A deferred
+launch keeps its claim until dismissal, failure or completion of the run.
+
+A bounded fan-out can start a claimed child with one installed check when the
+child key matches the claim input. The check runs even for empty arguments.
+Only a ready result with no blockers proceeds. A `not_started` item requires
+reconciliation. Restarting a child requires its original live pool and a slot.
+
+## Role skills
+
+Set `skills: { inherit: false, allow: [] }` in defaults/main.yaml to tell step and gate agents to ignore ambient skills. Add `skills: { allow: [qa] }` in role.yaml to extend the default list. A role can override inherit. Omission preserves provider behavior. This is system prompt guidance. The provider may still list skills and files remain accessible.

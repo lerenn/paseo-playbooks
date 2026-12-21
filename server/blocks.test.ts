@@ -349,6 +349,38 @@ describe("end inside a sub-playbook block", () => {
     expect(r.loopTotals["next->fix.qa"]).toBe(2);
   });
 
+  it("resets a block's loop counters when an outer loop returns before the block", async () => {
+    const dir = await folder({
+      "fix.yaml": "steps:\n  - id: qa\n    role: { name: reviewer }\n    outcomes: [pass, retry]\n    on:\n      retry: { goto: qa, max_loops: 1 }\n",
+      "all.yaml": "steps:\n  - id: start\n    role: { name: reviewer }\n  - id: fix\n    playbook: { name: fix }\n    needs: [start]\n  - id: next\n    needs: [fix]\n    role: { name: reviewer }\n    outcomes: [done, more]\n    on:\n      more: { goto: start, max_loops: 5 }\n",
+    });
+    const entry = (await loadPlaybooks(dir)).entries.find((candidate) => candidate.id === "all")!;
+    expect(entry.errors).toEqual([]);
+    let clock = 0;
+    const now = () => new Date(Date.UTC(2026, 10, 2, 12, 0, clock++)).toISOString();
+    const r: Run = newRun({ id: "run_n", playbook: entry.playbook!, workspaceId: "ws", workspaceDir: "/tmp", projectId: "p", branch: null, managerAgentId: "m", inputs: {}, now: now() });
+    const finish = (stepId: string, outcome: string) => {
+      const agentId = `a-${stepId}-${clock}`;
+      startAttempt(r, stepId, { agentId, brief: "", now: now(), readonlySnapshot: null });
+      recordReport(r, agentId, { outcome, summary: "ok", outputs: {} }, now());
+      endTurn(r, agentId, { turnEnd: "completed", lastMessage: null, now: now() });
+      return completeStep(r, stepId, { outcome, now: now() });
+    };
+    finish("start", "success");
+    finish("fix.qa", "retry");
+    finish("fix.qa", "pass");
+    finish("next", "more");
+    // Second pass: the block's internal loop starts with its budget fresh.
+    finish("start", "success");
+    finish("fix.qa", "retry");
+    expect(r.gates.filter((gate) => gate.kind === "loop_limit")).toEqual([]);
+    expect(r.status).not.toBe("waiting_gate");
+    expect(r.steps["fix.qa"]!.status).toBe("ready");
+    finish("fix.qa", "pass");
+    finish("next", "done");
+    expect(r.status).toBe("completed");
+  });
+
   it("still opens the outer loop-limit gate when the block is re-entered too often", async () => {
     const dir = await folder({
       "fix.yaml": "steps:\n  - id: qa\n    role: { name: reviewer }\n",

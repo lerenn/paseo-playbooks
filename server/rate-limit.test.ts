@@ -215,6 +215,21 @@ steps:
     expect(admittedRunIds(runs, null)).toBeNull();
   });
 
+  it("resolves a nested fan-out's playbook owner through the whole parent chain", async () => {
+    const [root, child, grandchild] = await mk(3);
+    child!.parent = { runId: root!.id, stepId: "a", key: "child" };
+    grandchild!.parent = { runId: child!.id, stepId: "a", key: "grandchild" };
+    const runs = [root!, child!, grandchild!];
+    expect([...admittedRunIds(runs, 1)!]).toEqual(["r0"]);
+    expect(limitVerdict(grandchild!, runs, { steps: null, playbooks: 1 }, 0)).toBeNull();
+    expect(limitVerdict(child!, runs, { steps: null, playbooks: 1 }, 0)).toBeNull();
+
+    // An orphan chain (no existing ancestor to reach) keeps the previous behaviour: held by the cap.
+    const [orphan] = await mk(1);
+    orphan!.parent = { runId: "missing", stepId: "a", key: "orphan" };
+    expect(limitVerdict(orphan!, [orphan!], { steps: null, playbooks: 1 }, 0)).toMatchObject({ kind: "playbooks" });
+  });
+
   it("records a hold once and its end", async () => {
     const [run] = await mk(1);
     const hold = { kind: "quota" as const, reason: "claude weekly high", provider: "claude", window: "weekly", retryAt: null };

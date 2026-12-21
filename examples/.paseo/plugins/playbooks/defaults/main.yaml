@@ -54,3 +54,4 @@ warden: { enabled: false }
 #     draft_idle: { after: 7d }
 #     repos: { names: [your-org/app, your-org/infra], from_runs: true }   # scan several repositories (default: the project root's)
 #     failed_run: { playbooks: [release, handoff], within: 24h }          # a failed run or step of these playbooks, sent with the step and error
+# Optional role guidance – skills: { inherit: false, allow: [] }

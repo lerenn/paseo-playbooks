@@ -1,5 +1,8 @@
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { repairRun } from "./engine";
+import { mkdir, readdir } from "node:fs/promises";
+import { RunSnapshots } from "./guarded-snapshot";
+import { validatePlanningOnly } from "./planning-only";
+import { repairRun, recheckReviews } from "./engine";
+import { bindReviewAuthority, hasReviewGuard, validateReviewLedger, type ReviewAuthority } from "./review-authority";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { pluginDataDir } from "./data-dir";
@@ -15,6 +18,8 @@ import { jobsArea } from "./job-events";
 export const EVENT_AREAS: readonly Area[] = [jobsArea];
 
 export interface StoreOptions {
+  /** Supplied only by an authenticated host integration. Absent by default. */
+  reviewAuthority?: ReviewAuthority;
   /** `event_core` of the user config; tests may set `parity: "throw"` (or env `PLAYBOOKS_EVENT_PARITY=throw`). */
   eventCore?: Partial<Omit<EventCoreConfig, "parity">> & { parity?: EventCoreConfig["parity"] | "throw" };
   /** A stream above this many bytes is compacted at its next append. */
@@ -30,11 +35,13 @@ export function defaultRunsDir(): string {
 }
 
 /**
- * One JSON file per run, written atomically (temp file, then rename). Mutations of a run
+ * Ordinary runs use a JSON file. Guarded runs use a fenced snapshot. Mutations of a run
  * are serialized, so concurrent hooks and tool calls never interleave writes.
  */
 export class RunStore {
+  private readonly snapshots = new RunSnapshots();
   private readonly runs = new Map<string, Run>();
+  private readonly repaired = new Set<string>();
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Writes in flight, awaited by close. */
   private readonly writing = new Set<Promise<void>>();
@@ -43,7 +50,9 @@ export class RunStore {
   private readonly settings: { log: boolean; parity: "warn" | "off" | "throw"; compactBytes: number };
   private readonly listeners: EventListener[] = [];
 
+  private readonly reviewAuthority?: ReviewAuthority;
   constructor(readonly dir: string, options: StoreOptions = {}) {
+    this.reviewAuthority = options.reviewAuthority;
     this.log = new EventLog(dir);
     const parity = options.eventCore?.parity ?? (process.env.PLAYBOOKS_EVENT_PARITY === "throw" ? "throw" : DEFAULT_EVENT_CORE.parity);
     this.settings = { log: options.eventCore?.log ?? DEFAULT_EVENT_CORE.log, parity, compactBytes: options.compactBytes ?? DEFAULT_COMPACT_BYTES };
@@ -88,10 +97,19 @@ export class RunStore {
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     for (const name of await readdir(this.dir)) {
+      if (name.endsWith(".json.fencing") || name.endsWith(".json.captured")) console.error(`[playbooks] unfinished snapshot transition ${name}. Preserve both generations for recovery.`);
       if (!name.endsWith(".json")) continue;
       try {
-        const run = RunSchema.parse(upcastRunNames(JSON.parse(await readFile(path.join(this.dir, name), "utf8"))));
+        const raw = await this.snapshots.read(path.join(this.dir, name));
+        validateReviewLedger(raw);
+        const run = RunSchema.parse(upcastRunNames(raw));
+        if (name !== run.id + ".json") throw new Error("Run identity does not match its file");
+        validateReviewLedger(run, raw);
+        validatePlanningOnly(run);
         const added = repairRun(run);
+        bindReviewAuthority(run, this.reviewAuthority);
+        recheckReviews(run, new Date().toISOString());
+        if (added.length) this.repaired.add(run.id);
         if (added.length > 0) console.warn(`[playbooks] ${run.id}: added the missing state of ${added.length} step(s): ${added.slice(0, 5).join(", ")}${added.length > 5 ? ", ..." : ""}`);
         this.runs.set(run.id, run);
       } catch (error) {
@@ -127,19 +145,37 @@ export class RunStore {
   }
 
   /** Runs one mutation at a time per run, then persists. The callback's result is returned. */
-  mutate<T>(id: string, fn: (run: Run) => T | Promise<T>): Promise<T> {
+  mutate<T>(id: string, fn: (run: Run) => T | Promise<T>, options?: { requirePersistence: boolean; finishCancellation?: boolean }): Promise<T> {
     const previous = this.queues.get(id) ?? Promise.resolve();
     const next = previous.then(async () => {
       const run = this.runs.get(id);
       if (!run) throw new Error(`unknown run "${id}"`);
+      validateReviewLedger(run);
+      validatePlanningOnly(run);
       const working = structuredClone(run);
       repairRun(working);
+      bindReviewAuthority(working, this.reviewAuthority);
       const result = await fn(working);
+      if (working.id !== id) throw new Error("Cannot change run identity");
+      RunSchema.shape.cancellationCleanup.parse(working.cancellationCleanup);
+      if (run.cancellationCleanup && !isDeepStrictEqual(run.cancellationCleanup, working.cancellationCleanup)
+          && !(options?.finishCancellation && !working.cancellationCleanup)) {
+        throw new Error("Cannot erase or replace pending cancellation cleanup");
+      }
+      if (run.planningOnly || working.planningOnly) {
+        if (this.closed || this.repaired.has(id)) throw new Error("Cannot verify planning-only persistence or original step state");
+        if (run.planningOnly && !working.planningOnly) throw new Error("Cannot clear planning only");
+      }
+      validatePlanningOnly(working);
+      recheckReviews(working, new Date().toISOString());
+      validateReviewLedger(working, run);
       accrueWaits(working, new Date().toISOString());
       const events = takeEvents(working);
       // A mutation that changed nothing (a tick with nothing to do) writes nothing: same file, same snapshot.
       if (events.length === 0 && isDeepStrictEqual(run, working)) return result;
       if (events.length > 0) await this.commit(run, working, events);
+      // During shutdown ordinary cleanup can still run in memory. A guarded operation must commit.
+      if (options?.requirePersistence && this.closed) throw new Error("Run store closed before commit");
       await this.write(working);
       this.runs.set(id, working);
       this.observed(id, working);
@@ -159,7 +195,12 @@ export class RunStore {
 
   async create(run: Run): Promise<void> {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
-    await this.write(run);
+    validatePlanningOnly(run);
+    RunSchema.shape.cancellationCleanup.parse(run.cancellationCleanup);
+    bindReviewAuthority(run, this.reviewAuthority);
+    recheckReviews(run, new Date().toISOString());
+    validateReviewLedger(run);
+    await this.write(run, true);
     this.runs.set(run.id, run);
     this.observed(run.id, run);
   }
@@ -216,10 +257,11 @@ export class RunStore {
 
   async delete(id: string): Promise<void> {
     await (this.queues.get(id) ?? Promise.resolve());
+    if (!this.runs.has(id)) throw new Error("Unknown or quarantined run");
+    await this.snapshots.remove(path.join(this.dir, id + ".json"));
     this.runs.delete(id);
     this.observed(id, null);
     this.queues.delete(id);
-    await rm(path.join(this.dir, `${id}.json`), { force: true });
     await this.log.remove(id);
   }
 
@@ -229,14 +271,19 @@ export class RunStore {
     await Promise.allSettled(this.writing);
   }
 
-  private async write(run: Run): Promise<void> {
+  private async write(run: Run, create = false): Promise<void> {
+    if (this.closed && (hasReviewGuard(run) || run.cancellationCleanup)) throw new Error("Cannot persist guards on a closed store");
+    if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);
-    const temp = `${file}.${process.pid}.tmp`;
-    const done = writeFile(temp, `${JSON.stringify(run)}\n`, "utf8").then(() => rename(temp, file));
+    const done = this.snapshots.write(file, run, create);
     this.writing.add(done);
     try {
       await done;
+    } catch (error) {
+      // Never schedule from a stale copy after losing a guarded commit.
+      if (!create && !(await this.snapshots.unchangedOrdinary(file))) this.runs.delete(run.id);
+      throw error;
     } finally {
       this.writing.delete(done);
     }

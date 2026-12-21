@@ -45,8 +45,8 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   const root = path.join(dir, ".paseo/plugins/playbooks");
   await mkdir(root, { recursive: true });
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
-  await writeFile(path.join(root, "iso.yaml"), `title: Iso\nisolation: { mode: worktree }\ninputs:\n  n: { type: string, default: x }\n${STEPS}`);
-  await writeFile(path.join(root, "plain.yaml"), `title: Plain\ninputs:\n  n: { type: string, default: x }\n${STEPS}`);
+  await writeFile(path.join(root, "iso.yaml"), `title: Iso\nmanager: { mode: dedicated }\nisolation: { mode: worktree }\ninputs:\n  n: { type: string, default: x }\n${STEPS}`);
+  await writeFile(path.join(root, "plain.yaml"), `title: Plain\nmanager: { mode: dedicated }\ninputs:\n  n: { type: string, default: x }\n${STEPS}`);
   const store = new RunStore(path.join(dir, "runs"));
   await store.init();
   const managers: Array<{ workspaceId: string; title: string; parent?: string | undefined }> = [];
@@ -554,7 +554,7 @@ describe("start_playbook right after another start with the same inputs", () => 
     let release!: () => void;
     const createGate = new Promise<void>((resolve) => { release = resolve; });
     const { call, store, dir, runtime, archived, send } = await setup({ createGate });
-    await writeFile(path.join(dir, ".paseo/plugins/playbooks/plain.yaml"), `title: Plain\nworkspace: { archive: on_end }\n${STEPS}`);
+    await writeFile(path.join(dir, ".paseo/plugins/playbooks/plain.yaml"), `title: Plain\nmanager: { mode: dedicated }\nworkspace: { archive: on_end }\n${STEPS}`);
     const invoke = async (target: Runtime, name: string, input: unknown) => {
       const tool = runTools(target).find((candidate) => candidate.name === name)!;
       return tool.execute(tool.input.parse(input), { agent: { id: "hub", workspaceId: null } } as never);
@@ -562,6 +562,10 @@ describe("start_playbook right after another start with the same inputs", () => 
     const accepted = await call("project_manager", "ws-hidden", { playbook: "plain" });
     expect(accepted.structuredContent).toMatchObject({ status: "preparing" });
     const runId = accepted.structuredContent!.runId!;
+    const watch = () => invoke(runtime, "get_run", { runId, view: "batch", watch: true });
+    const waiting = await watch();
+    const { subscriptionId } = waiting.structuredContent as { subscriptionId: string };
+    expect(waiting.structuredContent).toMatchObject({ status: "preparing", subscriptionId: expect.any(String), items: [] });
     const subscribe = (id: string) => invoke(runtime, "subscribe_events", { types: ["run.completed"], filter: { runId: id } });
     expect((await subscribe("run_000000")).isError).toBe(true);
     expect((await subscribe(runId)).structuredContent).toMatchObject({ subscription: { filter: { runId } } });
@@ -570,6 +574,11 @@ describe("start_playbook right after another start with the same inputs", () => 
     release();
     await vi.waitFor(async () => expect(await runtime.pendingLaunch(runId)).toMatchObject({ status: "manager-started" }));
     const run = await runtime.startPlaybook({ id: "mgr-1", workspaceId: "new-1", cwd: dir }, "plain", {});
+    expect((await watch()).structuredContent).toMatchObject({ subscriptionId, runs: 1 });
+    const events = (await runtime.bus.recent({ treeRunId: runId, types: ["launch.changed"] })).events;
+    expect(events.map(event => event.payload.status)).toContain("manager-started");
+    expect(events.at(-1)?.payload.status).toBe("saved");
+    await runtime.unsubscribeEvents("hub", subscriptionId);
     expect(run.id).toBe(runId);
     await store.mutate(runId, (current) => {
       const now = new Date().toISOString();
@@ -645,6 +654,36 @@ describe("deferred starts", () => {
     return fixture;
   }
 
+  it("atomically claims work across entry points and agents through deferral, reload, dismissal and replay", async () => {
+    const { call, dir, newWorkspaces, runtime, store, paseo } = await queueFixture();
+    const definition = `start:
+  claim: { group: delivery, input: key }
+  after: [{ run: { id: run_dependency, outcome: success } }]
+inputs: { key: { type: string, required: true }, batch: { type: string } }
+${STEPS}`;
+    for (const name of ["direct", "pool"]) await writeFile(path.join(dir, ".paseo/plugins/playbooks", name + ".yaml"), definition);
+    const requests = [
+      { playbook: "direct", inputs: { key: "Item-1" }, request_id: "direct-one" },
+      { playbook: "pool", inputs: { key: "item-1", batch: "other" }, request_id: "pool-one" },
+    ];
+    const results = await Promise.all(requests.map((request, index) => call("owner" + index, "ws-user", request)));
+    const winner = results.findIndex(r => r.structuredContent?.runId);
+    expect(winner).toBeGreaterThanOrEqual(0);
+    const owner = results[winner]!.structuredContent!.runId!;
+    const loser = 1 - winner;
+    expect(results[loser]!.text).toContain("already claimed by " + owner);
+    expect(await runtime.overviewLaunches()).toHaveLength(1);
+    await runtime.dispose();
+    const restored = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(restored);
+    await restored.attach(paseo as never);
+    expect((await call("owner" + winner, "ws-user", requests[winner]!, restored)).structuredContent).toMatchObject({ runId: owner, reused: true });
+    expect((await call("other", "ws-user", requests[loser]!, restored)).text).toContain("already claimed by " + owner);
+    await restored.dismissLaunch(owner);
+    expect((await call("other", "ws-user", requests[loser]!, restored)).structuredContent).toMatchObject({ status: "deferred" });
+    expect(newWorkspaces).toHaveLength(0);
+  });
+
   it("preserves the reservation and its typed inputs across reload, and remembers dismissal", async () => {
     const { call, dir, newWorkspaces, runtime, store, paseo } = await queueFixture();
     const input = {
@@ -699,6 +738,7 @@ printf '%s' '{"status":"ready"}'
     const { call, dir, runtime, store, paseo } = await queueFixture();
     const check = path.join(dir, "check");
     await writeFile(check, `#!/bin/sh
+cat >/dev/null
 echo checked >> checks
 printf '%s' '{"status":"waiting","blockers":[{"ref":"pr","detail":"open"}],"state":{"dependency":"pr"}}'
 `, { mode: 0o700 });
@@ -769,4 +809,62 @@ printf '%s' '{"status":"ready"}'
     await runtime.reconcileDeferredStarts();
     expect(newWorkspaces).toHaveLength(1);
   });
+});
+
+describe("conversation managers", () => {
+  it("binds two simultaneous workspaces to the caller, routes messages by run and recovers both on archival", async () => {
+    const { call, dir, runtime, managers, store, send } = await setup();
+    await writeFile(path.join(dir, ".paseo/plugins/playbooks/shared.yaml"), `title: Shared\ninputs: { n: {} }\n${STEPS}`);
+    runtime.onTurnStarted("agent");
+    const launches = await Promise.all(["one", "two"].map(n => call("agent", "ws-user", {
+      playbook: "shared", inputs: { n }, waitForPreflightMs: 2000,
+    })));
+    const ids = launches.map(result => result.structuredContent!.runId!);
+    for (const id of ids) expect(store.get(id)).toMatchObject({ managerAgentId: "agent", callerManagerId: "agent", workspaceCreated: true });
+    expect(new Set(ids.map(id => store.get(id)!.workspaceId))).toEqual(new Set(["new-1", "new-2"]));
+    expect(managers).toHaveLength(0);
+    expect(() => runtime.ownedRun("agent", undefined)).toThrow(/runId/);
+    expect(() => runtime.ownedRun("other", ids[0])).toThrow(/another manager/);
+    expect(send).not.toHaveBeenCalled();
+    await runtime.onManagerTurnEnded("agent");
+    await runtime.onManagerTurnEnded("agent");
+    for (const id of ids) expect(send.mock.calls.some(([text]) => text.includes(id) && text.includes(store.get(id)!.workspaceId))).toBe(true);
+    await runtime.onAgentArchived("agent");
+    for (const id of ids) {
+      expect(store.get(id)!.managerAgentId).not.toBe("agent");
+      expect(store.get(id)!.archivedAt).toBeNull();
+    }
+  });
+
+  it.each(["caller", "none"] as const)("overrides dedicated YAML with %s", async managerMode => {
+    const { call, store, managers } = await setup();
+    const launch = await call("agent", "ws-user", { playbook: "plain", managerMode, waitForPreflightMs: 2000 });
+    expect(store.get(launch.structuredContent!.runId!)).toMatchObject({
+      managerAgentId: managerMode === "caller" ? "agent" : "", playbook: { managerMode },
+    });
+    expect(managers.filter(agent => agent.title.startsWith("Playbook Manager"))).toHaveLength(0);
+  });
+});
+
+it("adopts an orphan with a running worker in place and revokes only the transferred run", async () => {
+  const { call, runtime, store, paseo, managers } = await setup();
+  const start = async (n: string) => {
+    const launch = await call("first", "ws-user", { playbook: "plain", inputs: { n }, managerMode: "caller", waitForPreflightMs: 2000 });
+    return launch.structuredContent!.runId!;
+  };
+  const id = await start("a");
+  const sibling = await start("b");
+  await runtime.startStep("first", id, "a", "");
+  const before = store.get(id)!;
+  expect(managers[0]).toMatchObject({ workspaceId: before.workspaceId, parent: undefined });
+  const ref = paseo.agents.ref;
+  vi.spyOn(paseo.agents, "ref").mockImplementation(agentId => agentId === "first" ? {
+    ...ref(agentId), refresh: async () => ({ agent: { ...(await ref(agentId).refresh()).agent, archivedAt: new Date().toISOString() as never } }),
+  } : ref(agentId));
+  const result = await runtime.adoptRun({ id: "next", workspaceId: "ws-user" }, id);
+  expect(result.steps).toEqual(before.steps);
+  expect(result.workspaceId).toBe(before.workspaceId);
+  expect(runtime.ownedRun("first", sibling).id).toBe(sibling);
+  expect(() => runtime.ownedRun("first", id)).toThrow(/another manager/);
+  expect(runtime.ownedRun("next", id).id).toBe(id);
 });

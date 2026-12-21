@@ -1,4 +1,6 @@
-import { openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type PluginIconProps, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
+import { agentTarget, playbookAgents, selectedOnline } from "./host-activity";
+import { needsPeerName, projectLabels } from "./project-names";
+import { getPaseoClient, useHosts, openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type PluginIconProps, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { copyText, Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -194,16 +196,17 @@ interface RegistryProject {
 }
 
 /** The daemon's registered projects, workspace or not: listed on mount and again after each project update. */
-function useRegistryProjects(): RegistryProject[] {
+function useRegistryProjects(hostId: string): RegistryProject[] {
   const paseo = usePaseo();
-  const [projects, setProjects] = useState<RegistryProject[]>([]);
+  type Projects = Awaited<ReturnType<typeof paseo.projects.list>>["projects"];
+  const [projects, setProjects] = useState<Projects>([]);
   useEffect(() => {
     let alive = true;
     const load = () =>
       paseo.projects
         .list()
         .then(({ projects: listed }) => {
-          if (alive) setProjects(listed.map((project) => ({ projectId: project.projectId, label: project.projectCustomName || project.projectDisplayName, root: project.projectRootPath })));
+          if (alive) setProjects(listed);
         })
         .catch((error) => console.error("[playbooks] project list failed", error));
     void load();
@@ -213,7 +216,21 @@ function useRegistryProjects(): RegistryProject[] {
       stop();
     };
   }, [paseo]);
-  return projects;
+  const hosts = useHosts();
+  const peers = projects.some(needsPeerName) ? hosts.filter((h) => h.status === "online" && h.serverId !== hostId) : [];
+  const peerProjects = useQueries({
+    queries: peers.map(({ serverId }) => ({
+      queryKey: ["playbooks", "project-names", serverId],
+      queryFn: async () => (await getPaseoClient(serverId).projects.list()).projects,
+      refetchInterval: 30_000,
+      retry: false,
+    })),
+    combine: (lists) => lists.flatMap((list) => list.isError ? [] : list.data ?? []),
+  });
+  return useMemo(() => {
+    const labels = projectLabels(projects, peerProjects);
+    return projects.map(({ projectId, projectRootPath }) => ({ projectId, label: labels.get(projectId)!, root: projectRootPath }));
+  }, [projects, peerProjects]);
 }
 
 /** The open gates a human is asked for: one still with its role decider (the advisor) is not a question until it escalates. */
@@ -370,7 +387,17 @@ function ToneIcon(props: { tone: Tone; color: string; size?: number }) {
 export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStore }) {
   const { t, locale } = useTranslation(messages);
   const { theme, layout, navigation, store } = props;
-  const workspaces = useWorkspaces();
+  const hosts = useHosts();
+  const [activity, setActivity] = useState(false);
+  const registry = useRegistryProjects(props.host.id);
+  const listedWorkspaces = useWorkspaces();
+  const workspaces = useMemo(() => {
+    const labels = new Map(registry.map(({ projectId, label }) => [projectId, label]));
+    return listedWorkspaces.map((workspace) => ({
+      ...workspace,
+      projectLabel: labels.get(workspace.projectId) ?? workspace.projectLabel,
+    }));
+  }, [listedWorkspaces, registry]);
   const [projectFilter, setProjectFilter] = useState<string | null | undefined>(undefined);
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
   const [showDone, setShowDone] = useState(false);
@@ -399,7 +426,6 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   const queryClient = useQueryClient();
   // Run Playbook: each project's playbooks are listed from its first workspace (the panel's query, same cache key), or from its root checkout when it has none.
   const listDefinitions = useRpc(listPlaybooks);
-  const registry = useRegistryProjects();
   const runProjects = useMemo(() => projectsOf(workspaces, registry), [workspaces, registry]);
   const [refreshTick, setRefreshTick] = useState(0);
   const quotaWorkspaces = useMemo(() => runProjects.filter(({ workspaceId }) => workspaceId !== "").map(({ projectId, workspaceId }) => ({ projectId, workspaceId })), [runProjects]);
@@ -524,6 +550,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           </Text>
     </View>
   );
+  if (activity) return <HostActivity {...props} onBack={() => setActivity(false)} />;
   const onOpenWorkspace = navigation ? (workspaceId: string) => navigation.openWorkspace({ workspaceId }) : undefined;
   const onOpenAgent = navigation ? (agentId: string) => navigation.openAgent({ agentId }) : undefined;
   return (
@@ -575,6 +602,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           {/* The playbook sort sits at the right of the filter row, in the Runs tab only; zIndex so its menu opens over what follows. */}
           <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, zIndex: 50 }}>
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {hosts.length > 1 ? <Chip theme={theme} icon="Server" label={t("cards.hosts.title")} selected={false} onPress={() => setActivity(true)} /> : null}
             <Chip
               theme={theme}
               label={t("cards.chip.allProjects")}
@@ -2019,5 +2047,59 @@ function ProgressLine(props: { theme: Theme; total: number; position: number; ma
         </View>
       ))}
     </View>
+  );
+}
+
+function HostActivity({ theme, navigation, host, onBack }: PluginScreenProps & { onBack(): void }) {
+  const { t } = useTranslation(messages);
+  const hosts = useHosts();
+  const [selected, setSelected] = useState([host.id]);
+  const online = selectedOnline(hosts, selected);
+  const queries = useQueries({
+    queries: online.map(({ serverId }) => ({
+      queryKey: ["playbooks", "host-agents", serverId],
+      queryFn: ({ signal }: { signal: AbortSignal }) => playbookAgents(serverId, getPaseoClient(serverId).agents, signal),
+      refetchInterval: 60_000,
+      retry: false,
+      gcTime: 0,
+    })),
+  });
+  const rows = queries.flatMap(q => q.isError ? [] : q.data ?? [])
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const names = new Map(hosts.map(h => [h.serverId,
+    hosts.some(other => other !== h && other.label === h.label) ? h.label + " · " + h.serverId : h.label || h.serverId]));
+  const muted = { color: theme.colors.foregroundMuted, fontSize: 13 };
+  return (
+    <ScrollView style={{ flex: 1, backgroundColor: theme.colors.surface0 }} contentContainerStyle={{ padding: 16, gap: 12 }}>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+        <Chip theme={theme} label={t("cards.hosts.back")} icon="ArrowLeft" selected={false} onPress={onBack} />
+        <Chip theme={theme} label={t("panel.refresh")} icon="RefreshCw" selected={false} onPress={() => queries.forEach(q => void q.refetch())} />
+      </View>
+      <SectionTitle theme={theme} title={t("cards.hosts.title")} count={rows.length} />
+      <Text style={muted}>{t("cards.hosts.hint")}</Text>
+      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+        {hosts.map(({ serverId, status }) => (
+          <Chip key={serverId} theme={theme} selected={selected.includes(serverId)}
+            label={names.get(serverId) + (status === "online" ? "" : " · " + t("cards.hosts.offline"))}
+            onPress={() => setSelected(ids => ids.includes(serverId) ? ids.filter(id => id !== serverId) : [...ids, serverId])} />
+        ))}
+      </View>
+      {queries.map((q, i) => {
+        const id = online[i]!.serverId;
+        const message = q.isError ? t("cards.hosts.error") : q.isPending ? t("cards.hosts.loading") : !q.data.length ? t("cards.hosts.empty") : null;
+        return message ? <Text key={id} style={muted}>{names.get(id)} · {message}</Text> : null;
+      })}
+      {rows.map(row => (
+        <Pressable key={row.key} disabled={!navigation} accessibilityRole={navigation ? "button" : "text"}
+          style={{ padding: 12, borderRadius: 8, gap: 4, backgroundColor: theme.colors.surface1 }}
+          onPress={() => {
+            const target = agentTarget(hosts, row.serverId, row.agentId);
+            if (target) navigation?.openAgent(target);
+          }}>
+          <Text style={muted}>{names.get(row.serverId)} · {row.status} · {ago(t, row.updatedAt)}</Text>
+          <Text style={{ color: theme.colors.foreground }}>{row.title}{navigation ? " ↗" : ""}</Text>
+        </Pressable>
+      ))}
+    </ScrollView>
   );
 }

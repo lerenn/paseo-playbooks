@@ -3,6 +3,7 @@ hidden: true
 inputs:
   upstream_run: { type: string, required: true }
 start:
+  claim: { group: review, input: upstream_run }
   after:
     - run: { id: "{{ inputs.upstream_run }}", outcome: success }
 steps:

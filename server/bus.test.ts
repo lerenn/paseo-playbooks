@@ -12,7 +12,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-async function makeBus(options: { capacity?: number; debounceMs?: number } = {}, dir?: string) {
+async function makeBus(options: { capacity?: number; debounceMs?: number; lineage?: (id: string) => string[] } = {}, dir?: string) {
   const root = dir ?? (await mkdtemp(path.join(tmpdir(), "bus-")));
   if (!dir) dirs.push(root);
   const bus = new EventBus({ events: path.join(root, "events.json"), subscriptions: path.join(root, "subs.json") }, { debounceMs: 0, ...options });
@@ -189,4 +189,25 @@ describe("manager subscription handoff", () => {
     const next = await makeBus({}, root);
     expect((await next.bus.list("new"))[0]).toMatchObject({ id: sub.id, owner: "new", sink: sink("new"), filter: { color: "red" } });
   });
+});
+
+it("one saved tree subscription follows new descendants, excludes unrelated work and replays after reload", async () => {
+  const { root, bus, delivered } = await makeBus({
+    lineage: (id: string) => id.startsWith("child-") ? [id, "root"] : [id],
+  });
+  bus.register({ type: "run.done", description: "", payload: z.object({ runId: z.string() }), line: e => e.type });
+  checkSubscriptionScope(["run.done"], { treeRunId: "root" });
+  for (let n = 0; n < 25; n++) {
+    await bus.subscribe("agent", sink("agent"), ["run.done"], { treeRunId: "root" });
+    const runId = "child-" + n;
+    await bus.emit("run.done", { runId }, { ...meta, runId });
+  }
+  await bus.emit("run.done", { runId: "outside" }, { ...meta, runId: "outside" });
+  await bus.flush();
+  expect(await bus.list("agent")).toHaveLength(1);
+  expect(delivered).toHaveLength(1);
+  expect(delivered[0]!.seqs).toHaveLength(25);
+  await bus.close();
+  const next = await makeBus({}, root);
+  expect((await next.bus.recent({ treeRunId: "root", since: 20 })).events.map(e => e.seq)).toEqual([21,22,23,24,25]);
 });

@@ -3,6 +3,8 @@
  * applies the returned effects (cancel agents, wake the manager).
  */
 import { descendantsOf } from "../shared/graph";
+import { bindReview, isPlanReview, rememberRejection, reviewAccess, reviewTrial } from "./review-authority";
+import { guardDecider, guardPlanning, holdPlan, mayPlan, reviewable } from "./planning-only";
 import { record } from "./event-core";
 import { blockEntrySteps, blockStepIds, holdsBlock, innermostBlock } from "../shared/slots";
 import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
@@ -10,6 +12,7 @@ import { parse as parseYaml, stringify as toYaml } from "yaml";
 import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, Transition, VarValue, When } from "../shared/types";
 import { isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
+import { canSkipAutomaticRetro } from "../shared/cancellation";
 import { stepPromptBindings, type StepPromptMaterial } from "./step-prompt-delta";
 
 export class EngineError extends Error {}
@@ -51,6 +54,7 @@ export function noteEvent(run: Run, type: string, stepId: string | null, detail:
 
 /** A main step moves while the run is not finished; an after-step while its task runs. */
 function assertLive(run: Run, stepId: string): void {
+  guardPlanning(run, stepId);
   if (isStepLive(run, stepId)) return;
   const task = stepDef(run, stepId).afterTask;
   if (task) {
@@ -132,6 +136,10 @@ export function unsetStrictInputs(playbook: Playbook, given: Record<string, VarV
     const fan = step.fanout;
     if (!fan || step.when?.length) continue;
     const templates: [string, string][] = [["fanout.items", fan.items], ...Object.entries(fan.inputs).map(([name, t]): [string, string] => [`fanout.inputs.${name}`, t])];
+    if (fan.admission) {
+      templates.push(["fanout.admission.limit_input", `{{ inputs.${fan.admission.limitInput} }}`]);
+      if (fan.admission.keysInput) templates.push(["fanout.admission.keys_input", `{{ inputs.${fan.admission.keysInput} }}`]);
+    }
     if (fan.key !== undefined) templates.push(["fanout.key", fan.key]);
     if (fan.workspaceName !== undefined) templates.push(["fanout.workspace_name", fan.workspaceName]);
     for (const [name, t] of Object.entries(fan.pool?.inputs ?? {})) templates.push([`fanout.pool.refill.inputs.${name}`, t]);
@@ -280,6 +288,35 @@ function createRun(input: NewRunInput, inputs: Record<string, VarValue>, kind: "
   return run;
 }
 
+function holdForReview(run: Run, step: Step, now: string, fx?: Effects): boolean {
+  const result = reviewAccess(run, step, stepInputs, now);
+  if (!result || !("reason" in result)) return false;
+  const state = run.steps[step.id]!;
+  state.status = "pending";
+  state.queuedAt = null;
+  if (state.summary !== result.reason) {
+    state.summary = result.reason;
+    log(run, now, "review_blocked", step.id, result.reason);
+    fx?.notes.push(`"${step.id}" blocked. ${result.reason}`);
+  }
+  return true;
+}
+
+/** Also cover persisted ready steps and evidence withdrawn while waiting for capacity. */
+export function recheckReviews(run: Run, now: string): void {
+  if (!run.playbook?.steps.some(isPlanReview)) return;
+  for (const step of run.playbook.steps) {
+    const status = run.steps[step.id]?.status;
+    if (status === "ready" || status === "queued") holdForReview(run, step, now);
+  }
+}
+
+export function requireReview(run: Run, stepId: string, now: string, continuing = false) {
+  const result = reviewAccess(run, stepDef(run, stepId), stepInputs, now, continuing);
+  if (result && "reason" in result) throw new EngineError(result.reason);
+  return result?.receipt;
+}
+
 /**
  * Pending steps whose needs are all completed become ready, except the first steps of a
  * block with `concurrency` while it is not held: those are queued until the runtime admits
@@ -289,6 +326,29 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
   const ready: string[] = [];
   const queued: string[] = [];
   if (run.status === "boarding" || isPipeline(run)) return { ready, queued };
+  // Restricted runs never evaluate general branches, skips, admissions or after-tasks.
+  // For a new plan only, route directly to its reviewer. The adoption script stays
+  // pending with no attempt, fabricated outputs or approval.
+  const p = run.planningOnly;
+  if (p) {
+    if (p.held || isTerminal(run.status)) return { ready, queued };
+    const investigating = run.steps[p.investigation]!.status !== "completed";
+    const id = investigating ? p.investigation : p.review;
+    const state = run.steps[id]!;
+    if (!investigating && (!reviewable(run, p) || state.status === "completed")) {
+      const stop = state.status === "completed" ? p.review : p.investigation;
+      holdPlan(run, stop, run.steps[stop]!.attempts.at(-1)?.outcome ?? "unverified plan", now, fx?.notes ?? []);
+    } else if (state.status === "pending" && mayPlan(run, id) &&
+      (state.waitUntil === null || Date.parse(state.waitUntil) <= Date.parse(now))) {
+      state.waitUntil = null;
+      state.status = "ready";
+      ready.push(id);
+      if (!investigating) log(run, now, "planning_only_review", id, "Review the new plan without checking or adopting PRs");
+    }
+    return { ready, queued };
+  }
+  recheckReviews(run, now);
+  const localFx = fx ?? effects();
   const limited = Object.entries(run.playbook.blocks).filter(([, block]) => block.concurrency !== undefined);
   // A skipped step (its `when` did not match) counts as done, so the steps after it may move too.
   // A branch step that is reached picks its case and completes at once; the steps of the other cases then skip.
@@ -309,6 +369,10 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
     for (const step of run.playbook.steps) {
       const state = run.steps[step.id]!;
       if (state.status !== "pending" || (!step.when && !step.branch) || !isStepLive(run, step.id)) continue;
+      if (state.waitUntil !== null) {
+        if (Date.parse(state.waitUntil) > Date.parse(now)) continue;
+        state.waitUntil = null;
+      }
       if (!step.needs.every((need) => isStepDone(run.steps[need]?.status ?? "pending"))) continue;
       const missed = unmetWhen(run, step);
       if (missed !== null) {
@@ -330,9 +394,9 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
     }
   }
   // A case that ends the flow (the run, or its block) does so now: the steps after it never run.
-  if (ending && fx) {
+  if (ending) {
     log(run, now, "branch_end", ending.stepId, ending.outcome ?? "end");
-    endFrom(run, ending.stepId, ending.outcome, now, fx);
+    endFrom(run, ending.stepId, ending.outcome, now, localFx);
     return { ready, queued };
   }
   for (const step of run.playbook.steps) {
@@ -344,6 +408,7 @@ export function refreshReady(run: Run, now: string, fx?: Effects): { ready: stri
       state.waitUntil = null;
     }
     if (!step.needs.every((need) => { const status = run.steps[need]?.status; return status !== undefined && isStepDone(status); })) continue;
+    if (holdForReview(run, step, now, localFx)) continue;
     const gating = limited.some(([prefix]) => blockEntrySteps(run.playbook, prefix).includes(step.id) && !holdsBlock(run, prefix));
     if (gating) {
       state.status = "queued";
@@ -366,13 +431,14 @@ export function delayedSteps(run: Run): Array<{ stepId: string; due: string }> {
   });
 }
 
-/** Makes ready the steps whose delay is over (a no-op for the others). Returns the steps that became ready. */
-export function releaseDelayed(run: Run, now: string): string[] {
+/** Makes ready the steps whose delay is over (a no-op for the others). Returns the steps that became ready and the effects to apply. */
+export function releaseDelayed(run: Run, now: string): { ready: string[]; effects: Effects } {
   const due = delayedSteps(run).filter((entry) => Date.parse(entry.due) <= Date.parse(now)).map((entry) => entry.stepId);
-  if (due.length === 0) return [];
-  const { ready } = refreshReady(run, now);
+  const fx = effects();
+  if (due.length === 0) return { ready: [], effects: fx };
+  const { ready } = refreshReady(run, now, fx);
   for (const stepId of due) log(run, now, "delay_over", stepId, "the loop-back delay is over");
-  return ready.filter((id) => due.includes(id));
+  return { ready: ready.filter((id) => due.includes(id)), effects: fx };
 }
 
 /** Why a step's `when` does not hold now (e.g. `when env is dev, not prd`), or null when it does. */
@@ -455,7 +521,8 @@ export function queuedSteps(run: Run): string[] {
 
 /** Lets a queued block start: its queued steps become ready. Returns them. */
 export function admitBlock(run: Run, prefix: string, now: string): string[] {
-  if (isTerminal(run.status)) return [];
+  if (run.planningOnly || isTerminal(run.status)) return [];
+  recheckReviews(run, now);
   const admitted = blockStepIds(run.playbook, prefix).filter((id) => run.steps[id]!.status === "queued");
   for (const id of admitted) {
     run.steps[id]!.status = "ready";
@@ -476,14 +543,20 @@ function queueNote(run: Run, queued: string[]): string {
  */
 export function readySteps(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind !== "script" && step.kind !== "handoff" && step.kind !== "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind !== "script" && step.kind !== "handoff" && step.kind !== "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
+    .filter((step) => {
+      const result = reviewAccess(run, step, stepInputs, new Date().toISOString());
+      return !result || !("reason" in result);
+    })
     .map((step) => step.id);
 }
 
 /** Whether the plugin starts this step (an agent step) by itself when it is ready: not opted out with `manage.auto_start: false`, not held. */
 export function autoStarts(run: Run, stepId: string): boolean {
   const step = stepDef(run, stepId);
-  if (step.kind !== "agent") return false;
+  if (step.kind !== "agent" || !mayPlan(run, stepId)) return false;
+  const result = reviewAccess(run, step, stepInputs, new Date().toISOString());
+  if (result && "reason" in result) return false;
   if (isManagerless(run)) return true;
   return step.autoStart !== false && !(run.held ?? []).includes(stepId);
 }
@@ -504,21 +577,21 @@ export function readyList(run: Run, ids: string[]): string {
 /** Ready hand-off steps, which the plugin starts on its own. */
 export function readyHandoffs(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind === "handoff" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind === "handoff" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
     .map((step) => step.id);
 }
 
 /** Ready fan-out steps, which the plugin starts on its own. */
 export function readyFanouts(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind === "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind === "fanout" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
     .map((step) => step.id);
 }
 
 /** Ready script steps, which the plugin starts on its own. */
 export function readyScripts(run: Run): string[] {
   return run.playbook.steps
-    .filter((step) => step.kind === "script" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id))
+    .filter((step) => step.kind === "script" && run.steps[step.id]?.status === "ready" && isStepLive(run, step.id) && mayPlan(run, step.id))
     .map((step) => step.id);
 }
 
@@ -528,8 +601,15 @@ function updateStatus(run: Run): void {
 }
 
 function baseContext(run: Run): Record<string, unknown> & { run: Record<string, unknown> } {
+  const gateStepIds = new Set(run.playbook.steps.filter((step) => step.kind === "gate").map((step) => step.id));
   return {
     playbook: { inputs: run.inputs },
+    // Keep virtual block results separate so "build" cannot shadow "build.compile".
+    blockOutcomes: Object.fromEntries(Object.entries(run.playbook.blocks).flatMap(([prefix, block]) => {
+      const ids = blockStepIds(run.playbook, prefix);
+      if (!ids.some(id => run.steps[id]?.status === "completed") || !ids.every(id => isStepDone(run.steps[id]!.status))) return [];
+      return [[prefix, run.blockOutcomes?.[prefix] ?? block.outcomes?.[0] ?? "success"]];
+    })),
     steps: Object.fromEntries(
       Object.entries(run.steps).map(([id, state]) => {
         const latest = state.attempts.at(-1);
@@ -537,7 +617,9 @@ function baseContext(run: Run): Record<string, unknown> & { run: Record<string, 
         const attempt = settled && latest?.outcome != null && latest.loop === state.loop
           ? { number: latest.n, outcome: latest.outcome }
           : undefined;
-        return [id, { outputs: state.outputs, summary: state.summary, outcome: state.branch ?? latest?.outcome ?? "", attempt }];
+        const gate = gateStepIds.has(id) ? run.gates.findLast((candidate) => candidate.stepId === id && candidate.kind === "gate" && candidate.decidedVia !== null) : undefined;
+        const gateOutcome = gate && gate.status !== "pending" ? gate.status : undefined;
+        return [id, { outputs: state.outputs, summary: state.summary, outcome: state.status === "skipped" ? "" : state.branch ?? gateOutcome ?? attempt?.outcome ?? "", attempt }];
       }),
     ),
     run: { id: run.id, status: run.status, failure: run.failure },
@@ -609,6 +691,13 @@ export function startAttempt(
   if (state.status !== "ready") {
     throw new EngineError(`step "${stepId}" is ${state.status}, not ready (ready now: ${readySteps(run).join(", ") || "none"})`);
   }
+  if (run.planningOnly && (input.guardUnarmed || input.readonlySnapshot === null || isAgentlessAttempt(input.agentId))) {
+    throw new EngineError("Planning only. A guarded agent attempt is required.");
+  }
+  const receipt = requireReview(run, stepId, input.now);
+  if (receipt && (input.brief.trim() || state.feedback?.trim())) {
+    throw new EngineError("Unreviewed implementation instructions. Include them in a fresh plan review.");
+  }
   const values = stepInputs(run, step);
   const timeout = resolveTimeout(step, values);
   if (!timeout.ok) throw new EngineError(timeout.error);
@@ -676,6 +765,8 @@ export function startAttempt(
   state.nextRetry = null;
   if (feedback) sections.push(`Feedback to address (from the previous round):\n${feedback}`);
   if (brief) sections.push(`Brief from the Playbook Manager:\n${brief}`);
+  if (receipt) attempt.reviewReceipt = receipt;
+  bindReview(run, step, attempt, stepInputs);
   state.attempts.push(attempt);
   state.status = "running";
   state.feedback = null;
@@ -690,6 +781,8 @@ export function startAttempt(
  * same attempt a new agent (`retries` untouched).
  */
 export function failOverAttempt(run: Run, stepId: string, input: { target: string; agentId: string; newTarget: string; now: string; reason: string; resumed?: boolean }): void {
+  guardPlanning(run, stepId);
+  requireReview(run, stepId, input.now, true);
   const attempt = currentAttempt(run, stepId)!;
   if (input.resumed) {
     log(run, input.now, "provider_resumed", stepId, `attempt ${attempt.n} restarts on ${input.newTarget} after waiting for tokens`);
@@ -718,6 +811,7 @@ export function setAttemptAgent(attempt: Attempt, agent: AttemptAgent): void {
  * old one in the same attempt (`retries` untouched), with the whole timeout and silence window.
  */
 export function moveAttempt(run: Run, stepId: string, input: { agentId: string; target: string; now: string }): Attempt {
+  requireReview(run, stepId, input.now, true);
   assertLive(run, stepId);
   const state = runStep(run, stepId);
   const attempt = state.attempts.at(-1);
@@ -846,6 +940,9 @@ export function recordReport(
   const found = findAttemptByAgent(run, agentId);
   if (!found) throw new EngineError("this agent is not the current attempt of any step");
   const { stepId, attempt } = found;
+  if (run.planningOnly && (attempt.report || run.steps[stepId]?.status !== "running")) {
+    throw new EngineError("Planning only. A stale or duplicate report cannot replace evidence.");
+  }
   if (attempt.reportToken) {
     if (attempt.reportToken !== attemptToken) {
       throw new EngineError("report refused: use the attemptToken from your current attempt's instructions");
@@ -874,6 +971,7 @@ export function recordReport(
     // Kept as given, for an ask choice that ends the step with `outputs` reading `report.outputs`.
     outputs = partialOutputs(step, report.outputs);
   }
+  if (report.outcome === "revise") rememberRejection(run, step, attempt, report.summary, now);
   attempt.report = { outcome: report.outcome, summary: report.summary, outputs };
   log(run, now, "step_reported", stepId, `${report.outcome}: ${report.summary}`);
   return { stepId };
@@ -925,6 +1023,7 @@ export function endTurn(
  * replaces it; its timeout counts again from now.
  */
 export function reopenAttempt(run: Run, stepId: string, now: string): Attempt {
+  requireReview(run, stepId, now, true);
   assertLive(run, stepId);
   const state = runStep(run, stepId);
   const attempt = state.attempts.at(-1);
@@ -990,6 +1089,7 @@ function outputsFrom(run: Run, context: Record<string, unknown>): Record<string,
 }
 
 function completeRun(run: Run, now: string, fx: Effects): void {
+  if (run.planningOnly) return holdPlan(run, run.planningOnly.review, "end of planning", now, fx.notes);
   run.outputs = outputsFrom(run, baseContext(run));
   finish(run, "completed", "", now, fx);
   const shown = Object.entries(run.outputs).map(([name, value]) => `${name}=${value}`).join(", ");
@@ -1005,6 +1105,7 @@ function failMain(run: Run, detail: string, now: string, fx: Effects): void {
 
 /** Where `end` / `fail` lead: the run for a main step, only its task for an after-step. */
 function endFlow(run: Run, step: Step, status: "completed" | "failed", detail: string, now: string, fx: Effects): void {
+  if (run.planningOnly) return holdPlan(run, step.id, status, now, fx.notes);
   if (step.afterTask) finishTask(run, step.afterTask, status, detail, now, fx);
   else if (status === "completed") completeRun(run, now, fx);
   else failMain(run, detail, now, fx);
@@ -1012,7 +1113,17 @@ function endFlow(run: Run, step: Step, status: "completed" | "failed", detail: s
 
 // ---------------------------------------------------------------- after-tasks
 
-function launchTask(run: Run, taskId: string, now: string): string[] {
+function resetBlockResults(run: Run, steps: Iterable<string>): void {
+  if (!run.blockOutcomes) return;
+  for (const id of steps) {
+    for (const prefix of Object.keys(run.blockOutcomes)) {
+      if (id.startsWith(`${prefix}.`)) delete run.blockOutcomes[prefix];
+    }
+  }
+}
+
+function launchTask(run: Run, taskId: string, now: string, fx: Effects): string[] {
+  if (run.planningOnly) throw new EngineError("Planning only. After-tasks are disabled.");
   const task = afterTaskDef(run, taskId);
   run.after[taskId] = { status: "running", startedAt: now, endedAt: null, detail: null };
   log(run, now, "after_started", null, taskId);
@@ -1023,7 +1134,7 @@ function launchTask(run: Run, taskId: string, now: string): string[] {
     state.branch = null;
     state.completedSeq = null;
   }
-  const { ready } = refreshReady(run, now);
+  const { ready } = refreshReady(run, now, fx);
   return ready.filter((id) => task.steps.includes(id));
 }
 
@@ -1033,9 +1144,10 @@ function afterNote(run: Run, started: string[], ready: string[]): string {
 
 /** Starts the `auto` after-tasks of a run that just completed or failed. */
 function startAutoTasks(run: Run, now: string, fx: Effects): void {
+  if (run.planningOnly) return;
   const auto = run.playbook.after.filter((task) => task.trigger === "auto" && run.after[task.id]?.status === "pending");
   if (auto.length === 0) return;
-  const ready = auto.flatMap((task) => launchTask(run, task.id, now));
+  const ready = auto.flatMap((task) => launchTask(run, task.id, now, fx));
   fx.notes.push(afterNote(run, auto.map((task) => task.id), ready));
 }
 
@@ -1092,7 +1204,7 @@ export function startAfterTask(run: Run, taskId: string, now: string): Effects {
   run.pausedAt = null;
   run.providerSafetyStop = null;
   const fx = effects();
-  const ready = launchTask(run, taskId, now);
+  const ready = launchTask(run, taskId, now, fx);
   fx.notes.push(afterNote(run, [taskId], ready));
   return fx;
 }
@@ -1159,6 +1271,10 @@ function advance(run: Run, stepId: string, now: string, fx: Effects): void {
  */
 function endFrom(run: Run, stepId: string, outcome: string | undefined, now: string, fx: Effects): void {
   const step = stepDef(run, stepId);
+  if (run.planningOnly) {
+    setCompleted(run, stepId, now, fx);
+    return holdPlan(run, stepId, outcome ?? "end", now, fx.notes);
+  }
   const prefix = scopeOf(run, step, stepId);
   if (prefix === null) {
     run.steps[stepId]!.status = "completed";
@@ -1206,6 +1322,7 @@ function endBlock(run: Run, step: Step, prefix: string, outcome: string | undefi
     }
   }
   const block = run.playbook.blocks[prefix];
+  if (outcome) (run.blockOutcomes ??= {})[prefix] = outcome;
   const routed = outcome !== undefined && outcome !== block?.outcomes?.[0];
   fx.notes.push(`${by} ended block "${prefix}"${routed ? ` with "${outcome}"` : ""}${skipped.length ? `; skipped: ${skipped.join(", ")}` : ""}.`);
   const transition = routed ? block?.on?.[outcome!] : undefined;
@@ -1229,15 +1346,26 @@ function endBlock(run: Run, step: Step, prefix: string, outcome: string | undefi
 }
 
 /**
- * A goto from outside a block into it starts the block afresh: the loop counters (and
- * granted allowances) of the transitions inside it go back to 0, so a `max_loops` inside a
- * block holds per pass, not per run. `loopTotals` keeps the cumulative counts.
+ * A goto that crosses a block boundary starts the entered or exited block afresh: the loop
+ * counters (and granted allowances) of the transitions inside it go back to 0, so a
+ * `max_loops` inside a block holds per pass, not per run. A goto inside the same block never
+ * resets it. `loopTotals` keeps the cumulative counts.
  */
 function resetBlockLoops(run: Run, source: string, target: string): void {
-  const parts = target.split(".");
-  for (let i = 1; i < parts.length; i++) {
-    const prefix = `${parts.slice(0, i).join(".")}.`;
-    if (source.startsWith(prefix)) continue;
+  const prefixes = new Set<string>();
+  // A block whose pass already finished starts afresh the next time the flow reaches it,
+  // even when the goto lands on a step before the block instead of inside it.
+  for (const prefix of Object.keys(run.playbook.blocks)) {
+    if (blockStepIds(run.playbook, prefix).every((id) => isStepDone(run.steps[id]!.status))) prefixes.add(`${prefix}.`);
+  }
+  for (const [path, other] of [[target, source], [source, target]] as const) {
+    const parts = path.split(".");
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = `${parts.slice(0, i).join(".")}.`;
+      if (!other.startsWith(prefix)) prefixes.add(prefix);
+    }
+  }
+  for (const prefix of prefixes) {
     for (const counters of [run.loops, run.loopAllowance]) {
       for (const key of Object.keys(counters)) if (key.startsWith(prefix)) delete counters[key];
     }
@@ -1245,11 +1373,15 @@ function resetBlockLoops(run: Run, source: string, target: string): void {
 }
 
 function performGoto(run: Run, source: string, target: string, feedback: string, now: string, fx: Effects, delayMs?: number): void {
+  if (run.planningOnly && target !== run.planningOnly.investigation) {
+    throw new EngineError("Planning only. A loop can only return to investigation.");
+  }
   const key = `${source}->${target}`;
   resetBlockLoops(run, source, target);
   run.loops[key] = (run.loops[key] ?? 0) + 1;
   run.loopTotals[key] = (run.loopTotals[key] ?? 0) + 1;
   const reset = new Set([target, ...descendantsOf(run.playbook.steps, target)]);
+  resetBlockResults(run, reset);
   for (const stepId of reset) {
     const state = run.steps[stepId]!;
     if (state.status === "running") {
@@ -1371,6 +1503,10 @@ export function completeStep(
     throw new EngineError(`outcome "${input.outcome}" is not allowed; use one of: ${step.outcomes.join(", ")}`);
   }
   const attempt = state.attempts.at(-1)!;
+  if (run.planningOnly && (state.status !== "reported" ||
+    (attempt.report?.outcome ?? "failure") !== input.outcome)) {
+    throw new EngineError("Planning only. A matching finished report is required.");
+  }
   const fx = effects();
   const transition = defaultTransition(step, input.outcome);
   const summary = input.summary ?? attempt.report?.summary ?? attempt.lastMessage ?? "";
@@ -1393,6 +1529,7 @@ export function completeStep(
     attempt.turnEnd = attempt.turnEnd ?? "canceled";
     attempt.endedAt = attempt.endedAt ?? input.now;
   }
+  if (input.outcome === "revise") rememberRejection(run, step, attempt, summary, input.now);
   attempt.outcome = input.outcome;
   state.summary = summary || null;
   log(run, input.now, "step_outcome", stepId, input.outcome);
@@ -1411,9 +1548,11 @@ export function autoCompleteBlocker(run: Run, stepId: string, input: { outcome: 
   const step = stepDef(run, stepId);
   if (step.kind !== "agent" || !step.autoComplete?.includes(input.outcome)) return "the outcome is not one the step lists in role.completion.auto";
   if (run.batch || isPipeline(run)) return "a batch's steps are applied by its manager";
-  const trial = structuredClone(run);
+  const trial = reviewTrial(run);
   try {
     completeStep(trial, stepId, input);
+    const blocked = trial.history.find(e => e.seq > run.seq && e.type === "review_blocked");
+    if (blocked) return blocked.detail;
   } catch (error) {
     return `it cannot be applied (${error instanceof Error ? error.message : String(error)})`;
   }
@@ -1448,6 +1587,7 @@ function followOutcome(run: Run, step: Step, outcome: string, summary: string, n
       const infra = state.attempts.filter((a) => a.infraFailure).length;
       const counted = state.attempts.filter((a) => a.turnEnd !== "lost" && !a.infraFailure).length + Math.max(0, infra - MAX_FREE_INFRA_RETRIES);
       if (counted <= step.retries && !state.attempts.at(-1)!.noRetry) {
+        if (holdForReview(run, step, now, fx)) break;
         state.status = "ready";
         state.feedback = summary ? `Previous attempt failed: ${summary}` : null;
         fx.notes.push(`"${step.id}" failed; retry ${counted}/${step.retries} allowed. Ready: ${readyList(run, readySteps(run))}.`);
@@ -1621,6 +1761,7 @@ export function returnGate(run: Run, ref: string, by: string, note: string | nul
 export function startGateDecider(run: Run, gateId: string, agentId: string, now: string): void {
   const gate = run.gates.find((candidate) => candidate.id === gateId);
   if (!gate) return;
+  guardDecider(run, gate, null);
   gate.deciderAgentId = agentId;
   log(run, now, "gate_decider_started", gate.stepId, `${gate.id}: ${deciderText(gate.decider)}, agent ${agentId}`);
 }
@@ -1701,6 +1842,9 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
     if (outputs) state.outputs = outputs;
     const attempt = state.attempts.at(-1);
     if (attempt) {
+      if (picked.outcome === "revise") {
+        rememberRejection(run, step, attempt, decision.comment?.trim() || state.summary || choice.label, decision.now);
+      }
       attempt.outcome = picked.outcome;
       if (step.reuseAgentOnReentry && outputs) attempt.savedOutputs = outputs;
     }
@@ -1756,16 +1900,33 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
   return { gate, alreadyDecided: false, effects: fx };
 }
 
+export interface SkipAutomaticRetro {
+  actor: string;
+  expectedSeq: number;
+}
+
 /**
  * Cancels the run and returns the agents to interrupt. While after-tasks run (the run has
  * ended), cancels them instead: the run's status does not change.
  */
-export function cancelRun(run: Run, reason: string, now: string): Effects {
+export function cancelRun(run: Run, reason: string, now: string, skip?: SkipAutomaticRetro): Effects {
+  if (skip) {
+    if (skip.expectedSeq !== run.seq) throw new EngineError("Run changed. Check get_run before canceling.");
+    if (!skip.actor.trim() || !reason.trim()) throw new EngineError("Skipping the retrospective requires an actor and a reason.");
+    const lastStart = run.history.findLast((event) => event.type === "run_restarted" || (event.type === "after_started" && event.detail === "retro"));
+    if (lastStart?.type === "after_started" || !canSkipAutomaticRetro(run)) throw new EngineError("Expected one pending automatic retro playbook enabled on cancellation.");
+  }
   const fx = effects();
   run.pausedAt = null;
   run.providerSafetyStop = null;
   if (!isTerminal(run.status)) {
     finish(run, "canceled", reason, now, fx);
+    if (skip) {
+      // Make retro ineligible before any other task can launch or refresh the graph.
+      const detail = `Automatic retro skipped on cancellation by ${skip.actor}: ${reason}`;
+      run.after.retro = { status: "canceled", startedAt: null, endedAt: now, detail };
+      log(run, now, "after_skipped", null, detail);
+    }
     skipAutoTasks(run, "the run was canceled", now, true);
     startAutoTasks(run, now, fx);
     return fx;
@@ -1794,6 +1955,7 @@ export function restartRun(run: Run, stepId: string, input: { comment: string | 
   for (const taskId of unstarted) finishTask(run, taskId, "canceled", "restart", now, fx);
   if (unstarted.length > 0) setRateHold(run, null, now);
   const reset = new Set([stepId, ...descendantsOf(run.playbook.steps.filter((step) => !step.afterTask), stepId)]);
+  resetBlockResults(run, reset);
   for (const step of run.playbook.steps) {
     if (step.afterTask) continue;
     const state = run.steps[step.id]!;
@@ -1820,6 +1982,7 @@ export function restartRun(run: Run, stepId: string, input: { comment: string | 
   run.archivedAt = null;
   run.workspaceArchive = null;
   run.seenAt = null;
+  if (run.planningOnly) run.planningOnly.held = null;
   log(run, now, "run_restarted", stepId, `was ${previous}${input.by ? `, by ${input.by}` : ""}${input.comment?.trim() ? `: ${input.comment.trim()}` : ""}`);
   const { ready, queued } = refreshReady(run, now, fx);
   fx.notes.push(`The run (was ${previous}) restarted from "${stepId}". Ready: ${readyList(run, ready) || "none"}.`);
@@ -2791,8 +2954,20 @@ export function activeChildren(state: FanoutState): FanoutChild[] {
 
 /** The pending children to start now: as many as `max_active` leaves room for, in list order. */
 export function childrenToStart(state: FanoutState, maxActive: number): FanoutChild[] {
-  const room = Math.max(0, maxActive - activeChildren(state).length);
+  const room = Math.max(0, Math.min(maxActive, state.admissionLimit ?? maxActive) - activeChildren(state).length);
   return state.children.filter((child) => child.status === "pending").slice(0, room);
+}
+
+/** Recheck under the parent's mutation lock. A pass can have stale capacity by the time it returns. */
+function admissionError(state: FanoutState, fresh: FanoutChild[]): string | null {
+  if (state.admissionLimit === undefined) return null;
+  const outside = state.admissionKeys && fresh.find((child) => !state.admissionKeys!.includes(child.key));
+  if (outside) return `fanout key "${outside.key}" is outside the admission scope`;
+  const count = fresh.length;
+  const held = state.children.filter((child) => !isChildDone(child)).length;
+  return held + count > state.admissionLimit
+    ? `fanout admission limit ${state.admissionLimit}: ${held} pending or active, cannot admit ${count} more`
+    : null;
 }
 
 const MAX_KEY = 100;
@@ -2875,6 +3050,21 @@ export function startFanout(run: Run, stepId: string, input: { agentId: string; 
   if (raw === undefined || raw === "") return fail(`\`items\` gave nothing: ${config.items} is not set`);
   const list = parseList(raw);
   if (!list.ok) return fail(`\`items\` is not a usable list: ${list.error}`);
+  let admissionLimit: number | undefined;
+  let admissionKeys: string[] | undefined;
+  if (config.admission) {
+    const name = config.admission.limitInput;
+    const text = String(values[name] ?? "");
+    admissionLimit = Number(text);
+    if (!/^[1-9]\d*$/.test(text) || admissionLimit > config.maxActive)
+      return fail(`fanout.admission.limit_input "${name}" must be an integer from 1 to ${config.maxActive}`);
+    if (config.admission.keysInput) {
+      const keys = parseList(values[config.admission.keysInput]);
+      if (!keys.ok || !keys.items.length || keys.items.some((key) => typeof key !== "string" || !key || key.length > MAX_KEY || key !== key.trim()) || new Set(keys.items).size !== keys.items.length)
+        return fail(`fanout.admission.keys_input "${config.admission.keysInput}" must be a non-empty list of unique string keys (at most ${MAX_KEY} characters each, no surrounding whitespace)`);
+      admissionKeys = keys.items.map(String);
+    }
+  }
   const children: FanoutChild[] = [];
   const seen = new Map<string, number>();
   for (const [index, item] of list.items.entries()) {
@@ -2884,7 +3074,13 @@ export function startFanout(run: Run, stepId: string, input: { agentId: string; 
     children.push(child);
   }
   state.fanout = { attempt: attempt.n, loop: state.loop, startedAt: input.now, children, pool: config.pool ? { refills: 0, lastRefillAt: null, added: 0, handled: [], wakeAt: null, status: "open", stopReason: null, passes: [] } : null };
-  log(run, input.now, "fanout_started", stepId, `${children.length} item(s), at most ${config.maxActive} active`);
+  if (admissionLimit !== undefined) {
+    state.fanout.admissionLimit = admissionLimit;
+    state.fanout.admissionKeys = admissionKeys;
+    const error = admissionError({ ...state.fanout, children: [] }, children);
+    if (error) return fail(error);
+  }
+  log(run, input.now, "fanout_started", stepId, `${children.length} item(s), at most ${admissionLimit ?? config.maxActive} active`);
   return { error: null };
 }
 
@@ -2983,6 +3179,7 @@ export function replaceFanoutChild(
 export function addFanoutItem(run: Run, stepId: string, item: unknown, now: string, by: string | null): { key: string; index: number } {
   const step = stepDef(run, stepId);
   if (!step.fanout) throw new EngineError(`step "${stepId}" is not a fan-out step`);
+  if (step.fanout.admission?.manual === false) throw new EngineError(`fan-out step "${stepId}" requires admission through its playbook`);
   const state = run.steps[stepId]!;
   const attempt = state.attempts.at(-1);
   if (state.status !== "running" || !state.fanout || !attempt || !isFanoutAttempt(attempt.agentId)) throw new EngineError(`fan-out step "${stepId}" is not running (${state.status}): an item joins only a running fan-out`);
@@ -2997,6 +3194,8 @@ export function addFanoutItem(run: Run, stepId: string, item: unknown, now: stri
   const clash = fanout.children.find((candidate) => candidate.key === child.key);
   if (clash) throw new EngineError(`the key "${child.key}" is already in fan-out step "${stepId}" (${clash.status.replace("_", " ")}): an item is added once`);
   if (child.status === "not_started") throw new EngineError(`the item cannot be added: ${child.error}`);
+  const error = admissionError(fanout, [child]);
+  if (error) throw new EngineError(error);
   fanout.children.push(child);
   // A pool that waits on blockers re-plans for the new item (all adds before the pass starts share one wake-up).
   if (fanout.pool?.status === "open" && step.fanout.pool?.idle && !fanout.pool.wakeAt) fanout.pool.wakeAt = now;
@@ -3015,8 +3214,9 @@ export function poolPassInFlight(state: FanoutState): PoolPass | undefined {
 
 /** Children whose ending no completed pass has accounted for yet and that the pool's `after` counts: what makes a pass due. */
 export function poolTriggers(state: FanoutState, config: PoolConfig): FanoutChild[] {
+  if (state.admissionKeys && state.children.length === state.admissionKeys.length) return [];
   const handled = new Set(state.pool?.handled ?? []);
-  return state.children.filter((child) => !handled.has(child.key) && (child.status === "completed" || (config.after === "ended" && (child.status === "failed" || child.status === "canceled"))));
+  return state.children.filter((child) => !handled.has(child.key) && (child.status === "completed" || (config.after === "ended" && (child.status === "failed" || child.status === "canceled" || (state.admissionKeys && child.status === "not_started")))));
 }
 
 /** The keys of every item that is done (completed, failed, canceled or never started). */
@@ -3029,11 +3229,16 @@ function lastPass(state: FanoutState): PoolPass | undefined {
   return state.pool?.passes.findLast((pass) => pass.status === "completed" || pass.status === "failed" || pass.status === "canceled");
 }
 
+function initialPassDue(state: FanoutState, config: PoolConfig): boolean {
+  return !!config.initial && !state.children.length && !lastPass(state);
+}
+
 /**
  * A pool with `idle` is waiting on blockers: open, no pass runs, nothing unhandled, and the latest pass completed saying blocked items
  * remain. Children may still run (their ending triggers a pass as usual); the fan-out does not end while it waits.
  */
 export function poolWaiting(state: FanoutState, config: PoolConfig | undefined): boolean {
+  if (state.admissionKeys && state.children.length === state.admissionKeys.length) return false;
   const pool = state.pool;
   if (!pool || !config?.idle || pool.status !== "open" || poolPassInFlight(state)) return false;
   const last = lastPass(state);
@@ -3044,6 +3249,7 @@ export function poolWaiting(state: FanoutState, config: PoolConfig | undefined):
 export function poolPassDue(state: FanoutState, config: PoolConfig, nowMs: number): boolean {
   const pool = state.pool;
   if (!pool || pool.status !== "open" || poolPassInFlight(state)) return false;
+  if (initialPassDue(state, config)) return pool.refills < config.maxRefills;
   const triggers = poolTriggers(state, config);
   if (triggers.length === 0) return poolWaitingDue(state, config, nowMs);
   if (pool.refills >= config.maxRefills) return false;
@@ -3082,7 +3288,7 @@ export function beginPass(run: Run, stepId: string, config: PoolConfig, input: {
   const state = run.steps[stepId]!.fanout!;
   const pool = state.pool!;
   // A re-plan of a waiting pool (no child ending behind it) does not count against max_refills: polling for a long wait would exhaust it.
-  const counted = poolTriggers(state, config).length > 0;
+  const counted = initialPassDue(state, config) || poolTriggers(state, config).length > 0;
   const reason = counted ? null : pool.wakeAt ? "an item was added while the pool waited on blockers" : "the pool waited on blockers: periodic re-plan";
   const pass: PoolPass = {
     n: (pool.passes.at(-1)?.n ?? 0) + 1,
@@ -3232,6 +3438,8 @@ export function applyPass(run: Run, stepId: string, config: PoolConfig, outputs:
     fresh.push(built.child);
   }
   // One state change: the children and the pass's record of them, so a crash leaves neither without the other.
+  const error = admissionError(state, fresh);
+  if (error) return fail(error);
   state.children.push(...fresh);
   pass.status = "completed";
   pass.endedAt = now;
@@ -3291,7 +3499,7 @@ export function fanoutJoined(state: FanoutState, config?: NonNullable<Step["fano
   if (!state.children.every(isChildDone)) return false;
   if (!state.pool || !config) return true;
   if (poolPassInFlight(state) || poolWaiting(state, config)) return false;
-  return state.pool.status === "stopped" || poolTriggers(state, config).length === 0;
+  return state.pool.status === "stopped" || (!initialPassDue(state, config) && poolTriggers(state, config).length === 0);
 }
 
 /** The join's result: the outcome (`all_completed`, or `some_failed` when any item did not complete), a summary and the outputs. */

@@ -98,8 +98,9 @@ describe("manager.mode: loading", () => {
   };
   const steps = "steps:\n  - id: a\n    role: { name: implementer }\n";
 
-  it("defaults to always_on, reads none, and a playbook overrides the repository default", async () => {
-    expect((await errorsOf(`title: M\n${steps}`)).playbook!.managerMode).toBe("always_on");
+  it("defaults to caller, reads none, and a playbook overrides the repository default", async () => {
+    expect((await errorsOf(`title: M\n${steps}`)).playbook!.managerMode).toBe("caller");
+    expect((await errorsOf(`title: M\nmanager: { mode: dedicated }\n${steps}`)).playbook!.managerMode).toBe("dedicated");
     expect((await errorsOf(`title: M\nmanager: { mode: none }\n${steps}`)).playbook!.managerMode).toBe("none");
     expect((await errorsOf(`title: M\n${steps}`, "manager: { lifecycle: none }\n")).playbook!.managerMode).toBe("none");
     expect((await errorsOf(`title: M\nmanager: { mode: always_on }\n${steps}`, "manager: { lifecycle: none }\n")).playbook!.managerMode).toBe("always_on");

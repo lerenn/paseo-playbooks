@@ -412,8 +412,14 @@ export function runProviders(run: Run, fallbackProvider: string): string[] {
 /** The hold the global limits put on `run` wanting to start a step now, or null. `reserved` are steps already being started. */
 export function limitVerdict(run: Run, runs: Run[], config: Pick<RateLimitsConfig, "steps" | "playbooks">, reserved: number): HoldVerdict | null {
   const admitted = admittedRunIds(runs, config.playbooks);
-  const root = run.parent ? runs.find((candidate) => candidate.id === run.parent?.runId) : undefined;
-  const owner = root ?? run;
+  let owner = run;
+  const seen = new Set([run.id]);
+  while (owner.parent) {
+    const parent = runs.find((candidate) => candidate.id === owner.parent?.runId);
+    if (!parent || seen.has(parent.id)) break;
+    seen.add(parent.id);
+    owner = parent;
+  }
   if (admitted && !admitted.has(owner.id) && !Object.values(run.steps).some((state) => state.status === "running")) {
     return { kind: "playbooks", reason: `playbook limit reached: ${config.playbooks} run${config.playbooks === 1 ? "" : "s"} at a time; this run waits until one ends or the limit rises`, provider: null, window: null, retryAt: null };
   }

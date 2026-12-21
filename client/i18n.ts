@@ -32,7 +32,7 @@ export const messages = defineTranslations({
       },
       panel: {
         refresh: "Refresh playbooks",
-        tagline: "Turn “what happens next?” into versioned YAML: agents for judgment, scripts for facts, human gates for decisions.",
+        tagline: "Define independent checks and human approvals in versioned YAML. Restart a failed step without repeating completed work.",
         workspaceKept: "Workspace kept until {{when}}: the run failed and can be restarted",
         startWithAgent: "Start {{title}} with this workspace's agent",
         moreStartWays: "More ways to start {{title}}",
@@ -243,7 +243,7 @@ export const messages = defineTranslations({
       },
       panel: {
         refresh: "Actualiser les playbooks",
-        tagline: "Transformez « et ensuite ? » en YAML versionné : des agents pour le jugement, des scripts pour les faits, des validations humaines pour les décisions.",
+        tagline: "Définissez les contrôles indépendants et les validations humaines en YAML versionné. Relancez une étape en échec sans refaire le travail terminé.",
         workspaceKept: "Espace de travail conservé jusqu'à {{when}} : l'exécution a échoué et peut être relancée",
         startWithAgent: "Démarrer {{title}} avec l'agent de cet espace de travail",
         moreStartWays: "Autres façons de démarrer {{title}}",
@@ -453,7 +453,7 @@ export const messages = defineTranslations({
       },
       panel: {
         refresh: "刷新 playbook",
-        tagline: "把“接下来做什么”写成版本化的 YAML：智能体负责判断，脚本负责事实，人工审批负责决策。",
+        tagline: "用版本化的 YAML 定义独立检查和人工审批。失败时可单独重试该步骤，无需重复已完成的工作。",
         workspaceKept: "工作区保留至 {{when}}：该运行已失败，可重新启动",
         startWithAgent: "使用此工作区的智能体开始 {{title}}",
         moreStartWays: "开始 {{title}} 的更多方式",

@@ -2,6 +2,7 @@ title: Docs check
 description: Compare the docs with the code, fix the gaps, review and check in parallel, loop until clean, then a human gate.
 pacing: { on_hold: wait }
 manager:
+  mode: caller
   prompt: In the approve gate's details, list each changed document with one line on what changed.
 
 inputs:
@@ -19,28 +20,17 @@ outputs:
   changes: { type: string }                # auto-matched from the write step
 
 steps:
-  - id: investigate
-    role:
-      name: doc_investigator
-      prompt: |
-        Documents to check: {{ inputs.focus }}
-        Strictness: {{ inputs.strictness }}
-    inputs: [focus, strictness]
-    outputs:
-      gaps: { type: string, description: "Numbered list of doc statements that disagree with the code" }
-      gap_count: { type: number }
-
   - id: write
     role:
       name: doc_writer
       reentry: { reuse_agent: true }
       agent: { mode: acceptEdits }
       prompt: |
-        Fix these gaps in {{ inputs.focus }}:
-        {{ inputs.gaps }}
-    needs: [investigate]
-    inputs: [focus, gaps]
+        Check {{ inputs.focus }} against the code and fix the gaps.
+        Strictness: {{ inputs.strictness }}
+    inputs: [focus, strictness]
     outputs:
+      gaps: { type: string, description: "Numbered list of gaps found before editing, or none" }
       changes: { type: string, description: "What you changed, per file" }
     timeout: 20m
 
@@ -62,13 +52,14 @@ steps:
     role:
       name: consistency_checker
       prompt: |
-        Gaps found earlier:
+        Independently check {{ inputs.focus }} at {{ inputs.strictness }} strictness.
+        Gaps the writer found:
         {{ inputs.gaps }}
 
         Changes made:
         {{ inputs.changes }}
     needs: [write]
-    inputs: [gaps, changes]
+    inputs: [focus, strictness, gaps, changes]
     outputs:
       remaining: { type: string, description: "Gaps still open, or none" }
       all_fixed: { type: boolean }

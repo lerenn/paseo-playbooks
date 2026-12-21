@@ -16,6 +16,7 @@ import {
   archiveRunRpc,
   dismissLaunchRpc,
   cancelRunRpc,
+  cancelWithoutRetroRpc,
   createExampleRpc,
   pauseRunRpc,
   resumeRunRpc,
@@ -119,10 +120,10 @@ export default function contribute(server: PluginServerContext) {
     });
 
   // Tools: report_step_result and read-only validate_playbooks for step agents; manager tools for agents whose workspace has
-  // playbooks (or that already manage a run); common tools for other agents and start_playbook for any
+  // playbooks (or that already manage a run); common tools for other agents and run controls for any
   // workspace agent so it can launch against an explicit checkout even without local playbooks.
   const tools = { manager: managerTools(runtime), common: [getProjectPlaybooksManagerTool(), validateTool(runtime), ...runTools(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)], step: (managerless: boolean) => stepTools(runtime, managerless), projectManager: projectManagerTool(runtime), projectManagerStart: projectManagerStartTools(runtime), gate: gateTool(runtime) };
-  const workspaceStart = tools.manager.filter((tool) => tool.name === "start_playbook");
+  const workspaceStart = tools.projectManagerStart;
   server.before("agent.session_open", async ({ request }, context) => {
     if (request.purpose === "history") return;
     runtime.noteAgentLabels(request.agentId, request.labels);
@@ -134,7 +135,7 @@ export default function contribute(server: PluginServerContext) {
     // A run with no manager (manager.mode: none) also gives its step agents answer_gate, to put a human gate's question in their conversation.
     if (request.labels[STEP_LABEL]) return { ...request, tools: [...request.tools, ...tools.step(runtime.isManagerlessRun(request.labels["playbooks/run"]))] };
     if (request.labels[GATE_LABEL]) return { ...request, tools: [...request.tools, tools.gate] };
-    // The ProjectPlaybooksManager sits on its project's root, which has playbooks: it gets the common tools and list_playbooks / start_playbook, never the rest of a manager's.
+    // The ProjectPlaybooksManager sits on its project's root, which has playbooks: it can manage runs it starts.
     if (request.labels[PROJECT_PLAYBOOKS_MANAGER_LABEL]) return { ...request, tools: [...request.tools, ...tools.common, ...tools.projectManagerStart, tools.projectManager] };
     const manages = runtime.runsOfManager(request.agentId).length > 0 || request.labels["playbooks/manager"] === "true";
     const extra = manages || runtime.hasReservation(request.workspaceId) || (await hasPlaybooks(request.cwd)) ? tools.manager : request.workspaceId ? workspaceStart : [];
@@ -282,9 +283,16 @@ export default function contribute(server: PluginServerContext) {
     return { deferred: true };
   });
   handle(returnGateRpc, async ({ runId, gateId, note, hostLabel }) => ({ returned: await runtime.returnGate(runId, gateId, hostLabel, note?.trim() || null, "human") }));
-  handle(cancelRunRpc, async ({ runId, reason }) => ({
-    status: (await runtime.cancelRun(runId, reason?.trim() || "canceled from the panel", "from the panel")).status,
+  handle(cancelRunRpc, async ({ runId, reason, expectedSeq }) => ({
+    status: (await runtime.cancelRun(runId, reason?.trim() || "canceled from the panel", "from the panel", { expectedSeq })).status,
   }));
+  handle(cancelWithoutRetroRpc, async ({ runId, expectedSeq, reason, hostLabel }) => {
+    const run = await runtime.cancelRun(runId, reason ?? "canceled from the panel", "from the panel", {
+      skipAutomaticRetroBy: hostLabel.trim() ? `panel (${hostLabel.trim()})` : "panel",
+      expectedSeq,
+    });
+    return { status: run.status, skippedAutomaticRetro: true as const };
+  });
   handle(startAfterTaskRpc, async ({ runId, taskId }) => {
     const run = await runtime.startAfterTask(runId, taskId);
     return { status: run.after[taskId]?.status ?? "pending" };

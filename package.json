@@ -1,7 +1,7 @@
 {
   "name": "paseo-playbooks",
   "private": true,
-  "version": "0.222.9",
+  "version": "0.228.0",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW*.md",
@@ -32,6 +32,6 @@
   "dependencies": {
     "yaml": "^2.9.1"
   },
-  "description": "Paseo plugin: Automate multi-agent workflows with YAML playbooks: a manager agent orchestrates a pipeline of subagent steps, in parallel or in loops, up to human approval gates.",
+  "description": "Paseo plugin: A workflow engine for autonomous agents. Define independent checks and human approvals in versioned YAML. Restart a failed step without repeating completed work.",
   "license": "MIT"
 }

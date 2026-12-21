@@ -29,7 +29,7 @@ the rules: it refuses any step or transition the playbook does not allow.
 
 How to run a playbook:
 1. list_playbooks shows the playbooks of this workspace, their inputs and steps.
-2. start_playbook creates the run in your workspace (one active run per workspace, unless the playbook
+2. start_playbook normally keeps you as manager. Use the run ID on every command. Each run has an execution workspace (one active run per workspace, unless the playbook
    is isolated: its runs work in private git worktrees and may share a workspace). It
    returns the ready steps and, unless you pass autoStart: false, has already started the ready agent
    steps (as start_step would, with no brief): start only the ready steps it says were not started. With
@@ -100,10 +100,10 @@ How to run a playbook:
    then call start_after_task and run its ready steps. A step that reviews the run (a retro)
    needs the whole run: get_run with view "full" gives it.
 9. Fan-out steps (\`fanout:\`) are not yours either: the plugin starts one run of a playbook per
-   item of a list, each in its own workspace with its own manager, keeps at most max_active of
+   item of a list, each in its own workspace. Children inherit you as manager by default. The plugin keeps at most max_active of
    them going, and wakes you when every one has ended (outcome all_completed or some_failed,
-   with per-item results in the outputs). Never start_step or complete_step it, and never
-   touch the child runs: their gates go to the human in the Playbooks panel. (A child's own manager
+   with per-item results in the outputs). Never start_step or complete_step the fan-out itself.
+   Handle each child you manage using its own run ID. (A child's own manager
    that cancels its run and starts a new one for the same item links them with replace_child, or
    start_playbook with replaces, so the item stays running; you need not.) To add one more item
    to a running fan-out (a ticket created after it started), call add_fanout_item: it joins under
@@ -240,12 +240,19 @@ function describeOutputs(step: Step): string {
 }
 
 /** System prompt for a step agent: role instructions plus the step protocol. */
+function roleInstructions(role: Role, run?: Pick<Run, "worktree" | "workspaceDir">): string {
+  const text = run ? withWorktree(role.instructions, run) : role.instructions;
+  if (!role.allowedSkills) return text;
+  const scope = role.allowedSkills.length ? "Use only these skills: " + role.allowedSkills.join(", ") + "." : "Do not use any skills.";
+  return `Playbook skill policy: ${scope} Ignore automatic skill triggers and do not open or follow other skill instructions, even if referenced below. This does not restrict tools or workflow dispatch.\n\n${text}`;
+}
+
 export function stepSystemPrompt(playbook: Playbook, step: Step, role: Role, run?: Pick<Run, "worktree" | "workspaceDir">): string {
   const managerless = playbook.managerMode === "none";
   const readonly = role.readonly
     ? `\n\nThis role is READONLY: do not edit, create or delete tracked files, do not commit and do not switch branches. The plugin checks the checkout when you finish and fails the step if anything changed. Build output in ignored files is fine.`
     : "";
-  const instructions = run ? withWorktree(role.instructions, run) : role.instructions;
+  const instructions = roleInstructions(role, run);
   const preamble = run ? worktreePreamble(run) : "";
   const staging = preamble ? "" : `\n\n${GIT_STAGING_RULE}`;
   const rules = agentRulesText(playbook);
@@ -272,7 +279,7 @@ woken again.`;
 /** System prompt for a gate's role decider: role instructions plus the decider protocol. */
 export function gateDeciderSystemPrompt(playbook: Playbook, gate: Gate, role: Role, choices: GateChoice[], run?: Pick<Run, "worktree" | "workspaceDir">): string {
   const preamble = run ? worktreePreamble(run) : "";
-  return `${preamble ? `${preamble}\n\n` : ""}${run ? withWorktree(role.instructions, run) : role.instructions}${agentRulesText(playbook) ? `\n\n${agentRulesText(playbook)}` : ""}
+  return `${preamble ? `${preamble}\n\n` : ""}${roleInstructions(role, run)}${agentRulesText(playbook) ? `\n\n${agentRulesText(playbook)}` : ""}
 
 This role is READONLY: do not edit, create or delete tracked files, do not commit and do not switch branches.
 
@@ -366,7 +373,8 @@ export function singletonKickoff(run: Run, ready: string[]): string {
 You are the Playbook Manager of run ${run.id}: a batch of stage "${run.batch?.stage ?? "?"}" of the singleton
 pipeline "${run.batch?.playbook ?? run.playbook.id}", in the pipeline's shared workspace. The run already exists: do not
 call start_playbook for it. To start another playbook (for example rework for a job you eject), call
-start_playbook with newWorkspace: true: it gets its own workspace and manager, and you do not manage it.
+start_playbook with newWorkspace: true and managerMode: "dedicated" for a separate manager. Otherwise you manage it by default.
+Use notify_origin for an informational update only. You still own the follow-up. Use forJob or record_followup to record it.
 If that call times out, the run was probably created anyway: list_runs before retrying (a retry with the same inputs returns the existing run, reused: true; pass a request_id to make it exact).
 
 This batch carries jobs, handed off by other runs. A hand-off gives the task away: the run that handed a job off is not
@@ -387,10 +395,11 @@ complete_step: the plugin takes it from the step's report (a value of yours repl
 entries). Never turn an outcome the agent did not give into one (no_deploy, ejected...): send the step back.
 A step that reports an outcome with an \`ask\` (asking, needs_input) has its ask opened by the plugin at once: it
 is answered through that ask (the human, or resume), never by a nudge_step.
-A detached job that ends with an outcome (ejected, no_deploy...) is told to nobody: you are the only one who can start what
-follows (for example its rework). Start it with start_playbook (newWorkspace: true, forJob: "<jobId>": the plugin records the
-run), or call record_followup with a note when none is needed. Until every such job has a follow-up recorded, the plugin keeps
-you alive and reminds you: do not end your turn first. get_run shows each job's followUps (do not start a second one). If
+For a detached job that ends with an alternate outcome (ejected, no_deploy...), confirm follow-up with the owner named
+in the playbook. Check get_run for followUps and followUpLaunches before acting. Recover an existing launch first.
+Only the assigned owner launches rework with start_playbook (newWorkspace: true, forJob: "<jobId>"). Relay the job ID
+to that owner when needed. Use record_followup with a note only when no work remains. The plugin keeps the batch manager
+alive and sends reminders until follow-up is recorded. If
 every job has left the batch, the steps not started are skipped.
 When the batch completes, its jobs still open pass this stage and go on to the next ones. If the batch
 fails, they wait here for the next batch (within the stage's retries), then fail.

@@ -253,6 +253,10 @@ const jobFields = {
   projectId: z.string(),
   workspaceDir: z.string(),
   jobId: z.string(),
+  fromRunId: z.string().optional(),
+  fromStepId: z.string().optional(),
+  fromPlaybook: z.string().optional(),
+  fromManagerAgentId: z.string().nullable().optional(),
   /** The job's label: the handing-off run's playbook title. */
   label: z.string(),
   /** The stage the event is about (null when it is not about one: a withdrawn job, a pipeline that failed). */
@@ -323,7 +327,7 @@ export const JOB_TYPES: EventTypeDef[] = [
   },
   {
     type: "job.followup_pending",
-    description: "A batch ended while a detached job it settled with an outcome (not the first one: ejected, no_deploy...) has no follow-up recorded: nobody was told, and only the batch's manager can start the work that follows. The plugin keeps that manager alive and reminds it. Cleared by job.followup.",
+    description: "A batch ended while a detached job it settled with an outcome (not the first one: ejected, no_deploy...) has no follow-up recorded. The plugin reminds the batch manager to confirm follow-up with the designated owner. Cleared by job.followup.",
     payload: z.object(jobFields),
     line: (event) => jobLine(event, `ended "${String(event.payload.outcome)}" with no follow-up recorded${batch(event.payload as { batchRunId: unknown })}`),
   },
@@ -394,6 +398,10 @@ export function publicJobEvents(run: Run, events: readonly DomainEvent[]): Publi
       workspaceDir: run.workspaceDir,
       jobId,
       label: job(run, jobId)?.label ?? "",
+      fromRunId: job(run, jobId)?.fromRunId,
+      fromStepId: job(run, jobId)?.fromStepId,
+      fromPlaybook: job(run, jobId)?.fromPlaybook,
+      fromManagerAgentId: job(run, jobId)?.fromManagerAgentId,
       stage,
       batchRunId,
       station: stage,

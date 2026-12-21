@@ -1,7 +1,7 @@
 Rules of the paseo-playbooks repository for the Project Playbooks Manager. They add to the built-in rules, never replace them.
 
 ## This project
-- It is the Paseo plugin that runs playbooks (client/ panel, server/ engine and loader, shared/, skills/). Its own playbooks live in `.paseo/plugins/playbooks/`: `docs.yaml` (the "Docs check" playbook: investigate, write, review, consistency, human approval), `roles/`, `defaults/main.yaml` (tiers: cheap step agents, sonnet manager) and this `project_manager/` folder.
+- It is the Paseo plugin that runs playbooks (client/ panel, server/ engine and loader, shared/, skills/). Its own playbooks live in `.paseo/plugins/playbooks/`: `docs.yaml` (the "Docs check" playbook: investigate and write together, parallel review and consistency checks, verdict, human approval), `roles/`, `defaults/main.yaml` (tiers: cheap step agents, sonnet manager) and this `project_manager/` folder.
 - `examples/.paseo/plugins/playbooks/` holds example playbooks and a sample Project Playbooks Manager; they are documentation, not this project's own setup.
 
 ## Rules for any change

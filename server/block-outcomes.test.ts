@@ -2,9 +2,10 @@ import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Playbook, Run } from "../shared/types";
-import { completeStep, decideGate, endTurn, newRun, readySteps, recordReport, requestGate, startAttempt } from "./engine";
+import { RunSchema, type Playbook, type Run } from "../shared/types";
+import { stepInputs, completeStep, decideGate, endTurn, newRun, readySteps, recordReport, requestGate, startAttempt } from "./engine";
 import { loadPlaybooks } from "./loader";
+import { runCompact, runFull, runListing } from "./tools";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
 const temps: string[] = [];
@@ -135,6 +136,8 @@ describe("sub-playbook outcomes", () => {
     const alone = drive(entries.get("release")!.playbook!);
     alone.finish("dev.release", "no_deploy", { env_url: "none" });
     expect(alone.run.status).toBe("completed");
+    alone.run.history.push({ ...alone.run.history.at(-1)!, seq: ++alone.run.seq, type: "run_outcome", detail: "after_task_success" });
+    for (const view of [runCompact, runFull, runListing]) expect(view(alone.run)).toMatchObject({ outcome: "no_deploy" });
     expect(alone.run.history.some((event) => event.type === "run_outcome" && event.detail === "no_deploy")).toBe(true);
 
     const normal = drive(entries.get("release")!.playbook!);
@@ -210,5 +213,53 @@ steps:
     const errors = entries.get("refs")!.errors.join("\n");
     expect(errors).toMatch(/step "a": timeout uses "\{\{ inputs.nope \}\}" but the step declares no such input/);
     expect(errors).toMatch(/step "b": timeout uses "\{\{ run.id \}\}"; a timeout may only use inputs.<name>/);
+  });
+});
+
+describe("read nested outcomes", () => {
+  const change = `
+outcomes: [merged, head_changed, main_ci_failed]
+steps:
+  - id: check
+    role: { name: reviewer }
+    outcomes: [ok, stale, red]
+    on: { stale: { end: head_changed }, red: { end: main_ci_failed } }
+`;
+  const caller = `
+steps:
+  - id: merge
+    playbook: { name: change }
+    on: { head_changed: complete, main_ci_failed: complete }
+  - id: rework
+    needs: [merge]
+    when: { steps.merge.outcome: [head_changed, main_ci_failed] }
+    inputs: { reason: "{{ steps.merge.outcome }}" }
+    role: { name: reviewer }
+    outcomes: [again]
+    on: { again: { goto: merge } }
+  - id: done
+    needs: [rework]
+    when: { steps.merge.outcome: merged }
+    role: { name: reviewer }
+`;
+  it("persists early exits, resets on re-entry and reads the first outcome on normal completion, even one level deeper", async () => {
+    const entries = await load({"change.yaml": change, "caller.yaml": caller, "outer.yaml": "steps: [{ id: ship, playbook: { name: caller } }]"});
+    expect(entries.get("outer")!.errors).toEqual([]);
+    const { run, finish } = drive(entries.get("outer")!.playbook!);
+    for (const [result, reason] of [["stale", "head_changed"], ["red", "main_ci_failed"]] as const) {
+      finish("ship.merge.check", result);
+      expect(readySteps(run)).toEqual(["ship.rework"]);
+      const saved = RunSchema.parse(JSON.parse(JSON.stringify(run)));
+      expect(stepInputs(saved, saved.playbook.steps.find(s => s.id === "ship.rework")!).reason?.value).toBe(reason);
+      finish("ship.rework", "again");
+      expect(run.blockOutcomes?.["ship.merge"]).toBeUndefined();
+    }
+    finish("ship.merge.check", "ok");
+    expect(readySteps(run)).toEqual(["ship.done"]);
+  });
+  it("rejects unknown results and undeclared dependencies", async () => {
+    const errors = async (text: string) => (await load({"change.yaml": change, "caller.yaml": text})).get("caller")!.errors.join(" ");
+    expect(await errors(caller.replace("outcome: merged", "outcome: typo"))).toContain("not an outcome");
+    expect(await errors(caller.replace("steps.merge.outcome }}", "steps.done.outcome }}"))).toContain("not one this step needs");
   });
 });

@@ -130,6 +130,28 @@ describe("headroom plan", () => {
     const plan = planHeadroom([want(runs[0]!, 100)], ctxOf(0, { stepCost: () => 5 }));
     expect(plan.holds.get("r0")!.estimatedCost).toBe(97);
   });
+
+  it("blocks lower candidates only on the provider that generated the hold", async () => {
+    const runs = await mk(2);
+    runs[0]!.priority = 5;
+    const ctx: PlanContext = {
+      now: NOW,
+      config: DEFAULT_RATE_LIMITS,
+      probe: (provider) => ({
+        state: "ok",
+        rooms: windowRooms({ providerId: provider, windows: [usage(provider === "claude" ? 25 : 10)] }, 97, NOW),
+      }),
+      stepCost: () => 2,
+      reserved: () => 0,
+    };
+    const high: Candidate = { run: runs[0]!, priority: 5, demand: new Map([["claude", 4], ["codex", 1]]) };
+    const low: Candidate = { run: runs[1]!, priority: 0, demand: new Map([["codex", 1]]) };
+    // High needs 8 points on claude (3.87 free) and 2 on codex (18.87 free): held on claude.
+    const plan = planHeadroom([high, low], ctx);
+    expect(plan.holds.get("r0")).toMatchObject({ kind: "headroom", provider: "claude" });
+    expect(plan.holds.has("r1")).toBe(false);
+    expect(plan.admitted.has("r1")).toBe(true);
+  });
 });
 
 describe("zero-cost runs", () => {
@@ -237,6 +259,25 @@ describe("pace fit of admitted runs", () => {
   it("counts other reservations against the headroom", async () => {
     const runs = await mk(2);
     expect(planPace(runs.map((run) => entry(run, 2)), ctxOf(20), () => 6).size).toBe(1);
+  });
+
+  it("pauses lower runs only on the provider that generated the pause", async () => {
+    const runs = await mk(2);
+    runs[0]!.priority = 5;
+    const ctx: Pick<PlanContext, "now" | "probe"> = {
+      now: NOW,
+      probe: (provider) => ({
+        state: "ok",
+        rooms: windowRooms({ providerId: provider, windows: [usage(provider === "claude" ? 25 : 10)] }, 97, NOW),
+      }),
+    };
+    const claudeKey = windowKey("claude", "weekly");
+    const codexKey = windowKey("codex", "weekly");
+    const high = { run: runs[0]!, priority: 5, providers: ["claude", "codex"], need: { [claudeKey]: 10 } };
+    const low = { run: runs[1]!, priority: 0, providers: ["codex"], need: { [codexKey]: 2 } };
+    const paused = planPace([high, low], ctx, () => 0);
+    expect(paused.get("r0")).toMatchObject({ kind: "pace", provider: "claude" });
+    expect(paused.has("r1")).toBe(false);
   });
 });
 

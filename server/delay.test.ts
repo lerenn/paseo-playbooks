@@ -2,6 +2,7 @@ import { chmod, cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { newRun } from "./engine";
 import { loadPlaybooks } from "./loader";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
@@ -9,19 +10,36 @@ import { RunStore } from "./store";
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
 const temps: string[] = [];
 const runtimes: Runtime[] = [];
+const savedHome = process.env.PASEO_HOME;
 afterEach(async () => {
+  if (savedHome === undefined) delete process.env.PASEO_HOME;
+  else process.env.PASEO_HOME = savedHome;
   await Promise.all(runtimes.splice(0).map((runtime) => runtime.dispose()));
   await Promise.all(temps.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
 
-function fakePaseo(directory: string) {
+interface PaseoCalls {
+  archived: string[];
+  sent: Array<{ agentId: string; text: string }>;
+}
+
+function fakePaseo(directory: string, calls?: PaseoCalls) {
+  let created = 0;
   const ref = (agentId: string) => ({
     refresh: async () => ({ agent: { id: agentId, status: "idle", provider: "claude", model: null, archivedAt: null } }),
-    send: async () => undefined,
+    send: async (text: string) => {
+      calls?.sent.push({ agentId, text });
+    },
     reload: async () => undefined,
+    archive: async () => {
+      calls?.archived.push(agentId);
+    },
   });
   const workspace = { id: "ws", projectId: "p", workspaceDirectory: directory };
-  return { agents: { ref }, workspaces: { ref: () => ({ refresh: async () => workspace }) } };
+  return {
+    agents: { ref },
+    workspaces: { ref: () => ({ refresh: async () => workspace, agents: { create: async () => ({ id: `step-${++created}`, send: async () => undefined }) } }) },
+  };
 }
 
 async function attach(dir: string): Promise<{ store: RunStore; runtime: Runtime }> {
@@ -118,5 +136,57 @@ describe("goto delay", () => {
     await new Promise((resolve) => setTimeout(resolve, 1400));
     expect(store.get(run.id)!.status).toBe("canceled");
     expect(await laps(log)).toHaveLength(1);
+  });
+
+  it("archives the running step's agent and wakes the manager when a delayed branch end completes the run", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "delay-branch-"));
+    temps.push(dir);
+    process.env.PASEO_HOME = dir;
+    const root = path.join(dir, ".paseo/plugins/playbooks");
+    await mkdir(root, { recursive: true });
+    await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
+    await writeFile(
+      path.join(root, "branch.yaml"),
+      `
+title: BranchWait
+steps:
+  - id: route
+    branch:
+      cases:
+        - { name: stop, if: { loop: ">=1" }, end: true }
+        - { name: keep }
+  - id: slow
+    role: { name: reviewer }
+  - id: check
+    needs: [route]
+    role: { name: implementer }
+    outcomes: [again, done]
+    on:
+      again: { goto: route, delay: 1s }
+      done: complete
+`,
+    );
+    const loaded = (await loadPlaybooks(dir)).entries.find((entry) => entry.id === "branch")!;
+    expect(loaded.errors).toEqual([]);
+    const calls: PaseoCalls = { archived: [], sent: [] };
+    const store = new RunStore(path.join(dir, "runs"));
+    await store.init();
+    const runtime = new Runtime(store, { autoStartAgents: false });
+    runtimes.push(runtime);
+    await runtime.attach(fakePaseo(dir, calls) as never);
+    const run = newRun({ id: "r0", playbook: loaded.playbook!, workspaceId: "ws", workspaceDir: dir, projectId: "p", branch: null, managerAgentId: "m", inputs: {}, now: new Date().toISOString() });
+    await store.create(run);
+    const slow = await runtime.startStep("m", "r0", "slow", "go");
+    const check = await runtime.startStep("m", "r0", "check", "go");
+    await runtime.report(check.agentId, { outcome: "again", summary: "again", outputs: {} });
+    await runtime.completeStep("m", "r0", "check", { outcome: "again", summary: "again" });
+    expect(store.get("r0")!.steps.route!.waitUntil).not.toBeNull();
+    expect(store.get("r0")!.steps.slow!.status).toBe("running");
+    await (runtime as unknown as { tick(): Promise<void> }).tick();
+    await until(() => store.get("r0")!.status === "completed" && calls.sent.some((message) => message.agentId === "m" && message.text.includes("Run r0 completed.")));
+    // cancelAgents skips reload when the same agent is also archived: archiving stops it.
+    expect(calls.archived).toContain(slow.agentId);
+    expect(store.get("r0")!.steps.slow).toMatchObject({ status: "failed" });
+    expect(store.get("r0")!.steps.slow!.attempts.at(-1)!.turnEnd).toBe("canceled");
   });
 });

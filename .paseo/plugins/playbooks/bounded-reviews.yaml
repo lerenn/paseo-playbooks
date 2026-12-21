@@ -1,0 +1,12 @@
+title: Independent document reviews
+hidden: true
+description: Review two fixed documents in isolated workspaces.
+steps:
+  - id: reviews
+    inputs: { documents: '["README.md","OVERVIEW.md"]', slots: "2" }
+    fanout:
+      playbook: review-document
+      items: "{{ inputs.documents }}"
+      inputs: { document: "{{ item }}" }
+      max_active: 2
+      admission: { limit_input: slots, keys_input: documents, manual: false }

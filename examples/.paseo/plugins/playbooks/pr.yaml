@@ -3,6 +3,7 @@ description: Investigate a request, implement it, open a PR and babysit it until
 # Opt in when the tier lists alternates and quota pacing is enabled.
 pacing: { on_hold: fallback }
 manager:
+  mode: caller
   prompt: Before you accept the implement step, check that its PR exists and targets the base branch.
 
 groups:

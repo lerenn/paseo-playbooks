@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { Playbook, Run } from "../shared/types";
-import { completeStep, endTurn, newRun, readySteps, recordReport, requestGate, startAttempt } from "./engine";
+import { completeStep, decideGate, endTurn, failRun, newRun, readySteps, recordReport, releaseDelayed, requestGate, startAttempt, templateContext } from "./engine";
 import { loadPlaybooks } from "./loader";
 
 const EXAMPLES = path.resolve(__dirname, "..", "examples");
@@ -369,5 +369,233 @@ inputs: { env: { type: string, default: prd } }
     const errors = await errorsOf({ "b.yaml": ENDING.replace("{{ steps.scan.outputs.prs }}", "{{ steps.scan.outputs.nope }} {{ steps.ghost.outputs.x }}") });
     expect(errors).toMatch(/step "scan" has no output "nope"/);
     expect(errors).toMatch(/step "ghost" is not one this step needs/);
+  });
+});
+
+describe("ready refresh, delays and gate outcomes", () => {
+  it("completes a root branch that ends from newRun itself", async () => {
+    const playbook = await playbookOf({
+      "b.yaml": `
+title: B
+steps:
+  - id: route
+    branch:
+      cases:
+        - { name: done, end: true }
+`,
+    });
+    const run = start(playbook);
+    expect(run.status).toBe("completed");
+    expect(status(run, "route")).toBe("completed");
+    expect(run.history.some((event) => event.type === "branch_end")).toBe(true);
+  });
+
+  it("applies a delayed goto into an ending branch only when the delay is over", async () => {
+    const playbook = await playbookOf({
+      "work.yaml": `
+title: Work
+outcomes: [success, stopped]
+steps:
+  - id: route
+    branch:
+      cases:
+        - { name: stop, end: stopped }
+`,
+      "b.yaml": `
+title: B
+steps:
+  - id: work
+    playbook: { name: work }
+    on: { stopped: complete }
+  - id: next
+    needs: [work]
+    role: { name: reviewer }
+    outcomes: [again, done]
+    on:
+      again: { goto: work, delay: 1s }
+      done: complete
+`,
+    });
+    const run = start(playbook);
+    expect(status(run, "work.route")).toBe("completed");
+    expect(status(run, "next")).toBe("ready");
+    report(run, "next", {}, "again");
+    expect(run.status).toBe("running");
+    expect(status(run, "work.route")).toBe("pending");
+    expect(status(run, "next")).toBe("pending");
+    expect(run.steps["work.route"]!.waitUntil).not.toBeNull();
+    const due = run.steps["work.route"]!.waitUntil!;
+    const before = new Date(Date.parse(due) - 1).toISOString();
+    const pending = releaseDelayed(run, before);
+    expect(pending.ready).toEqual([]);
+    expect(pending.effects.notes).toEqual([]);
+    expect(run.status).toBe("running");
+    expect(status(run, "work.route")).toBe("pending");
+    const released = releaseDelayed(run, due);
+    expect(released.effects.notes.join("\n")).toContain('ended block "work"');
+    expect(run.status).toBe("running");
+    expect(status(run, "work.route")).toBe("completed");
+    expect(run.steps["work.route"]!.waitUntil).toBeNull();
+    expect(status(run, "next")).toBe("ready");
+  });
+
+  it("returns the completed run and auto after-task notes from a released delayed branch end", async () => {
+    const playbook = await playbookOf({
+      "b.yaml": `
+title: B
+steps:
+  - id: route
+    branch:
+      cases:
+        - { name: stop, if: { loop: ">=1" }, end: true }
+        - { name: keep }
+  - id: check
+    needs: [route]
+    role: { name: reviewer }
+    outcomes: [again, done]
+    on:
+      again: { goto: route, delay: 1s }
+      done: complete
+after:
+  - id: retro
+    trigger: auto
+    role: { name: reviewer }
+`,
+    });
+    const run = start(playbook);
+    expect(status(run, "route")).toBe("completed");
+    expect(status(run, "check")).toBe("ready");
+    report(run, "check", {}, "again");
+    const due = run.steps.route!.waitUntil!;
+    expect(due).not.toBeNull();
+    const before = releaseDelayed(run, new Date(Date.parse(due) - 1).toISOString());
+    expect(before.effects.notes).toEqual([]);
+    const released = releaseDelayed(run, due);
+    expect(run.status).toBe("completed");
+    expect(released.effects.notes.join("\n")).toContain("Run run_b completed.");
+    expect(released.effects.notes.join("\n")).toContain("After-task started: retro");
+  });
+
+  it("holds a delayed goto to a branch pending until it is due", async () => {
+    const playbook = await playbookOf({
+      "b.yaml": `
+title: B
+steps:
+  - id: route
+    branch:
+      cases:
+        - { name: keep }
+  - id: check
+    needs: [route]
+    role: { name: reviewer }
+    outcomes: [redo]
+    on:
+      redo: { goto: route, delay: 1s }
+`,
+    });
+    const run = start(playbook);
+    expect(status(run, "route")).toBe("completed");
+    expect(status(run, "check")).toBe("ready");
+    report(run, "check", {}, "redo");
+    const due = run.steps.route!.waitUntil!;
+    expect(due).not.toBeNull();
+    expect(status(run, "route")).toBe("pending");
+    expect(status(run, "check")).toBe("pending");
+    releaseDelayed(run, new Date(Date.parse(due) - 1).toISOString());
+    expect(status(run, "route")).toBe("pending");
+    expect(status(run, "check")).toBe("pending");
+    releaseDelayed(run, due);
+    expect(status(run, "route")).toBe("completed");
+    expect(run.steps.route!.waitUntil).toBeNull();
+    expect(status(run, "check")).toBe("ready");
+  });
+
+  it("holds a delayed goto to a step with `when` pending until it is due", async () => {
+    const playbook = await playbookOf({
+      "b.yaml": `
+title: B
+inputs: { go: { type: boolean, default: false } }
+steps:
+  - id: target
+    when: { go: true }
+    gate: { question: Go? }
+  - id: check
+    needs: [target]
+    role: { name: reviewer }
+    outcomes: [redo]
+    on:
+      redo: { goto: target, delay: 1s }
+`,
+    });
+    const run = start(playbook);
+    expect(status(run, "target")).toBe("skipped");
+    expect(status(run, "check")).toBe("ready");
+    report(run, "check", {}, "redo");
+    const due = run.steps.target!.waitUntil!;
+    expect(due).not.toBeNull();
+    expect(status(run, "target")).toBe("pending");
+    expect(status(run, "check")).toBe("pending");
+    releaseDelayed(run, new Date(Date.parse(due) - 1).toISOString());
+    expect(status(run, "target")).toBe("pending");
+    releaseDelayed(run, due);
+    expect(status(run, "target")).toBe("skipped");
+    expect(run.steps.target!.waitUntil).toBeNull();
+    expect(status(run, "check")).toBe("ready");
+  });
+
+  it("exposes the chosen gate outcome to dependent steps", async () => {
+    const playbook = await playbookOf({
+      "b.yaml": `
+title: B
+steps:
+  - id: review
+    gate:
+      question: Ship?
+      choices:
+        ship: { label: Ship }
+        hold: { label: Hold }
+    on: { hold: complete }
+  - id: release
+    needs: [review]
+    when: { steps.review.outcome: ship }
+    gate: { question: Release? }
+  - id: wait
+    needs: [review]
+    when: { steps.review.outcome: hold }
+    gate: { question: Wait? }
+`,
+    });
+    const shipped = start(playbook);
+    requestGate(shipped, "review", "Ship?", now());
+    decideGate(shipped, "review-1", { decision: "ship", comment: null, by: null, via: "panel", now: now() });
+    expect(readySteps(shipped)).toEqual(["release"]);
+    expect(status(shipped, "wait")).toBe("skipped");
+
+    const held = start(playbook);
+    requestGate(held, "review", "Ship?", now());
+    decideGate(held, "review-1", { decision: "hold", comment: null, by: null, via: "panel", now: now() });
+    expect(readySteps(held)).toEqual(["wait"]);
+    expect(status(held, "release")).toBe("skipped");
+  });
+
+  it("does not expose a gate rejected by a failed run as the gate step's outcome", async () => {
+    const playbook = await playbookOf({
+      "b.yaml": `
+title: B
+steps:
+  - id: review
+    gate: { question: Ship? }
+  - id: after
+    needs: [review]
+    when: { steps.review.outcome: rejected }
+    role: { name: reviewer }
+`,
+    });
+    const run = start(playbook);
+    requestGate(run, "review", "Ship?", now());
+    failRun(run, "stopped", now());
+    expect(run.gates[0]).toMatchObject({ status: "rejected", decidedVia: null });
+    const context = templateContext(run) as { steps: Record<string, { outcome: string }> };
+    expect(context.steps.review!.outcome).toBe("");
   });
 });

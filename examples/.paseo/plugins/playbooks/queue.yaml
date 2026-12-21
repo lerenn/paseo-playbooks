@@ -1,5 +1,7 @@
 title: Work queue
 description: Works through jobs in parallel, adding each job as soon as the jobs it waits for are done, without waiting for the whole batch.
+inputs:
+  slots: { type: enum, values: ["2","3"], default: "3" }
 steps:
   - id: first
     script: { run: first_jobs.sh }
@@ -7,7 +9,7 @@ steps:
       items: { type: list, description: "Jobs that wait for nothing: [{id, title}]" }
   - id: work
     needs: [first]
-    inputs: { items: "{{ steps.first.outputs.items }}" }
+    inputs: { items: "{{ steps.first.outputs.items }}", slots: ~ }
     fanout:
       playbook: batch_item
       items: "{{ inputs.items }}"
@@ -15,8 +17,10 @@ steps:
       inputs: { item_id: "{{ item.id }}", title: "{{ item.title }}" }
       workspace_name: "Job: {{ item.id }}"
       max_active: 3
+      admission: { limit_input: slots, manual: false }
       pool:
         refill:
+          initial: true
           playbook: queue_refill                 # a run of it each time jobs have finished
           inputs: { done: "{{ pool.done }}" }    # the keys of the jobs finished so far
           after: completed                       # a failed job unlocks nothing
