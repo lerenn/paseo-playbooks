@@ -10,6 +10,7 @@ steps:
   - id: work
     needs: [first]
     inputs: { items: "{{ steps.first.outputs.items }}", slots: ~ }
+    # Parallel items need separate workspaces. Managerless serial queues can use fanout.workspace.mode: parent.
     fanout:
       playbook: batch_item
       items: "{{ inputs.items }}"

@@ -383,7 +383,7 @@ export const StepSchema = z.object({
   /** Fan-out steps: the playbook started once per item, and how (templates over `inputs.<name>`, `item`, `index`). */
   fanout: z
     .object({
-      /** The playbook (qualified id) each item starts a run of, in its own new workspace. */
+      /** The playbook (qualified id) each item starts a run of. */
       playbook: z.string(),
       /** Renders to the list (JSON array); one run per element. */
       items: z.string(),
@@ -391,6 +391,8 @@ export const StepSchema = z.object({
       inputs: z.record(z.string(), z.string()),
       /** Per-item stable key: a child run is never started twice for one key. Unset = the item itself (scalars only). */
       key: z.string().optional(),
+      /** Serial child and refill runs in the parent's workspace. Absent on older runs. */
+      workspace: z.object({ mode: z.literal("parent") }).optional(),
       /** Per-item title of the child's workspace. Unset = the child's default title. */
       workspaceName: z.string().optional(),
       /** At most this many child runs active at once. */
