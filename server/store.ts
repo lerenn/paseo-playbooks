@@ -80,18 +80,19 @@ export class RunStore {
 
   /** Replay the loaded runs and follow persisted creations, changes and removals. */
   observeRuns(observer: (id: string, run: Run | null) => void): void {
-    this.observers.push(observer);
-    for (const [id, run] of this.runs) observer(id, run);
-  }
-
-  private observed(id: string, run: Run | null): void {
-    for (const observer of this.observers) {
+    const notify = (id: string, run: Run | null) => {
       try {
         observer(id, run);
       } catch (error) {
         console.error("[playbooks] run observer failed:", error);
       }
-    }
+    };
+    this.observers.push(notify);
+    for (const [id, run] of this.runs) notify(id, run);
+  }
+
+  private observed(id: string, run: Run | null): void {
+    for (const notify of this.observers) notify(id, run);
   }
 
   async init(): Promise<void> {

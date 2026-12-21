@@ -150,6 +150,21 @@ describe("reopenAttempt", () => {
 });
 
 describe("manager finish notifications", () => {
+  it("survives a failed startup notification and retries on the next change", async () => {
+    const { store } = await setup({ startedAgo: MIN });
+    const setAgentWork = vi.fn().mockImplementationOnce(() => { throw new Error("host unavailable"); });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      trackManagerWork(store, { setAgentWork });
+      expect(log).toHaveBeenCalledWith("[playbooks] run observer failed:", expect.any(Error));
+      await store.mutate("run_x", (run) => { run.steps.release!.summary = "progress"; });
+      expect(setAgentWork).toHaveBeenCalledTimes(2);
+      expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "m", state: "pending" });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it("restores work, follows manager replacement and releases on pause, completion and deletion", async () => {
     const { store } = await setup({ startedAgo: MIN });
     const setAgentWork = vi.fn();
