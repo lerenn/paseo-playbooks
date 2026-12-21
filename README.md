@@ -180,6 +180,15 @@ Requires [Paseo](https://github.com/getpaseo/paseo) `0.16` or later, and a repos
 playbooks and roles you trust: agent steps may run with powerful permission modes,
 including `bypassPermissions`.
 
+To allow one exact Copilot ACP command and gate other tool requests, put this block in a playbook or `defaults/main.yaml`.
+
+```yaml
+permissions:
+  on_request: escalate
+  allow:
+    - { provider: copilot, tool: execute, command: git status }
+```
+
 Until v1.0, minor releases may change the playbook format in breaking ways. Pin the plugin
 to a tested release tag (the [latest release](https://github.com/lerenn/paseo-playbooks/releases/latest)
 is the usual choice) and read the release notes before upgrading:

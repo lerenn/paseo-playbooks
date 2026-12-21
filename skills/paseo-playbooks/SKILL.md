@@ -1372,6 +1372,21 @@ the agent and the run hangs silently. The plugin answers it, by `permissions: { 
   `resume_gate` decides it; the plugin then answers the agent. If the request disappears first, the gate closes.
 - `deny`: the agent is told to pick another way (simple separate commands, the file tools).
 
+To allow one exact Copilot ACP command and gate other tool requests, put this block in a playbook or `defaults/main.yaml`.
+
+```yaml
+permissions:
+  on_request: escalate
+  allow:
+    - { provider: copilot, tool: execute, command: git status }
+```
+
+`allow` requires explicit `on_request: escalate` in the same block. A playbook permissions block replaces inherited exceptions.
+Only `copilot` / `execute` is supported. Use letters and digits (ASCII), underscores, dots, slashes, hyphens and single spaces.
+The original full command must match exactly, including case, and agree with the shell detail. A missing or ambiguous
+one-time action, changed payload, other provider or different command opens a gate. History records the matching rule number.
+This covers requests reaching Playbooks. It cannot restrict provider bypass modes, working directories or script contents.
+
 Only tool requests are handled by the policy: a plan or a mode change stays with the human. The Playbook Manager's own
 question (AskUserQuestion) is mirrored as a `manager_question` gate (below). Every outcome is
 a line of the run history (`permission_authorized`, `permission_denied`, `permission_escalated`). Choose `escalate` or `deny`

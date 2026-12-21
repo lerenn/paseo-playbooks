@@ -29,7 +29,7 @@ import type {
   VarValue,
   When,
 } from "../shared/types";
-import { AgentSettingsSchema, ProviderFallbackSchema, StepRouteSchema, type AgentTarget, type ProviderFallback, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
+import { PermissionRuleSchema, AgentSettingsSchema, ProviderFallbackSchema, StepRouteSchema, type AgentTarget, type ProviderFallback, DEFAULT_EXHAUSTED_FOR_MS, DEFAULT_MANAGER_COMPACT, DEFAULT_MANAGER_MODE, DEFAULT_MANAGER_NUDGE, DEFAULT_PERMISSION_POLICY, DEFAULT_WARDEN, WARDEN_ACTIONS, type WardenConfig, type WardenPrConfig, type ManagerNudge, ManagerCompactSchema, ManagerModeSchema, type ManagerMode, type Isolation, type WakeOn, ScriptWhereSchema, type ScriptWhere, VarTypeSchema, VarValueSchema } from "../shared/types";
 import { BusError, checkTypes, FilterValueSchema } from "./bus";
 import { JOB_TYPES } from "./job-events";
 import { OVERSIGHT_TYPES } from "./oversight-events";
@@ -401,6 +401,7 @@ type MovedField = keyof typeof MOVED_FIELDS;
 const STEP_DESCRIPTION_MAX = 2000;
 
 const RawStepSchema = z.object({
+    permissions: z.never({ error: "permissions only applies to a playbook or defaults" }).optional(),
     skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     id: z.string(),
     /** Full name (details panel, graph); on a playbook step, the block's frame. Default: the id, capitalised. */
@@ -555,8 +556,13 @@ const RawPermissionsSchema = z
   .object({
     /** `authorize` (default): the plugin allows it on the human's behalf (a run agent in Bypass mode would have been authorized). `escalate`: a gate asks the human. `deny`: the agent is told to pick another way. */
     on_request: z.enum(["authorize", "escalate", "deny"]).optional(),
+    /** Exact one-time exceptions. A local block replaces inherited exceptions. */
+    allow: z.array(PermissionRuleSchema).optional(),
   })
-  .strict();
+  .strict()
+  .refine((p) => p.allow === undefined || p.on_request === "escalate", {
+    path: ["allow"], message: "permissions.allow requires explicit on_request: escalate in the same block",
+  });
 
 /** A git branch name (`isolation.base`, `singleton.branch`): valid per `git check-ref-format --branch`, never starting with `-` (git would read it as an option). */
 const RawBranchNameSchema = z.string().min(1).superRefine((value, ctx) => {
@@ -2965,7 +2971,10 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       metadata: { ...(defaults.workspace?.metadata ?? {}), ...(pb.workspace?.metadata ?? {}) },
     },
     isolation,
-    permissions: { onRequest: pb.permissions?.on_request ?? defaults.permissions?.on_request ?? DEFAULT_PERMISSION_POLICY },
+    permissions: {
+      onRequest: pb.permissions?.on_request ?? defaults.permissions?.on_request ?? DEFAULT_PERMISSION_POLICY,
+      allow: (pb.permissions ?? defaults.permissions)?.allow,
+    },
     blocks: blockInfo,
     groups: groupInfo,
     after: (pb.after ?? []).map((raw) => ({
