@@ -1,3 +1,4 @@
+import { StepDiscovery, type DiscoveryHost } from "./server/step-discovery";
 import { workspaceExecutions } from "./server/workspace-executions";
 import { homedir } from "node:os";
 import { overviewSettings } from "./shared/overview-settings";
@@ -82,7 +83,14 @@ function installSafetyNet(): void {
   process.on("uncaughtException", (error) => console.error("[playbooks] uncaught exception (kept serving):", error));
 }
 
-export default function contribute(server: PluginServerContext) {
+/** Optional trusted host composition. The distributed entry has no discovery provider. */
+export function createPlaybooks(provider?: DiscoveryHost) {
+  return (server: PluginServerContext) => contribute(server, provider);
+}
+
+export default createPlaybooks();
+
+function contribute(server: PluginServerContext, provider?: DiscoveryHost) {
   installSafetyNet();
   migrateDataDir();
   // The Playbooks screen's preferences (the order of the playbooks), kept by the host.
@@ -93,7 +101,8 @@ export default function contribute(server: PluginServerContext) {
     store.configure(eventCore);
     return store.init();
   });
-  const runtime = new Runtime(store);
+  const discovery = provider && new StepDiscovery(store, provider);
+  const runtime = new Runtime(store, {}, discovery);
 
   /** Every entry point waits for the store, hands the runtime the daemon API and waits (briefly) for the runs to be picked up again, never for the sweeps or the session reload. */
   const enter = async (paseo: PaseoApi) => {
@@ -123,7 +132,7 @@ export default function contribute(server: PluginServerContext) {
   // workspace agent so it can launch against an explicit checkout even without local playbooks.
   const tools = { manager: managerTools(runtime), common: [getProjectPlaybooksManagerTool(), validateTool(runtime), ...runTools(runtime), resumeGateTool(runtime), deferGateTool(runtime), returnGateTool(runtime)], step: (managerless: boolean) => stepTools(runtime, managerless), projectManager: projectManagerTool(runtime), projectManagerStart: projectManagerStartTools(runtime), gate: gateTool(runtime) };
   const workspaceStart = tools.projectManagerStart;
-  server.before("agent.session_open", async ({ request }, context) => {
+  server.addHook("agent.open.before", async ({ request }, context) => {
     if (request.purpose === "history") return;
     runtime.noteAgentLabels(request.agentId, request.labels);
     // Only the store is needed here. Do not wait for reconcile: its own sends (resume a step, wake a
@@ -132,7 +141,10 @@ export default function contribute(server: PluginServerContext) {
     void runtime.attach(context.paseo);
     await runtime.sessions.noteOpened(request.agentId);
     // A run with no manager (manager.mode: none) also gives its step agents answer_gate, to put a human gate's question in their conversation.
-    if (request.labels[STEP_LABEL]) return { ...request, tools: [...request.tools, ...tools.step(runtime.isManagerlessRun(request.labels["playbooks/run"]))] };
+    if (request.labels[STEP_LABEL]) {
+      const extra = discovery ? await discovery.tools(request, context.paseo) : [];
+      return { ...request, tools: [...request.tools, ...tools.step(runtime.isManagerlessRun(request.labels["playbooks/run"])), ...extra] };
+    }
     if (request.labels[GATE_LABEL]) return { ...request, tools: [...request.tools, tools.gate] };
     // The ProjectPlaybooksManager sits on its project's root, which has playbooks: it can manage runs it starts.
     if (request.labels[PROJECT_PLAYBOOKS_MANAGER_LABEL]) return { ...request, tools: [...request.tools, ...tools.common, ...tools.projectManagerStart, tools.projectManager] };
@@ -141,41 +153,41 @@ export default function contribute(server: PluginServerContext) {
     return { ...request, tools: [...request.tools, ...tools.common, ...extra] };
   });
 
-  server.on("agent.turn_started", ({ agent }, context) =>
+  server.addHook("agent.turn.before", ({ agent }, context) =>
     quietly("turn_started", async () => {
       await enter(context.paseo);
       runtime.onTurnStarted(agent.id);
     }),
   );
-  server.on("agent.turn_ended", ({ agent, outcome }, context) =>
+  server.addHook("agent.turn.after", ({ agent, outcome }, context) =>
     quietly("turn_ended", async () => {
       await enter(context.paseo);
       await runtime.onTurnEnded(agent.id, outcome.kind, agent.parentAgentId ?? null, outcome.kind === "failed" ? outcome.error.message : undefined);
     }),
   );
-  server.on("agent.permission_requested", ({ agent, request }, context) =>
+  server.addHook("agent.permission.before", ({ agent, request }, context) =>
     quietly("permission_requested", async () => {
       await enter(context.paseo);
       await runtime.onPermissionRequested({ id: agent.id, parentAgentId: agent.parentAgentId ?? null }, request);
     }),
   );
-  server.on("agent.permission_resolved", ({ agent, requestId }, context) =>
+  server.addHook("agent.permission.after", ({ agent, requestId }, context) =>
     quietly("permission_resolved", async () => {
       await enter(context.paseo);
       await runtime.onPermissionResolved(agent.id, requestId);
     }),
   );
-  server.on("agent.archived", ({ agent }, context) =>
+  server.addHook("agent.archive.after", ({ agent }, context) =>
     quietly("agent.archived", async () => {
       await enter(context.paseo);
       await runtime.onAgentArchived(agent.id, agent.parentAgentId);
     }),
   );
-  server.on("workspace.created", () => {
+  server.addHook("workspace.create.after", async () => {
     runtime.invalidateWorkspaces();
     invalidateDisplayCache();
   });
-  server.on("workspace.archived", ({ workspace }, context) =>
+  server.addHook("workspace.archive.after", ({ workspace }, context) =>
     quietly("workspace.archived", async () => {
       await enter(context.paseo);
       runtime.invalidateWorkspaces();
