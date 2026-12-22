@@ -1,3 +1,4 @@
+import type { StepDiscovery } from "./step-discovery";
 import { runTreeIds } from "./run-tree";
 import { enablePlanningOnly, guardDecider, guardPlanning } from "./planning-only";
 import { workspaceExecutions, type WorkspaceExecution } from "./workspace-executions";
@@ -820,6 +821,7 @@ export class Runtime {
   constructor(
     private readonly store: RunStore,
     private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
+    private readonly discovery?: StepDiscovery,
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
     this.worktreesDir = path.join(dir, "worktrees");
@@ -6002,6 +6004,15 @@ export class Runtime {
     }
   }
 
+  private createStepAgent(run: Run, stepId: string, attempt: number, config: AgentConfig, title: string, replaces?: string) {
+    const create = (agentId?: string) => this.api().workspaces.ref(run.workspaceId).agents.create({
+      ...(agentId ? { agentId } : {}),
+      config, ...this.workerParent(run), title,
+      labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attempt) },
+    });
+    return this.discovery ? this.discovery.create(run, stepId, attempt, create, replaces) : create();
+  }
+
   private async startStepNow(managerId: string, run: Run, step: Step, brief: string, model?: ModelChoice, fallback?: PaceFallback): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
     const stepId = step.id;
     const role = run.playbook.roles[step.role!]!;
@@ -6032,16 +6043,11 @@ export class Runtime {
     // A previous implementation conversation can carry instructions outside this decision.
     const reentry = !reviewed && step.reuseAgentOnReentry && previous;
     const reentryContext = step.reuseAgentOnReentry ? await this.stepReentryContext(run, config) : undefined;
-    const createAgent = async () => {
+    const createAgent = async (replaces?: string) => {
       guardPlanning(this.store.get(run.id)!, stepId);
-      return this.api()
-        .workspaces.ref(run.workspaceId)
-        .agents.create({
-          config: withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
-          ...this.workerParent(run),
-          title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
-          labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attemptNo) },
-        });
+      return this.createStepAgent(run, stepId, attemptNo,
+        withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
+        `${run.playbook.title} · ${role.title} #${attemptNo}`, replaces);
     };
     const resumeRef = reentry ? this.api().agents.ref(previous.agentId) : null;
     let fallbackReason: string | null = null;
@@ -6183,7 +6189,9 @@ export class Runtime {
           return true;
         });
         if (shouldReplace) {
-          const fresh = await createAgent().catch(async (error: unknown) => {
+          // The creation snapshot predates startAttempt. Pin the reused worker
+          // just verified by awaitingReport for the replacement's session open.
+          const fresh = await createAgent(oldId).catch(async (error: unknown) => {
             await this.onStepTurnEnded(run.id, oldId, "lost");
             throw error;
           });
@@ -7147,14 +7155,9 @@ export class Runtime {
     const config = await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
     const role = run.playbook.roles[step.role]!;
     guardPlanning(this.store.get(runId)!, stepId);
-    const agent = await this.api()
-      .workspaces.ref(run.workspaceId)
-      .agents.create({
-        config: withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
-        ...this.workerParent(run),
-        title: `${run.playbook.title} · ${role.title} #${attempt.n}`,
-        labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attempt.n) },
-      });
+    const agent = await this.createStepAgent(run, stepId, attempt.n,
+      withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
+      `${run.playbook.title} · ${role.title} #${attempt.n}`);
     const oldAgent = attempt.agentId;
     await this.replaceAttemptAgent(runId, stepId, attempt, agent.id, current => {
       engine.moveAttempt(current, stepId, { agentId: agent.id, target: config.provider ?? "", now: nowIso() });
@@ -7985,14 +7988,9 @@ export class Runtime {
     let agent;
     this.guardDispatch(runId, stepId, agentId, attempt.n);
     try {
-      agent = await this.api()
-        .workspaces.ref(run.workspaceId)
-        .agents.create({
-          config: withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, probe) }),
-          ...this.workerParent(run),
-          title: `${run.playbook.title} · ${role.title} #${attempt.n}`,
-          labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attempt.n) },
-        });
+      agent = await this.createStepAgent(run, stepId, attempt.n,
+        withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, probe) }),
+        `${run.playbook.title} · ${role.title} #${attempt.n}`);
     } catch (error) {
       console.error(`[playbooks] could not restart step "${stepId}" of ${runId} on ${config.provider}:`, errorText(error));
       await this.store.mutate(runId, (current) => engine.markExhausted(current, stepId, exhausted, nowIso(), reason));
