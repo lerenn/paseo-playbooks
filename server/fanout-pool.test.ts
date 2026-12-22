@@ -3,10 +3,11 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { parseList, renderTemplate } from "../shared/vars";
-import { FanoutChildSchema, summarizeRun } from "../shared/types";
+import { fanoutAttemptId, FanoutChildSchema, PoolStateSchema, summarizeRun, type Run } from "../shared/types";
 import { startRun } from "../shared/contracts";
 import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
+import { runTools } from "./tools";
 import { Runtime } from "./runtime";
 import { RunStore } from "./store";
 
@@ -724,6 +725,160 @@ describe("a pool that waits on blockers accepts items (ADR 2026-11-18-pool-wait-
       if (keys.length === 2) break;
     }
     await until(() => stepOf(ctx, run.id).status === "completed");
+  });
+});
+
+describe("restart in a shared fan-out workspace", () => {
+  const files = (items: string[], work: string) => ({
+    "parent.yaml": `
+manager: { mode: none }
+permissions: { on_request: deny }
+steps:
+  - id: spawn
+    inputs: { ready: '${JSON.stringify(items)}' }
+    fanout:
+      playbook: child
+      workspace: { mode: parent }
+      items: "{{ inputs.ready }}"
+      inputs: { item: "{{ item }}" }
+`,
+    "child.yaml": `
+manager: { mode: none }
+permissions: { on_request: deny }
+inputs: { item: { required: true } }
+steps:
+  - id: prepare
+    script: { run: plan.sh }
+    outputs: { base: {} }
+  - id: work
+    needs: [prepare]
+    ${work}
+`,
+  });
+
+  function restart(ctx: Ctx, runId: string) {
+    const tool = runTools(ctx.runtime).find(t => t.name === "restart_run")!;
+    return tool.execute(tool.input.parse({ runId, stepId: "work" }), { agent: { id: "operator" } } as never);
+  }
+
+  it("retries the failed script in place without repeating preparation", async () => {
+    const ctx = await setup(files(["a"], "inputs: [base]\n    script: { run: work.sh }"));
+    const scripts = path.join(ctx.dir, ".paseo/plugins/playbooks/scripts");
+    await writeFile(path.join(scripts, "plan.sh"), `#!/bin/sh
+echo prepare >> trace
+echo '{"outputs":{"base":"saved"}}'
+`);
+    await writeFile(path.join(scripts, "work.sh"), `#!/bin/sh
+echo "work-$PLAYBOOK_INPUT_BASE" >> trace
+if mkdir once 2>/dev/null; then echo '{"outcome":"failure","summary":"retry me"}'; exit 1; fi
+echo '{}'
+`, { mode: 0o755 });
+    // Restart at failure, before the parent's next tick can join the fan-out.
+    let result: ReturnType<typeof restart> | undefined;
+    ctx.store.onChange((before, after) => {
+      if (!result && after.parent && before.status !== "failed" && after.status === "failed") result = restart(ctx, after.id);
+    });
+    const input = startRun.input.parse({ workspaceId: "ws0", playbook: "parent", inputs: {}, sameWorkspace: true });
+    const started = startRun.output.parse(await ctx.runtime.startFromDialog(input));
+    if (started.status !== "started") throw new Error(started.status);
+    await until(() => !!result, 10_000);
+    expect(await result).toMatchObject({ text: expect.stringContaining('restarted from "work"') });
+    await until(() => ctx.store.get(started.runId)?.status === "completed", 10_000);
+    expect(ctx.store.list().filter(run => run.parent)).toMatchObject([{ status: "completed", workspaceId: "ws0" }]);
+    expect(ctx.created).toHaveLength(0);
+    expect(await readFile(path.join(ctx.dir, "trace"), "utf8")).toBe("prepare\nwork-saved\nwork-saved\n");
+  }, 25_000);
+
+  // Freeze the parent between visits. A gate keeps the winning restart active for conflict checks.
+  async function failedVisits() {
+    const ctx = await setup(files(["a", "b"], "gate: { question: Continue? }"), 60_000);
+    const { entries } = await loadPlaybooks(ctx.dir);
+    expect(entries.flatMap(entry => entry.errors)).toEqual([]);
+    const playbook = (id: string) => entries.find(entry => entry.id === id)!.playbook!;
+    const now = new Date().toISOString();
+    const home = { workspaceId: "ws0", workspaceDir: ctx.dir, projectId: "p", managerAgentId: "", branch: null, now };
+    const owner = engine.newRun({ ...home, id: "parent", playbook: playbook("parent"), inputs: {} });
+    expect(engine.startFanout(owner, "spawn", { agentId: fanoutAttemptId(owner.id, "spawn", 1), now }).error).toBeNull();
+    for (const item of owner.steps.spawn!.fanout!.children) {
+      const parent = { runId: owner.id, stepId: "spawn", key: item.key };
+      const child = engine.newRun({ ...home, id: item.key, playbook: playbook("child"), inputs: item.inputs, parent });
+      Object.assign(child.steps.prepare!, { status: "completed", outputs: { base: "saved" } });
+      engine.failRun(child, "interrupted before work", now);
+      Object.assign(item, { runId: child.id, workspaceId: home.workspaceId, status: "failed", endedAt: now });
+      await ctx.store.create(child);
+    }
+    await ctx.store.create(owner);
+    return { ...ctx, restart: (runId: string) => restart(ctx, runId) };
+  }
+
+  it.each(["running", "failed"] as const)("resumes at work when the parent sees the visit as %s", async status => {
+    const ctx = await failedVisits();
+    await ctx.store.mutate("parent", owner => {
+      const item = owner.steps.spawn!.fanout!.children[0]!;
+      item.status = status;
+      if (status === "running") item.endedAt = null;
+    });
+    expect(await ctx.restart("a")).toMatchObject({ text: expect.stringContaining('restarted from "work"') });
+    const run = ctx.store.get("a")!;
+    expect(run.steps.prepare).toMatchObject({ status: "completed", outputs: { base: "saved" }, attempts: [] });
+    expect(run.status).toBe("waiting_gate");
+    expect(run.gates).toMatchObject([{ stepId: "work", status: "pending" }]);
+    expect(kids(ctx, "parent")[0]).toMatchObject({ runId: "a", status: "running" });
+    expect(ctx.created).toHaveLength(0);
+  });
+
+  it("admits just one parallel restart and keeps the sibling excluded", async () => {
+    const ctx = await failedVisits();
+    const results = await Promise.all([ctx.restart("a"), ctx.restart("b")]);
+    expect(results.filter(result => result.isError)).toHaveLength(1);
+    const [winner, loser] = results[0]!.isError ? ["b", "a"] : ["a", "b"];
+    expect(ctx.store.get(winner)!.status).toBe("waiting_gate");
+    expect(await ctx.restart(loser)).toMatchObject({ isError: true });
+    expect(ctx.store.get(loser)!.status).toBe("failed");
+    expect(await ctx.restart(winner)).toMatchObject({ isError: true, text: expect.stringContaining("only a finished run") });
+  });
+
+  it("still sees an unrelated active run behind the waiting parent", async () => {
+    const ctx = await failedVisits();
+    const other = structuredClone(ctx.store.get("b")!);
+    Object.assign(other, { id: "other", parent: null, status: "running" });
+    await ctx.store.create(other);
+    expect(await ctx.restart("a")).toMatchObject({ isError: true, text: expect.stringContaining("active run (other)") });
+    expect(ctx.store.get("a")!.status).toBe("failed");
+  });
+
+  it("checks the live checkout even when both saved directories agree", async () => {
+    const ctx = await failedVisits();
+    for (const id of ["parent", "a"]) await ctx.store.mutate(id, run => { run.workspaceDir += "/stale"; });
+    expect(await ctx.restart("a")).toMatchObject({ isError: true, text: expect.stringContaining("no longer matches") });
+  });
+
+  it("still requires completed prerequisites", async () => {
+    const ctx = await failedVisits();
+    await ctx.store.mutate("a", run => { run.steps.prepare!.status = "pending"; });
+    expect(await ctx.restart("a")).toMatchObject({ isError: true, text: expect.stringContaining("needs prepare") });
+  });
+
+  const invalid: Record<string, (owner: Run) => void> = {
+    "no opt-in": owner => { delete engine.stepDef(owner, "spawn").fanout!.workspace; },
+    "different directory": owner => { owner.workspaceDir += "/other"; },
+    "different project": owner => { owner.projectId = "other"; },
+    "wrong key": owner => { owner.steps.spawn!.fanout!.children[0]!.key = "other"; },
+    "wrong playbook": owner => { engine.stepDef(owner, "spawn").fanout!.playbook = "other"; },
+    "different policy": owner => { owner.playbook.permissions.onRequest = "escalate"; },
+    "paused parent": owner => { owner.pausedAt = new Date().toISOString(); },
+    "stale link": owner => { owner.steps.spawn!.fanout!.children[0]!.runId = "replacement"; },
+    "wrong workspace receipt": owner => { owner.steps.spawn!.fanout!.children[0]!.workspaceId = "other"; },
+    "refill in flight": owner => {
+      owner.steps.spawn!.fanout!.pool = PoolStateSchema.parse({ passes: [{ n: 1, status: "starting", startedAt: owner.createdAt }] });
+    },
+    "starting sibling": owner => { owner.steps.spawn!.fanout!.children[1]!.status = "starting"; },
+  };
+  it.each(Object.keys(invalid))("refuses a shared restart with %s", async reason => {
+    const ctx = await failedVisits();
+    await ctx.store.mutate("parent", invalid[reason]!);
+    expect(await ctx.restart("a")).toMatchObject({ isError: true });
+    expect(ctx.store.get("a")!.status).toBe("failed");
   });
 });
 

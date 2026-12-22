@@ -2639,8 +2639,8 @@ export class Runtime {
    * they work in worktrees. The two do not mix: a non-isolated run edits the checkout that the
    * isolated runs' guard watches.
    */
-  private workspaceConflict(workspaceId: string, isolated: boolean, exceptRunId?: string): Run | undefined {
-    return this.store.list().find((run) => run.id !== exceptRunId && run.workspaceId === workspaceId && isActive(run) && (!isolated ? true : run.playbook.isolation.mode !== "worktree"));
+  private workspaceConflict(workspaceId: string, isolated: boolean, exceptRunId?: string, waitingParentId?: string): Run | undefined {
+    return this.store.list().find((run) => run.id !== exceptRunId && run.id !== waitingParentId && run.workspaceId === workspaceId && isActive(run) && (!isolated ? true : run.playbook.isolation.mode !== "worktree"));
   }
 
   private checkWorkspaceFree(workspaceId: string, isolated: boolean, exceptRunId?: string): void {
@@ -4342,10 +4342,8 @@ export class Runtime {
     return [...this.reservations.values()].some((list) => list.some((reservation) => reservation.runId === runId));
   }
 
-  /** Only the live, marked item or pass can use the waiting parent's workspace. */
-  private assertSharedChild(run: Run, child: FanoutLaunch): void {
-    const { runId, stepId, key } = child.parent;
-    const parent = this.store.get(runId);
+  /** Launch and restart must agree on the parent, checkout and permission policy. */
+  private sharedFanout(parent: Run | undefined, stepId: string, run: Run) {
     const step = parent?.steps[stepId];
     const state = step?.fanout;
     if (!parent || !isActive(parent) || isPaused(parent) || !isManagerless(parent) || parent.worktree ||
@@ -4353,15 +4351,23 @@ export class Runtime {
         step?.status !== "running" || !state || !canBorrowWorkspace(run.playbook, parent.playbook.permissions.onRequest))
       throw new UserError("The fan-out no longer owns this workspace or has a different permission policy.");
     const fan = engine.stepDef(parent, stepId).fanout;
+    if (fan?.workspace?.mode !== "parent") throw new UserError("The fan-out does not share its workspace.");
+    return { step, state, fan };
+  }
+
+  /** Only the live, marked item or pass can use the waiting parent's workspace. */
+  private assertSharedChild(run: Run, child: FanoutLaunch): void {
+    const { runId, stepId, key } = child.parent;
+    const { step, state, fan } = this.sharedFanout(this.store.get(runId), stepId, run);
     const pass = engine.poolPassInFlight(state);
     const children = engine.activeChildren(state);
     const item = children[0];
     const owns = child.attemptId
       ? !pass && children.length === 1 && item?.status === "starting" && item.runId === run.id && item.key === key &&
-        step.attempts.at(-1)?.agentId === child.attemptId && fan?.playbook === run.playbook.id
-      : !children.length && pass?.status === "starting" && pass.runId === run.id && key === `refill:${pass.n}` && fan?.pool?.playbook === run.playbook.id;
-    if (!fan?.workspace || !owns) throw new UserError("The shared fan-out slot is no longer current.");
-    this.checkWorkspaceFree(run.workspaceId, false, parent.id);
+        step.attempts.at(-1)?.agentId === child.attemptId && fan.playbook === run.playbook.id
+      : !children.length && pass?.status === "starting" && pass.runId === run.id && key === `refill:${pass.n}` && fan.pool?.playbook === run.playbook.id;
+    if (!owns) throw new UserError("The shared fan-out slot is no longer current.");
+    this.checkWorkspaceFree(run.workspaceId, false, runId);
   }
 
   private async advanceFanout(runId: string, stepId: string, attemptId: string): Promise<void> {
@@ -4497,10 +4503,12 @@ export class Runtime {
 
   /** Records the join's result as the attempt's report and ends it; the step completes now, or on resume if the run is paused. */
   private async finishFanout(runId: string, stepId: string, attemptId: string, result: { outcome: string; summary: string; outputs: Record<string, unknown> }): Promise<void> {
-    this.clearTimeout(attemptId);
     await this.store.mutate(runId, (run) => {
-      const attempt = run.steps[stepId]?.attempts.at(-1);
-      if (attempt?.agentId !== attemptId || run.steps[stepId]!.status !== "running") return;
+      const step = run.steps[stepId];
+      if (step?.attempts.at(-1)?.agentId !== attemptId || step.status !== "running") return;
+      // A restart may have reclaimed the slot since advanceFanout observed the join.
+      if (step.fanout && engine.activeChildren(step.fanout).length) return;
+      this.clearTimeout(attemptId);
       engine.recordAutomaticReport(run, attemptId, result, nowIso());
       engine.endTurn(run, attemptId, { turnEnd: "completed", lastMessage: result.summary, now: nowIso() });
     });
@@ -7283,21 +7291,36 @@ export class Runtime {
     }
     const link = run.parent;
     const owner = link && this.store.get(link.runId);
-    const bounded = owner && link && owner.playbook.steps.find(step => step.id === link.stepId)?.fanout?.admission;
-    const readmit = (current: Run) => {
+    const fan = owner && link && owner.playbook.steps.find(step => step.id === link.stepId)?.fanout;
+    const bounded = fan?.admission;
+    const shared = owner && isActive(owner) && owner.workspaceId === run.workspaceId &&
+      (!workspaceId || workspaceId === run.workspaceId) && fan?.workspace?.mode === "parent";
+    const origin = await this.workspaceOf(run.workspaceId);
+    const readmit = (current: Run, visit: Run) => {
       const item = engine.findFanoutItem(current, runId);
       if (!item?.current || item.stepId !== link?.stepId || item.child.key !== link.key ||
+          visit.parent?.runId !== current.id || visit.parent.stepId !== item.stepId || visit.parent.key !== item.child.key ||
           isTerminal(current.status) || isPaused(current))
-        throw new UserError("The original bounded fan-out no longer authorizes this child.");
+        throw new UserError("The original fan-out no longer authorizes this child.");
       const state = current.steps[item.stepId]!.fanout!;
-      if (!state.admissionLimit || engine.poolPassInFlight(state) || (engine.isChildDone(item.child) &&
-          state.children.filter(child => !engine.isChildDone(child)).length >= state.admissionLimit))
+      if (shared) {
+        const { fan } = this.sharedFanout(current, item.stepId, visit);
+        if (current.playbook.isolation.mode !== "none" || visit.worktree || visit.workspaceCreated ||
+            fan.playbook !== visit.playbook.id || item.child.workspaceId !== visit.workspaceId ||
+            origin?.id !== visit.workspaceId || origin.workspaceDirectory !== visit.workspaceDir || origin.projectId !== visit.projectId)
+          throw new UserError("The original shared workspace or playbook no longer matches this visit.");
+        // The parent's next tick may not have observed the terminal visit yet.
+        if (!["running", "failed", "completed", "canceled"].includes(item.child.status) ||
+            engine.poolPassInFlight(state) || engine.activeChildren(state).some(child => child !== item.child))
+          throw new UserError("The shared fan-out slot is unavailable while another visit or refill is starting or running.");
+      }
+      if (bounded && (!state.admissionLimit || engine.poolPassInFlight(state) || (engine.isChildDone(item.child) &&
+          state.children.filter(child => !engine.isChildDone(child)).length >= state.admissionLimit)))
         throw new UserError(`fan-out "${item.stepId}" cannot readmit "${item.child.key}" while a refill runs or all slots are held`);
-      return item.stepId;
     };
-    if (owner && bounded) readmit(owner);
-    const origin = await this.workspaceOf(run.workspaceId);
-    const active = (inWorkspace: string) => this.workspaceConflict(inWorkspace, run.playbook.isolation.mode === "worktree", run.id);
+    if (owner && (bounded || shared)) readmit(owner, run);
+    const active = (inWorkspace: string) =>
+      this.workspaceConflict(inWorkspace, run.playbook.isolation.mode === "worktree", run.id, shared ? owner.id : undefined);
     const busy = active(run.workspaceId);
     let move: { id: string; dir: string; branch: string | null } | null = null;
     if (workspaceId && workspaceId !== run.workspaceId) {
@@ -7353,7 +7376,9 @@ export class Runtime {
     // A pending after-task (held, not started) is canceled by the restart: its quota reservation goes with it, the run's own check makes a new one.
     if (runningAfterTasks(run).length > 0) this.reservedQuota.delete(`run:${runId}`);
     // Serialize with delivery. Discard only undelivered stop notices for the superseded run.
-    const reopen = () => this.store.mutate(runId, (current) => {
+    const reopen = (parent?: Run) => this.store.mutate(runId, (current) => {
+      if (parent) readmit(parent, current);
+      if (shared && active(homeId)) throw new UserError(`workspace ${homeId} already has another active run`);
       current.inbox = current.inbox.filter((line) =>
         !line.startsWith(`[playbooks] ${runId} · The run was canceled `) &&
         !line.startsWith(`[playbooks] ${runId} · The after-tasks were canceled `));
@@ -7374,13 +7399,12 @@ export class Runtime {
       return fx;
     });
     const effects = await this.managerOperation(runId, () => this.withStartClaim(run.projectId, run.playbook, run.inputs, run.id, false, async () => {
-      if (!owner || !bounded) return reopen();
+      if (!owner || !link || (!bounded && !shared)) return reopen();
       // Reacquire the original slot under the same lock as live additions and refill results.
       // A restart interrupted between writes is reconciled by syncFanout on the next tick.
       return this.store.mutate(owner.id, async (current) => {
-        const stepId = readmit(current);
-        const fx = await reopen();
-        engine.syncFanout(current, stepId, { now: nowIso(), nowMs: Date.now(), runOf: id => this.store.get(id), reserved: id => this.isReservedRun(id), startTimeoutMs: FANOUT_START_TIMEOUT_MS });
+        const fx = await reopen(current);
+        engine.syncFanout(current, link.stepId, { now: nowIso(), nowMs: Date.now(), runOf: id => this.store.get(id), reserved: id => this.isReservedRun(id), startTimeoutMs: FANOUT_START_TIMEOUT_MS });
         return fx;
       });
     }));
