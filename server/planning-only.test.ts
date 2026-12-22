@@ -293,8 +293,8 @@ describe("planning control and persistence", () => {
 
     const other = await fixture();
     const second = await setup(other);
-    const hooks = second.runtime as unknown as { lookupWorkspace(): Promise<null>; rateCheck(): Promise<null>; startStepNow(): Promise<never> };
-    vi.spyOn(hooks, "lookupWorkspace").mockResolvedValue(null);
+    const hooks = second.runtime as unknown as { awaitVerifiedWorkspace(): Promise<void>; rateCheck(): Promise<null>; startStepNow(): Promise<never> };
+    vi.spyOn(hooks, "awaitVerifiedWorkspace").mockResolvedValue(undefined);
     vi.spyOn(hooks, "rateCheck").mockResolvedValue(null);
     vi.spyOn(hooks, "startStepNow").mockRejectedValue(new Error("synthetic start"));
     const starting = second.runtime.startStep("owner", other.id, inv, "");

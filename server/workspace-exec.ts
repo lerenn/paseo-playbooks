@@ -30,7 +30,7 @@ export function runInWorkspace(where: ScriptWhere | undefined, command: string, 
 
 /**
  * The file of a `where: workspace` script: the run's worktree, else the workspace. Never the daemon's refreshed
- * run-scripts copy and never an absolute path: they are not in the sandbox.
+ * run-scripts copy and never an absolute path: they may be unavailable in the Workspace.
  */
 export function workspaceScriptFile(script: string, dirs: { worktree: string | null; workspace: string }, exists: (file: string) => boolean): { file: string } | { error: string } {
   if (path.isAbsolute(script)) return { error: `${script}: where: workspace runs only scripts of the run's worktree or workspace, not an absolute path on the daemon` };

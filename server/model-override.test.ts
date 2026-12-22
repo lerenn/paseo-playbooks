@@ -55,7 +55,7 @@ function fakePaseo(lastText: string) {
           ? { provider, models: [{ id: "gpt-5.5" }] }
           : { provider, models: [], error: `unknown provider ${provider}` },
   };
-  return { paseo: { agents: { ref }, workspaces: { ref: () => workspace }, providers }, sent, created, archived };
+  return { paseo: { agents: { ref }, workspaces: { ref: (id: string) => ({ ...workspace, refresh: async () => ({ id }) }) }, providers }, sent, created, archived };
 }
 
 async function setup(options: { source?: string; agent?: string; defaults?: string; lastText?: string; started?: boolean } = {}) {

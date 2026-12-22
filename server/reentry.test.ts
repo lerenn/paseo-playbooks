@@ -87,7 +87,7 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
   const sent = new Map<string, string[]>();
   const refuseSend = new Set<string>();
   const refusedPrompts: string[] = [];
-  const metadata = { "kubernetes-sandbox.execution": { connectionId: "original", pool: "stack", privileged: false } };
+  const metadata = { "example.options": { value: "original" } };
   const ref = (id: string) => ({
     id,
     refresh: async () => ({ agent: sessions.get(id) ?? { id, status: "idle", provider: "claude", model: null } }),
@@ -223,7 +223,7 @@ describe("agent step re-entry", () => {
     expect(run.sent.get(author)![1]).toContain("Saved plan");
   });
 
-  it.each(["busy", "archived", "workspace moved", "sandbox changed", "send refused"])("falls back with the saved outputs when the session is %s", async (reason) => {
+  it.each(["busy", "archived", "workspace moved", "metadata changed", "send refused"])("falls back with the saved outputs when the session is %s", async (reason) => {
     const run = await setup({ isolated: true });
     const author = (await run.start("draft")).agentId;
     await run.finish("draft", author, "success", "Drafted", { plan: "Plan" });
@@ -233,7 +233,7 @@ describe("agent step re-entry", () => {
     if (reason === "busy") session.status = "running";
     if (reason === "archived") session.archivedAt = new Date().toISOString();
     if (reason === "workspace moved") session.workspaceId = "other-workspace";
-    if (reason === "sandbox changed") run.metadata["kubernetes-sandbox.execution"].connectionId = "replacement";
+    if (reason === "metadata changed") run.metadata["example.options"].value = "replacement";
     if (reason === "send refused") run.refuseSend.add(author);
 
     const starter = await run.start("draft");
