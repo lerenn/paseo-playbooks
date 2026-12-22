@@ -76,10 +76,35 @@ describe("on.<outcome>.ask", () => {
     // Second attempt gets the answer in its prompt and can finish normally.
     const started = startAttempt(run, "investigate", { agentId: "a2", brief: "", now: now(), readonlySnapshot: null });
     expect(started.prompt).toContain("Use postgres");
+    expect(started.prompt).toContain(JSON.stringify({ runId: "r", stepId: "investigate", answers: [
+      { id: gate.id, decidedBy: null, decidedVia: "panel", decidedAt: gate.decidedAt, comment: "Use postgres" },
+    ] }));
     recordReport(run, "a2", { outcome: "success", summary: "ok", outputs: { plan: "p" } }, now());
     endTurn(run, "a2", { turnEnd: "completed", lastMessage: null, now: now() });
     completeStep(run, "investigate", { outcome: "success", now: now() });
     expect(readySteps(run)).toEqual(["implement"]);
+  });
+
+  it("keeps both ownership and planning decisions on the third investigation only", async () => {
+    const { playbook } = await load({ "p.yaml": PB(ASK) }, "p");
+    const run = newRun({ id: "r", playbook: playbook!, workspaceId: "w", workspaceDir: "/tmp", projectId: "p", branch: null, managerAgentId: "m", inputs: { request: "x" }, now: now() });
+    const start = (agentId: string, step = "investigate") =>
+      startAttempt(run, step, { agentId, brief: "", now: now(), readonlySnapshot: null }).prompt;
+    for (const [agentId, comment] of [["a1", "Run owns fixture"], ["a2", "Reopen planning"]] as const) {
+      start(agentId);
+      recordReport(run, agentId, { outcome: "needs_input", summary: "question", outputs: {} }, now());
+      endTurn(run, agentId, { turnEnd: "completed", lastMessage: null, now: now() });
+      completeStep(run, "investigate", { outcome: "needs_input", now: now() });
+      decideGate(run, run.gates.at(-1)!.id, { decision: "answered", comment, by: "operator", via: "panel", now: now() });
+    }
+    const prompt = start("a3");
+    expect(prompt).toContain("Run owns fixture");
+    expect(prompt).toContain("Reopen planning");
+    expect(prompt).toContain('"decidedBy":"operator"');
+    recordReport(run, "a3", { outcome: "success", summary: "ok", outputs: { plan: "p" } }, now());
+    endTurn(run, "a3", { turnEnd: "completed", lastMessage: null, now: now() });
+    completeStep(run, "investigate", { outcome: "success", now: now() });
+    expect(start("a4", "implement")).not.toContain("Run owns fixture");
   });
 
   it("can go back to an earlier step, and stops at max_loops with a loop-limit gate", async () => {
