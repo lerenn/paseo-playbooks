@@ -1,26 +1,21 @@
 import type { PanelTab } from "../shared/panel-tabs";
 
-/**
- * Dimensions (CSS px) of the Playbooks screen's header and tab bar. They are the constants of the
- * Kubernetes workspaces plugin's page (plugin/client/screen.tsx, lines 234-331) and the container
- * structure is the same (the header is the first child of the screen, no wrapper padding), so
- * switching pages keeps the tile and the title where they were. Left unset on purpose, like there:
- * the line heights (the platform's default).
- */
+/** Header and tab dimensions in CSS pixels. Keep the header flush with the screen
+ * and use the platform's default line heights on both layouts. */
 export const HEADER = {
-  /** Left, right and top padding of the header: 16 on a compact layout, 28 otherwise (screen.tsx:234). */
+  /** Left, right and top padding of the header: 16 on a compact layout, 28 otherwise. */
   padCompact: 16,
   padWide: 28,
   tile: 44,
   tileRadius: 12,
-  /** Tile to title (screen.tsx:249). */
+  /** Tile to title. */
   tileGap: 14,
   titleSizeCompact: 20,
   titleSizeWide: 24,
   taglineSize: 13,
-  /** Title to tagline (screen.tsx:266). */
+  /** Title to tagline. */
   textGap: 2,
-  /** Title row to tab row (screen.tsx:244). */
+  /** Title row to tab row. */
   rowGap: 14,
 } as const;
 

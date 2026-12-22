@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Superseded by [provider-independent Workspace readiness](2026-12-22-workspace-execution-readiness.md).
 
 ## Context
 

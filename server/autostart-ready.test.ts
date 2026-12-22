@@ -17,15 +17,26 @@ afterEach(async () => {
 const manager = { id: "m", workspaceId: "ws", cwd: "/" };
 const now = () => new Date().toISOString();
 
+type Probe = {
+  ready: boolean;
+  opened: number;
+  closed: number;
+  hold?: Promise<void>;
+  refusal?: string;
+  captureError?: string;
+  closeError?: string;
+};
+
 type FakeOptions = {
-  failCreate?: boolean;
-  handoffRefusals?: number;
-  handoffMessage?: string;
-  sandbox?: { execution: unknown; ready: boolean; opened: number; closed: number; failures?: string[] };
+  failCreate?: string;
+  setupStatus?: "running" | "completed" | "failed" | "blocked";
+  metadata?: Record<string, unknown>;
+  probe?: Probe;
+  timeoutMs?: number;
 };
 
 function fakePaseo(dir: string, options: FakeOptions = {}) {
-  let handoffRefusals = options.handoffRefusals ?? 0;
+  let starts = 0;
   const created: string[] = [];
   const sent: Array<{ agentId: string; text: string }> = [];
   const ref = (agentId: string) => ({
@@ -38,28 +49,32 @@ function fakePaseo(dir: string, options: FakeOptions = {}) {
     id: "ws",
     projectId: "p",
     workspaceDirectory: dir,
-    ...(options.sandbox && {
-      metadata: { "kubernetes-sandbox.execution": options.sandbox.execution },
+    get setupStatus() { return options.setupStatus; },
+    metadata: options.metadata,
+    ...(options.probe && {
       terminals: {
         create: async ({ args }: { args: string[] }) => {
-          const sandbox = options.sandbox!;
-          const failure = sandbox.failures?.shift();
-          if (failure) throw new Error(`Plugin kubernetes-sandbox terminal.create.before failed: ${failure}`);
-          sandbox.opened++;
+          const probe = options.probe!;
+          probe.opened++;
+          await probe.hold;
+          if (probe.refusal) throw new Error(probe.refusal);
           return {
-            capture: async () => ({ lines: sandbox.ready ? [args.at(-1)!] : [] }),
-            kill: async () => { sandbox.closed++; },
+            capture: async () => {
+              if (probe.captureError) throw new Error(probe.captureError);
+              return { lines: probe.ready ? [args.at(-1)!] : [] };
+            },
+            kill: async () => {
+              probe.closed++;
+              if (probe.closeError) throw new Error(probe.closeError);
+            },
           };
         },
       },
     }),
     agents: {
       create: async () => {
-        if (handoffRefusals > 0) {
-          handoffRefusals--;
-          throw new Error(`Plugin kubernetes-sandbox agent.open.before failed: ${options.handoffMessage ?? "Your workspace is reconnecting. Try again shortly."}`);
-        }
-        if (options.failCreate) throw new Error("no capacity");
+        starts++;
+        if (options.failCreate) throw new Error(options.failCreate);
         await new Promise((resolve) => setTimeout(resolve, 5));
         const id = `step-${created.length + 1}`;
         created.push(id);
@@ -68,7 +83,7 @@ function fakePaseo(dir: string, options: FakeOptions = {}) {
     },
   };
   const providers = { listModels: async (provider: string) => ({ provider, models: [{ id: "claude-haiku-5-5" }] }) };
-  return { paseo: { agents: { ref, list: async () => ({ entries: [], pageInfo: {} }) }, workspaces: { ref: () => ({ ...workspace, refresh: async () => workspace }) }, providers }, created, sent };
+  return { paseo: { agents: { ref, list: async () => ({ entries: [], pageInfo: {} }) }, workspaces: { ref: () => ({ ...workspace, refresh: async () => workspace }) }, providers }, created, sent, starts: () => starts };
 }
 
 async function setup(playbook: string, options: FakeOptions = {}) {
@@ -87,7 +102,7 @@ async function setup(playbook: string, options: FakeOptions = {}) {
   const store = new RunStore(path.join(dir, "runs"));
   await store.init();
   const fake = fakePaseo(dir, options);
-  const runtime = new Runtime(store, { sandboxHandoffRetryDelaysMs: [30, 60] });
+  const runtime = new Runtime(store, { workspaceRetryDelaysMs: [30, 60], stepReadinessMs: options.timeoutMs });
   runtimes.push(runtime);
   await runtime.attach(fake.paseo as never);
   return { dir, loaded, store, runtime, ...fake };
@@ -114,105 +129,113 @@ steps:
 `;
 
 describe("ready agent steps start by themselves", () => {
-  const pool = { connectionId: "gateway", pool: "stack", privileged: false };
-
-  it("waits for the Workspace in its Pool before starting the original step once", async () => {
-    const sandbox = { execution: pool, ready: false, opened: 0, closed: 0 };
-    const { loaded, store, runtime, created } = await setup(AFTER_SCRIPT, { sandbox });
+  it("waits for setup and then a command marker, even with opaque metadata", async () => {
+    const probe = { ready: false, opened: 0, closed: 0 };
+    const options: FakeOptions = { probe, setupStatus: "running", metadata: { "example.options": [7, "blue"] } };
+    const { loaded, store, runtime, created } = await setup(AFTER_SCRIPT, options);
     const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
-    await until(() => sandbox.opened === 1);
-    expect(store.get(run.id)!.steps.babysit!.attempts).toEqual([]);
+    await until(() => store.get(run.id)!.steps.babysit!.status === "ready");
+    await settle();
+    expect(probe.opened).toBe(0);
+    options.setupStatus = "completed";
+    await until(() => probe.opened === 1);
     expect(created).toEqual([]);
-    await until(() => sandbox.closed === 1, 8_000);
     expect(store.get(run.id)!.steps.babysit!.attempts).toEqual([]);
-    sandbox.ready = true;
+    probe.ready = true;
     await until(() => store.get(run.id)!.steps.babysit!.status === "running");
     expect(created).toHaveLength(1);
-    expect(sandbox.closed).toBe(2);
-  }, 12_000);
-
-  it.each([
-    { connectionId: "gateway", pool: "docker", privileged: true },
-    { connectionId: "gateway", profile: "stack" },
-    { connectionId: "gateway", profile: "docker", privileged: true },
-  ])("probes a routed Workspace once for %j", async (execution) => {
-    const sandbox = { execution, ready: true, opened: 0, closed: 0 };
-    const { loaded, store, runtime } = await setup(AFTER_SCRIPT, { sandbox });
-    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
-    await until(() => store.get(run.id)!.steps.babysit!.status === "running");
-    expect(sandbox).toMatchObject({ opened: 1, closed: 1 });
+    expect(probe.closed).toBe(1);
+    expect(options.metadata).toEqual({ "example.options": [7, "blue"] });
   });
 
-  it("skips the probe for explicit local execution", async () => {
-    const sandbox = { execution: "local", ready: true, opened: 0, closed: 0 };
-    const { loaded, store, runtime } = await setup(AFTER_SCRIPT, { sandbox });
+  it("defers only a clean wait and starts the original step once", async () => {
+    const probe = { ready: false, opened: 0, closed: 0 };
+    const { loaded, store, runtime, created } = await setup(AFTER_SCRIPT, { probe, timeoutMs: 350 });
     const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
-    await until(() => store.get(run.id)!.steps.babysit!.status === "running");
-    expect(sandbox.opened).toBe(0);
-  });
-
-  it.each([
-    { connectionId: "gateway", privileged: false },
-    { ...pool, pool: "" },
-    { ...pool, pool: 123 },
-    { ...pool, pool: "bad pool" },
-    { ...pool, profile: "stack" },
-    { ...pool, pool: "", profile: "stack" },
-    { ...pool, connectionId: "" },
-    { pool: "stack", privileged: false },
-    { connectionId: "gateway", pool: "stack" },
-    { ...pool, privileged: "false" },
-    { ...pool, extra: true },
-  ])("refuses invalid Workspace execution %j before starting a step", async (execution) => {
-    const sandbox = { execution, ready: true, opened: 0, closed: 0 };
-    const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT, { sandbox });
-    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
-    await until(() => toManager(sent).length > 0 || created.length > 0);
-    expect(created).toEqual([]);
-    expect(sandbox.opened).toBe(0);
+    await until(() => probe.closed === 1);
     expect(store.get(run.id)!.steps.babysit!.attempts).toEqual([]);
-    expect(toManager(sent)[0]!.text).toContain("Invalid Workspace execution");
-  });
-
-  it("retries KubePools startup messages on the same Workspace", async () => {
-    const failures = [
-      "The workspace is still provisioning. When it shows ready, use the launch retry for your original message.",
-      "KubePools is still checking the workspace repository. Retry the original launch shortly.",
-      "KubePools could not start the workspace: Could not reach the Gateway (timeout).",
-    ];
-    const sandbox = { execution: pool, ready: true, opened: 0, closed: 0, failures };
-    const { loaded, store, runtime, created } = await setup(AFTER_SCRIPT, { sandbox });
-    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    probe.ready = true;
     await until(() => store.get(run.id)!.steps.babysit!.status === "running");
-    expect(failures).toEqual([]);
-    expect(sandbox).toMatchObject({ opened: 1, closed: 1 });
     expect(created).toHaveLength(1);
+    expect(probe.closed).toBe(2);
+    expect(store.get(run.id)!.history.filter(event => event.type === "step_start_deferred")).toHaveLength(1);
+  });
+
+  it.each(["blocked", "failed"] as const)("stops on %s setup without creating a terminal or agent", async (setupStatus) => {
+    const probe = { ready: true, opened: 0, closed: 0 };
+    const { loaded, runtime, starts, sent } = await setup(AFTER_SCRIPT, { probe, setupStatus });
+    await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => toManager(sent).length > 0);
+    expect(toManager(sent)[0]!.text).toContain(setupStatus);
+    expect(probe.opened).toBe(0);
+    expect(starts()).toBe(0);
+  });
+
+  it("rechecks setup after the marker before dispatching", async () => {
+    let release!: () => void;
+    const probe = { ready: true, opened: 0, closed: 0, hold: new Promise<void>(resolve => { release = resolve; }) };
+    const options: FakeOptions = { probe };
+    const { loaded, runtime, starts, sent } = await setup(AFTER_SCRIPT, options);
+    await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => probe.opened === 1);
+    options.setupStatus = "blocked";
+    release();
+    await until(() => toManager(sent).length > 0);
+    expect(probe.closed).toBe(1);
+    expect(starts()).toBe(0);
   });
 
   it.each([
-    "KubePools could not start the workspace: The saved pool is unavailable or its privilege level changed. Select an authorized pool in KubePools → Workspaces.",
-    "Verify and save the Gateway connection in KubePools before launching this assigned workspace.",
-  ])("returns a permanent hook refusal to the manager without retrying (%s)", async (reason) => {
-    const failures = [reason];
-    const sandbox = { execution: pool, ready: true, opened: 0, closed: 0, failures };
-    const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT, { sandbox });
-    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
-    await until(() => toManager(sent).length > 0 || created.length > 0);
-    expect(created).toEqual([]);
-    expect(store.get(run.id)!.steps.babysit!.attempts).toEqual([]);
-    expect(toManager(sent)[0]!.text).toContain(reason);
+    { refusal: "access refused" },
+    { captureError: "connection timed out" },
+    { captureError: "capture failed", closeError: "close failed" },
+    { closeError: "terminal cleanup failed" },
+  ])("returns a genuine probe failure without retrying (%j)", async (failure) => {
+    const probe = { ready: true, opened: 0, closed: 0, ...failure };
+    const { loaded, runtime, starts, sent } = await setup(AFTER_SCRIPT, { probe });
+    await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => toManager(sent).length > 0);
+    expect(toManager(sent)[0]!.text).toContain(failure.refusal ?? failure.captureError ?? failure.closeError);
+    expect(starts()).toBe(0);
+    expect(probe.opened).toBe(1);
+    expect(probe.closed).toBe(failure.refusal ? 0 : 1);
   });
 
-  it("closes a waiting Workspace probe on cancellation without creating an agent", async () => {
-    const sandbox = { execution: pool, ready: false, opened: 0, closed: 0 };
-    const { loaded, store, runtime, created } = await setup(AFTER_SCRIPT, { sandbox });
+  it("closes a waiting probe on cancellation without starting the agent", async () => {
+    const probe = { ready: false, opened: 0, closed: 0 };
+    const { loaded, store, runtime, starts } = await setup(AFTER_SCRIPT, { probe });
     const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
-    await until(() => sandbox.opened === 1);
-    await runtime.cancelRun(run.id, "cancel the capacity wait", null);
-    sandbox.ready = true;
-    await until(() => sandbox.closed === 1);
+    await until(() => probe.opened === 1);
+    await runtime.cancelRun(run.id, "cancel the wait", null);
+    probe.ready = true;
+    await until(() => probe.closed === 1);
     expect(store.get(run.id)!.status).toBe("canceled");
-    expect(created).toEqual([]);
+    expect(starts()).toBe(0);
+  });
+
+  it("closes a late terminal without replaying an unacknowledged creation", async () => {
+    let release!: () => void;
+    const probe = { ready: true, opened: 0, closed: 0, hold: new Promise<void>(resolve => { release = resolve; }) };
+    const { loaded, runtime, sent, starts } = await setup(AFTER_SCRIPT, { probe, timeoutMs: 350 });
+    await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => toManager(sent).length > 0);
+    release();
+    await until(() => probe.closed === 1);
+    expect(probe.opened).toBe(1);
+    expect(starts()).toBe(0);
+    expect(toManager(sent)[0]!.text).toContain("readiness request timed out");
+  });
+
+  it("waits for native setup even without terminals", async () => {
+    const options: FakeOptions = { setupStatus: "running" };
+    const { loaded, store, runtime, starts } = await setup(AFTER_SCRIPT, options);
+    const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => store.get(run.id)!.steps.babysit!.status === "ready");
+    await settle();
+    expect(starts()).toBe(0);
+    options.setupStatus = "completed";
+    await until(() => store.get(run.id)!.steps.babysit!.status === "running");
+    expect(starts()).toBe(1);
   });
 
   it("after a script step, with an empty brief and no wake-up of the manager", async () => {
@@ -368,7 +391,7 @@ describe("a quiet manager is never a silent stall", () => {
   });
 
   it("wakes when the plugin could not start a ready step, once", async () => {
-    const { loaded, store, runtime, sent } = await setup(AFTER_SCRIPT, { failCreate: true });
+    const { loaded, store, runtime, sent } = await setup(AFTER_SCRIPT, { failCreate: "no capacity" });
     const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
     await until(() => toManager(sent).length > 0);
     await settle();
@@ -377,22 +400,20 @@ describe("a quiet manager is never a silent stall", () => {
     expect(toManager(sent)[0]!.text).toMatch(/could not start "babysit" by itself \(no capacity\)/);
   });
 
-  it.each([
-    "Your workspace is reconnecting. Try again shortly.",
-    "Your sandbox is reconnecting. Try again shortly.",
-  ])("retries confirmed handoffs without duplicating an attempt or waking the manager (%s)", async (handoffMessage) => {
-    const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT, { handoffRefusals: 2, handoffMessage });
+  it("never repeats a refused or ambiguous agent creation", async () => {
+    const probe = { ready: true, opened: 0, closed: 0 };
+    const { loaded, runtime, starts, sent, store } = await setup(AFTER_SCRIPT, { failCreate: "agent creation acknowledgment lost", probe });
     const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
-    await until(() => store.get(run.id)!.steps.babysit!.status === "running");
-    const updated = store.get(run.id)!;
-    expect(updated.history.filter((event) => event.type === "step_start_deferred")).toHaveLength(2);
-    expect(updated.steps.babysit!.attempts).toHaveLength(1);
-    expect(created).toHaveLength(1);
-    expect(toManager(sent)).toEqual([]);
+    await until(() => toManager(sent).length > 0);
+    await settle();
+    expect(starts()).toBe(1);
+    expect(toManager(sent)[0]!.text).toContain("confirm that no agent started");
+    expect(probe.closed).toBe(1);
+    expect(store.get(run.id)!.history.some(event => event.type === "step_start_deferred")).toBe(false);
   });
 
   it("falls back to the manager after the Workspace retry budget is spent", async () => {
-    const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT, { handoffRefusals: 10 });
+    const { loaded, store, runtime, created, sent } = await setup(AFTER_SCRIPT, { setupStatus: "running", timeoutMs: 200 });
     const run = await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
     await until(() => toManager(sent).length > 0);
     const updated = store.get(run.id)!;

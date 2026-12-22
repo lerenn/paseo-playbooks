@@ -305,7 +305,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     git("remote", "add", "origin", remote);
     git("reset", "--hard", old);
     const manager = await runtime.openProjectManager("shop");
-    const terminal = { cleanup: 0, calls: 0, mismatch: false, failManager: false, failProvision: false, loseWorkspaceResponse: false, hideWorkspace: false, hold: Promise.resolve() };
+    const terminal = { cleanup: 0, calls: 0, noTerminal: false, mismatch: false, failManager: false, failProvision: false, loseWorkspaceResponse: false, hideWorkspace: false, hold: Promise.resolve() };
     const ref = paseo.workspaces.ref;
     const create = paseo.workspaces.create;
     let target: ReturnType<typeof ref> | undefined;
@@ -335,12 +335,12 @@ describe("a project's ProjectPlaybooksManager", () => {
           },
         },
       };
-      Object.assign(target, {
+      if (!terminal.noTerminal) Object.assign(target, {
         terminals: {
           create: async ({ args }: { args: string[] }) => {
             terminal.calls++;
             await terminal.hold;
-            if (terminal.failProvision) throw new Error("sandbox provisioning timed out");
+            if (terminal.failProvision) throw new Error("Workspace setup timed out");
             const marker = args.at(-1)!;
             const lines = execFileSync("sh", args, { cwd: checkout, input: "\n", encoding: "utf8" }).split("\n");
             return {
@@ -420,6 +420,17 @@ describe("a project's ProjectPlaybooksManager", () => {
     expect(created.agents).toHaveLength(2);
   });
 
+  it("never dispatches a pinned launch without a terminal to verify its checkout", async () => {
+    const { call, created, terminal, runtime } = await verifiedLaunchFixture();
+    terminal.noTerminal = true;
+    await call();
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(reservedRunId(created))).toMatchObject({
+      status: "failed", error: expect.stringContaining("Verifying the Workspace checkout requires a terminal"),
+    }));
+    expect(created.agents).toHaveLength(1);
+    expect(terminal.calls).toBe(0);
+  });
+
   it("retains and retries the same workspace after a readiness failure, then takes the warm path", async () => {
     const { call, created, terminal, store, runtime } = await verifiedLaunchFixture();
     terminal.mismatch = true;
@@ -439,7 +450,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     const { call, recover, created, terminal, store, paseo, runtime } = await verifiedLaunchFixture();
     terminal.failProvision = true;
     await call("cold-launch");
-    await vi.waitFor(async () => expect(await runtime.pendingLaunch(reservedRunId(created))).toMatchObject({ status: "failed", error: expect.stringContaining("sandbox provisioning timed out") }));
+    await vi.waitFor(async () => expect(await runtime.pendingLaunch(reservedRunId(created))).toMatchObject({ status: "failed", error: expect.stringContaining("Workspace setup timed out") }));
     expect(created.workspaces).toHaveLength(2);
     expect(created.agents).toHaveLength(1);
     const launch = (created.workspaces[1]!.metadata as Record<string, { runId: string }>)["playbooks.launch"]!;
@@ -447,7 +458,7 @@ describe("a project's ProjectPlaybooksManager", () => {
     runtimes.push(reloaded);
     await reloaded.attach(paseo as never);
     await expect(call("cold-launch", reloaded)).resolves.toMatchObject({ structuredContent: { status: "failed", runId: launch.runId, reused: true } });
-    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ isError: true, text: expect.stringContaining("sandbox provisioning timed out") });
+    await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ isError: true, text: expect.stringContaining("Workspace setup timed out") });
     expect(created.agents).toHaveLength(1);
     terminal.failProvision = false;
     await expect(recover(reloaded, launch.runId)).resolves.toMatchObject({ structuredContent: { runId: launch.runId, workspaceId: "verified-workspace", managerAgentId: "agent-2", reused: false } });

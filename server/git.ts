@@ -213,7 +213,7 @@ export async function fastForward(cwd: string, branch: string): Promise<void> {
 /**
  * Selects the base before creating a worktree so Paseo can start setup immediately on that base.
  * Use the fetched upstream only if it can fast-forward the current branch. Preserve local-only,
- * diverged, ahead, offline and detached bases. Sandbox still checks the exact checkout it receives.
+ * diverged, ahead, offline and detached bases. The launch check verifies the requested revision.
  */
 export async function freshWorktreeBase(cwd: string): Promise<string | undefined> {
   const branch = await currentRef(cwd);

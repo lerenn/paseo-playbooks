@@ -23,6 +23,15 @@ describe("WorkspaceLookup", () => {
     expect(fetchAll).toHaveBeenCalledTimes(1);
   });
 
+  it("rechecks setup without serializing concurrent readiness requests", async () => {
+    const { lookup, fetchAll } = setup();
+    await lookup.get("a");
+    fetchAll.mockResolvedValue([{ ...ws("a"), setupStatus: "blocked" }]);
+    const results = await Promise.all([lookup.get("a", { fresh: true }), lookup.get("a", { fresh: true })]);
+    expect(results.map(info => info?.setupStatus)).toEqual(["blocked", "blocked"]);
+    expect(fetchAll).toHaveBeenCalledTimes(2);
+  });
+
   it("reuses the list until the TTL expires, then fetches again", async () => {
     const { lookup, fetchAll, advance } = setup();
     await lookup.get("a");

@@ -61,14 +61,15 @@ export class WorkspaceLookup {
 
   /**
    * The workspace, or null when it is not listed. Rejects when the daemon cannot be asked.
+   * `fresh` ignores cached setup states but still shares the in-flight listing.
    * Without `confirm`, a null may be a throttled miss (the cached list is younger than `missRefetchMs`): fine for hot,
    * non-critical paths. With `confirm`, a null always comes from a fresh fetch, so it is safe to act on as "does not exist".
    */
-  async get(id: string, options: { confirm?: boolean } = {}): Promise<WorkspaceInfo | null> {
+  async get(id: string, options: { confirm?: boolean; fresh?: boolean } = {}): Promise<WorkspaceInfo | null> {
     const ttl = this.options.ttlMs ?? WORKSPACE_TTL_MS;
     const missGap = this.options.missRefetchMs ?? WORKSPACE_MISS_REFETCH_MS;
     const cached = this.cache;
-    if (cached && this.now() - cached.at < ttl) {
+    if (!options.fresh && cached && this.now() - cached.at < ttl) {
       const hit = cached.byId.get(id);
       if (hit) return hit;
       // Not listed: maybe created since. Look again, but not on every miss.
