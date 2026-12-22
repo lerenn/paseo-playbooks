@@ -35,7 +35,7 @@ function fakePaseo() {
     archivedAt[id] = null;
     return { id, ...ref(id) };
   };
-  return { paseo: { agents: { ref }, workspaces: { ref: () => ({ agents: { create } }) } }, archived };
+  return { paseo: { agents: { ref }, workspaces: { ref: (id: string) => ({ refresh: async () => ({ id }), agents: { create } }) } }, archived };
 }
 
 async function setup(roleExtra = "") {

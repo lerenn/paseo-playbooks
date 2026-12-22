@@ -153,19 +153,12 @@ const end = (ctx: Ctx, runId: string, status: "completed" | "failed", outputs: R
   });
 const stepOf = (ctx: Ctx, runId: string, stepId = "spawn") => ctx.store.get(runId)!.steps[stepId]!;
 
-it("keeps two slow sandboxes in the same fan-out while their sibling starts", async () => {
+it("keeps two slow Workspaces in the same fan-out while their sibling starts", async () => {
   const ctx = await setup({ "parent.yaml": parent(SPAWN.replace("max_active: 2", "max_active: 3")), "child.yaml": CHILD });
   const ref = ctx.paseo.workspaces.ref;
   let ready = false;
   const createProbe = vi.fn(async ({ args }: { args: string[] }) => {
-    if (!ready) {
-      const failures = [
-        "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).",
-        "Plugin RPC timed out: kubernetes-sandbox.hook",
-      ];
-      throw new Error(`Plugin kubernetes-sandbox terminal.create.before failed: ${failures[(createProbe.mock.calls.length - 1) % failures.length]}`);
-    }
-    return { capture: async () => ({ lines: [args.at(-1)!] }), kill: async () => undefined };
+    return { capture: async () => ({ lines: ready ? [args.at(-1)!] : [] }), kill: async () => undefined };
   });
   vi.spyOn(ctx.paseo.workspaces, "ref").mockImplementation((id) =>
     id === "wt1" || id === "wt2" ? { ...ref(id), terminals: { create: createProbe } } : ref(id),
@@ -179,7 +172,7 @@ it("keeps two slow sandboxes in the same fan-out while their sibling starts", as
   ready = true;
   await until(() => ctx.createAgent.mock.calls.length === 3);
   expect(ctx.created).toHaveLength(3);
-  expect(createProbe.mock.calls.length).toBeGreaterThanOrEqual(4);
+  expect(createProbe).toHaveBeenCalledTimes(2);
   expect(items()).toMatchObject(original);
 });
 
@@ -273,13 +266,13 @@ describe("fan-out runs", () => {
   });
 
   it("applies the execution override only to the workspace created by the Run Playbook dialog", async () => {
-    const key = "kubernetes-sandbox.execution";
+    const key = "example.routing";
     const ctx = await setup({
       "parent.yaml": parent(SPAWN).replace("title: Parent", `title: Parent
 manager: { mode: none }
-workspace: { metadata: { "${key}": old-profile, retained: true } }`),
+workspace: { metadata: { "${key}": original, retained: true } }`),
       "child.yaml": CHILD.replace("title: Child", `title: Child
-workspace: { metadata: { "${key}": child-profile } }`),
+workspace: { metadata: { "${key}": child-value } }`),
     });
     const catalog = path.join(ctx.dir, "plugin-data/workspace-executions");
     await mkdir(catalog, { recursive: true });
@@ -302,7 +295,7 @@ workspace: { metadata: { "${key}": child-profile } }`),
         metadata: { [key]: "local", retained: true },
       });
       for (const workspace of ctx.created.slice(1)) {
-        expect(workspace).toMatchObject({ metadata: { [key]: "child-profile" } });
+        expect(workspace).toMatchObject({ metadata: { [key]: "child-value" } });
       }
     } finally {
       vi.unstubAllEnvs();

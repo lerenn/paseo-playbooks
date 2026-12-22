@@ -15,9 +15,7 @@ describe("panel header and tabs", () => {
     expect(tabParts({ compact: true, selected: true }).label).toBe(true);
     expect(tabParts({ compact: true, selected: false }).label).toBe(false);
   });
-  // Reference: paseo-kubernetes-workspaces plugin/client/screen.tsx: pad 16/28 (l.234), tile 44 (l.252),
-  // gap 14 (l.249, l.244), tab padding 10/14 and underline 2 (l.302-304), divider 1 (l.245).
-  it("puts the tile and the tabs where the Kubernetes workspaces page has them", () => {
+  it("keeps the tile and tabs aligned across layouts", () => {
     const wide = headerGeometry({ compact: false, rowHeight: 44, tabHeight: 39 });
     expect(wide.tileLeft).toBe(28);
     expect(wide.tileTop).toBe(28);

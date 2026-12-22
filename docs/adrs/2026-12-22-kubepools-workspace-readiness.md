@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. Extends [step readiness](2026-12-14-sandbox-step-readiness.md) and [handoff retries](2026-12-09-retry-sandbox-handoff.md).
+Superseded by [provider-independent Workspace readiness](2026-12-22-workspace-execution-readiness.md).
 
 ## Context
 

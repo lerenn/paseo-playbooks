@@ -261,7 +261,7 @@ const RawScriptStepSchema = z
     interpreter: z.string().min(1).optional(),
     /** Marks the step as a wait for other PRs or runs: while the script exits "not yet", the step is "waiting" (not running work) and the script names its blockers (ADR 2026-12-01-dependency-wait). Needs `poll`. */
     wait: z.object({ kind: z.literal("dependency") }).strict().optional(),
-    /** Where the script and its polls run: `daemon` (default) or `workspace` (the run's execution environment, e.g. a sandbox pod). `workspace` runs only scripts of the run's worktree or workspace (ADR 2026-12-01-script-where). */
+    /** Where the script and its polls run: `daemon` (default) or `workspace` (the run's execution environment). `workspace` runs only scripts of the run's worktree or workspace (ADR 2026-12-01-script-where). */
     where: ScriptWhereSchema.optional(),
   })
   .strict();
@@ -517,7 +517,7 @@ const RawWorkspaceSchema = z
     base: z.string().refine((value) => value.startsWith("origin/") && branchNameProblem(value.slice("origin/".length)) === null, {
       message: "workspace.base must be an origin branch such as origin/main",
     }).optional(),
-    /** Metadata passed to the workspace creation (`metadata` of `workspaces.create`), for plugins that read it, e.g. `kubernetes-sandbox.execution`. String keys, JSON values, static (no templates). At most 20 keys and 4 KB of JSON. */
+    /** Metadata passed to the workspace creation (`metadata` of `workspaces.create`), for plugins that read it, e.g. `example.options`. String keys, JSON values, static (no templates). At most 20 keys and 4 KB of JSON. */
     metadata: z
       .record(z.string().min(1), z.json())
       .refine((value) => Object.keys(value).length <= MAX_WORKSPACE_METADATA_KEYS, { message: `workspace.metadata has at most ${MAX_WORKSPACE_METADATA_KEYS} keys` })
@@ -1970,7 +1970,7 @@ async function checkScript(root: string, name: string): Promise<{ name: string }
 
 /**
  * `where: workspace` runs only scripts that live in the run's worktree or workspace (ADR 2026-12-01-script-where): the
- * daemon's own copies (a refreshed run-scripts dir, a global playbooks folder at an absolute path) are not in the sandbox.
+ * daemon's own copies (a refreshed run-scripts dir, a global playbooks folder at an absolute path) may be unavailable in the Workspace.
  */
 function workspaceScriptRefusal(relDir: string): string | null {
   if (path.isAbsolute(relDir)) return "`workspace` needs a script of the project's own playbooks folder; this one is a global playbook folder on the daemon (use `daemon`)";

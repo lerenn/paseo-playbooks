@@ -12,7 +12,6 @@ import { runInWorkspace, workspaceScriptFile } from "./workspace-exec";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { z } from "zod";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 /** The daemon API handed to plugin handlers (typed via the SDK, so the build needs no @getpaseo/client). */
@@ -106,32 +105,11 @@ export class UserError extends Error {}
 
 class WorkspaceReadinessTimeout extends UserError {}
 
-class SandboxHandoffPending extends UserError {}
+// A clean wait with no dispatch in flight can use the step's bounded backoff.
+// A rejected or unacknowledged SDK call never indicates that replay is safe.
+class WorkspacePending extends WorkspaceReadinessTimeout {}
 
-const SANDBOX_HANDOFF_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, ...Array<number>(12).fill(300_000)];
-
-// Probe saved routes in place. Only KubePools can check the Gateway's current Pool grants.
-// Older Workspaces may have a profile and no privilege flag. Never rewrite their metadata.
-const poolId = z.string().max(63).regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/);
-const workspaceRoute = z.union([
-  z.strictObject({ connectionId: poolId, pool: poolId, privileged: z.boolean() }),
-  z.strictObject({ connectionId: poolId, profile: poolId, privileged: z.boolean().optional() }),
-]);
-
-// Only known transient hook refusals can be retried. Keep the old plugin's messages for older hosts.
-const TERMINAL_PENDING = [
-  "The workspace is still provisioning.",
-  "KubePools is still checking the workspace repository. Retry the original launch shortly.",
-  "KubePools could not start the workspace: Could not reach the Gateway (timeout).",
-  "Plugin RPC timed out: kubernetes-sandbox.hook",
-  "The sandbox is still provisioning.",
-  "Kubernetes Sandbox is still checking the workspace repository. Retry the original launch shortly.",
-  "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).",
-].map(reason => `Plugin kubernetes-sandbox terminal.create.before failed: ${reason}`);
-const AGENT_HANDOFF_REFUSALS = [
-  "Plugin kubernetes-sandbox agent.open.before failed: Your workspace is reconnecting. Try again shortly.",
-  "Plugin kubernetes-sandbox agent.open.before failed: Your sandbox is reconnecting. Try again shortly.",
-];
+const WORKSPACE_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, ...Array<number>(12).fill(300_000)];
 
 function workspaceReadinessFailure(error: unknown): "preflight-timeout" | "preflight-failed" {
   return error instanceof WorkspaceReadinessTimeout || (error instanceof Error && error.cause instanceof WorkspaceReadinessTimeout)
@@ -715,7 +693,7 @@ export class Runtime {
   }>>();
   /** `run/step` of a ready agent step the plugin could not start by itself, with why: left to the manager. */
   private readonly autoStartFailed = new Map<string, string>();
-  private readonly sandboxHandoffRetries = new Map<string, {
+  private readonly workspaceRetries = new Map<string, {
     count: number;
     nextAt: number;
     timer: ReturnType<typeof setTimeout>;
@@ -841,7 +819,7 @@ export class Runtime {
 
   constructor(
     private readonly store: RunStore,
-    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; sandboxHandoffRetryDelaysMs?: readonly number[] } = {},
+    private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
     this.worktreesDir = path.join(dir, "worktrees");
@@ -1097,8 +1075,8 @@ export class Runtime {
     this.launchShutdown.abort();
     if (this.deferredTimer) clearInterval(this.deferredTimer);
     this.deferredTimer = null;
-    for (const { timer } of this.sandboxHandoffRetries.values()) clearTimeout(timer);
-    this.sandboxHandoffRetries.clear();
+    for (const { timer } of this.workspaceRetries.values()) clearTimeout(timer);
+    this.workspaceRetries.clear();
     this.sessions.stop();
     if (this.eventsTimer) clearInterval(this.eventsTimer);
     this.eventsTimer = null;
@@ -3155,10 +3133,10 @@ export class Runtime {
     try {
       do {
         this.tickAgain = false;
-        for (const key of this.sandboxHandoffRetries.keys()) {
+        for (const key of this.workspaceRetries.keys()) {
           const [runId, stepId] = key.split("/") as [string, string];
           const run = this.store.get(runId);
-          if (!run || !isActive(run) || run.steps[stepId]?.status !== "ready") this.clearSandboxHandoffRetry(key);
+          if (!run || !isActive(run) || run.steps[stepId]?.status !== "ready") this.clearWorkspaceRetry(key);
         }
         await this.tickPhase("releaseDelayed", () => this.releaseDelayed());
         await this.tickPhase("releaseHolds", () => this.releaseHolds());
@@ -3840,19 +3818,19 @@ export class Runtime {
     return { until };
   }
 
-  private clearSandboxHandoffRetry(key: string) {
-    const retry = this.sandboxHandoffRetries.get(key);
+  private clearWorkspaceRetry(key: string) {
+    const retry = this.workspaceRetries.get(key);
     if (retry) clearTimeout(retry.timer);
-    this.sandboxHandoffRetries.delete(key);
+    this.workspaceRetries.delete(key);
   }
 
-  private async deferSandboxHandoff(runId: string, stepId: string, error: unknown): Promise<boolean> {
+  private async deferWorkspaceStart(runId: string, stepId: string, error: unknown): Promise<boolean> {
     const key = `${runId}/${stepId}`;
-    const count = this.sandboxHandoffRetries.get(key)?.count ?? 0;
-    this.clearSandboxHandoffRetry(key);
+    const count = this.workspaceRetries.get(key)?.count ?? 0;
+    this.clearWorkspaceRetry(key);
     if (this.disposed) return false;
-    const delay = error instanceof SandboxHandoffPending
-      ? (this.options.sandboxHandoffRetryDelaysMs ?? SANDBOX_HANDOFF_RETRY_DELAYS_MS)[count] : undefined;
+    const delay = error instanceof WorkspacePending
+      ? (this.options.workspaceRetryDelaysMs ?? WORKSPACE_RETRY_DELAYS_MS)[count] : undefined;
     if (delay === undefined) {
       if (count > 0) await this.store.mutate(runId, (run) => {
         engine.noteEvent(run, "step_start_retry_ended", stepId, "Automatic Workspace retries ended.", nowIso());
@@ -3862,7 +3840,7 @@ export class Runtime {
     const nextAt = Date.now() + delay;
     const retry = () => {
       if (this.disposed) return;
-      const pending = this.sandboxHandoffRetries.get(key);
+      const pending = this.workspaceRetries.get(key);
       if (!pending || pending.nextAt !== nextAt) return;
       const remaining = nextAt - Date.now();
       if (remaining > 0) {
@@ -3871,11 +3849,11 @@ export class Runtime {
         (pending.timer as unknown as { unref?: () => void }).unref?.();
         return;
       }
-      void this.tick().catch((error) => console.error("[playbooks] sandbox retry tick failed:", errorText(error)));
+      void this.tick().catch((error) => console.error("[playbooks] workspace retry tick failed:", errorText(error)));
     };
     const timer = setTimeout(retry, delay);
     (timer as unknown as { unref?: () => void }).unref?.();
-    this.sandboxHandoffRetries.set(key, { count: count + 1, nextAt, timer });
+    this.workspaceRetries.set(key, { count: count + 1, nextAt, timer });
     await this.store.mutate(runId, (run) => {
       if (run.steps[stepId]?.status === "ready") {
         engine.noteEvent(run, "step_start_deferred", stepId,
@@ -3889,7 +3867,7 @@ export class Runtime {
    * Every ready agent step the plugin starts by itself (all but `manage.auto_start: false` and held ones) is started, with
    * the rendered prompt and inputs and an empty brief, as start_playbook's autoStart does. Idempotent: a step is started
    * only while it is `ready`, and never twice at once (startStep). A step that cannot start stays ready and is left to
-   * the manager (noticeReadySteps tells it once). Sandbox handoff refusals get bounded retries first.
+   * the manager (noticeReadySteps tells it once). A pending Workspace gets bounded retries first.
    */
   private async startReadyAgents(): Promise<void> {
     if (this.options.autoStartAgents === false) return;
@@ -3902,7 +3880,7 @@ export class Runtime {
         if (run.steps[stepId]?.status !== "ready" || !engine.autoStarts(run, stepId)) continue;
         const key = `${run.id}/${stepId}`;
         if (this.autoStartFailed.has(key) || this.startingSteps.has(key) ||
-            (this.sandboxHandoffRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
+            (this.workspaceRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
         try {
           await this.startStep(run.managerAgentId, run.id, stepId, "");
         } catch (error) {
@@ -3915,7 +3893,7 @@ export class Runtime {
           const current = this.store.get(run.id);
           if (!current || !isActive(current) || isPaused(current) ||
               current.steps[stepId]?.status !== "ready" || this.startingSteps.has(key)) continue;
-          if (await this.deferSandboxHandoff(run.id, stepId, error)) continue;
+          if (await this.deferWorkspaceStart(run.id, stepId, error)) continue;
           this.autoStartFailed.set(key, errorText(error));
           console.error(`[playbooks] could not start "${stepId}" of ${run.id} by itself:`, errorText(error));
         }
@@ -3947,7 +3925,7 @@ export class Runtime {
         const step = engine.stepDef(listed, id);
         if (step.kind === "gate") return `Gate step "${id}" is ready: open it with request_gate.`;
         const failed = this.autoStartFailed.get(`${listed.id}/${id}`);
-        return failed ? `The plugin could not start "${id}" by itself (${failed}): start it with start_step.` : `Step "${id}" is ready and waits for your brief (manage.auto_start: false): start it with start_step.`;
+        return failed ? `The plugin could not start "${id}" by itself (${failed}). Inspect the Workspace and confirm that no agent started before using start_step.` : `Step "${id}" is ready and waits for your brief (manage.auto_start: false): start it with start_step.`;
       });
       await this.enqueue(listed.id, lines);
       await this.deliver(listed.id);
@@ -4001,7 +3979,7 @@ export class Runtime {
           });
         } else if (step.kind === "agent") {
           const key = `${runId}/${stepId}`;
-          if (this.startingSteps.has(key) || (this.sandboxHandoffRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
+          if (this.startingSteps.has(key) || (this.workspaceRetries.get(key)?.nextAt ?? 0) > Date.now()) continue;
           try {
             await this.startStep("", runId, stepId, "");
           } catch (error) {
@@ -4012,7 +3990,7 @@ export class Runtime {
             const current = this.store.get(runId);
             if (!current || !isActive(current) || isPaused(current)) break;
             if (current.steps[stepId]?.status === "ready" &&
-                await this.deferSandboxHandoff(runId, stepId, error)) continue;
+                await this.deferWorkspaceStart(runId, stepId, error)) continue;
             await this.stopRunByPlugin(runId, `step "${stepId}" could not start: ${errorText(error)}`);
           }
         }
@@ -5445,7 +5423,7 @@ export class Runtime {
       // After refresh_scripts, the run's own copy of origin/<branch>'s scripts comes first.
       const refreshed = run.scripts ? path.join(run.scripts.dir, step.script!) : null;
       const inWorktree = run.worktree ? path.join(run.worktree.path, step.script!) : null;
-      // `where: workspace`: only the run's worktree or workspace (the daemon's copies are not in the sandbox).
+      // `where: workspace`: only the run's worktree or workspace (the daemon's copies may be inaccessible).
       const resolved = step.where === "workspace"
         ? workspaceScriptFile(step.script!, { worktree: run.worktree?.path ?? null, workspace: run.workspaceDir }, existsSync)
         : { file: path.isAbsolute(step.script!) ? step.script!
@@ -6003,30 +5981,15 @@ export class Runtime {
     this.startingSteps.add(startKey);
     try {
       if (isActive(run)) {
-        const workspace = await this.lookupWorkspace(run.workspaceId);
-        const execution = workspace?.metadata?.["kubernetes-sandbox.execution"];
-        if (execution !== undefined && execution !== "local") {
-          if (!workspaceRoute.safeParse(execution).success) {
-            throw new UserError("Invalid Workspace execution. Select a Pool in KubePools or check connectionId, pool and privileged.");
+        const assertCurrent = () => {
+          const current = this.store.get(runId);
+          if (!current || !isActive(current) || isPaused(current) || current.workspaceId !== run.workspaceId ||
+              current.managerAgentId !== managerId || current.steps[stepId]?.status !== "ready") {
+            throw new UserError("the step is no longer waiting to start");
           }
-          const assertCurrent = () => {
-            const current = this.store.get(runId);
-            if (!current || !isActive(current) || isPaused(current) || current.steps[stepId]?.status !== "ready") {
-              throw new UserError("the step is no longer waiting to start");
-            }
-          };
-          try {
-            // Terminal probes use the same Workspace route without starting a provider.
-            await this.awaitVerifiedWorkspace(run.workspaceId, undefined, assertCurrent, 5_000);
-          } catch (error) {
-            if (error instanceof WorkspaceReadinessTimeout) {
-              assertCurrent();
-              throw new SandboxHandoffPending("The Workspace is still preparing.", { cause: error });
-            }
-            throw error;
-          }
-          assertCurrent();
-        }
+        };
+        await this.awaitVerifiedWorkspace(run.workspaceId, undefined, assertCurrent, this.options.stepReadinessMs ?? 5_000);
+        assertCurrent();
       }
       const chosen = model ?? run.steps[stepId]?.nextModel ?? this.routedStepModel(run, step);
       const start: PaceStart = { stepId, pinned: chosen !== undefined };
@@ -6078,11 +6041,6 @@ export class Runtime {
           ...this.workerParent(run),
           title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
           labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attemptNo) },
-        }).catch((error: unknown) => {
-          if (AGENT_HANDOFF_REFUSALS.some(refusal => errorText(error).includes(refusal))) {
-            throw new SandboxHandoffPending("The Workspace is reconnecting. Try again shortly.", { cause: error });
-          }
-          throw error;
         });
     };
     const resumeRef = reentry ? this.api().agents.ref(previous.agentId) : null;
@@ -6111,7 +6069,7 @@ export class Runtime {
     const reused = resumeRef !== null && fallbackReason === null;
     // Configuration, the workspace probe or a checkout snapshot can outlive an after-task.
     const live = this.store.get(run.id);
-    if (!live || !isStepLive(live, stepId) || live.steps[stepId]?.status !== "ready") {
+    if (!live || !isStepLive(live, stepId) || isPaused(live) || live.steps[stepId]?.status !== "ready") {
       throw new UserError(`step "${stepId}" is no longer waiting to start`);
     }
     let agent = reused ? resumeRef : await createAgent();
@@ -6155,7 +6113,7 @@ export class Runtime {
       this.reservedQuota.delete(`pace-start:${run.id}/${stepId}`);
       this.refreshAdmittedNeeds();
     }
-    this.clearSandboxHandoffRetry(`${run.id}/${stepId}`);
+    this.clearWorkspaceRetry(`${run.id}/${stepId}`);
     const baseline = this.stepPromptBaselines.get(run.id)?.get(stepId);
     const material = started.material;
     const preamble = worktreePreamble(run);
@@ -10517,58 +10475,113 @@ export class Runtime {
     }
   }
 
-  /** Terminal creation uses the workspace launch hooks without starting a manager or sending a kickoff. */
+  /** Registration and native setup alone do not prove that commands can execute. */
   private async awaitVerifiedWorkspace(workspaceId: string, sha?: string, assertCurrent = () => {}, timeoutMs = 10 * 60_000): Promise<void> {
     const signal = this.launchShutdown.signal;
     const deadline = Date.now() + timeoutMs;
     const workspace = this.api().workspaces.ref(workspaceId);
-    while (Date.now() < deadline) {
+    const check = () => {
       signal.throwIfAborted();
-      const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
       assertCurrent();
-      const terminal = await workspace.terminals.create({
+    };
+    const pause = async () => {
+      const remaining = deadline - Date.now();
+      if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
+    };
+    // These SDK calls have no AbortSignal. Stop waiting on cancellation or deadline,
+    // but still close a terminal whose creation is acknowledged late.
+    const bounded = async <T>(start: () => Promise<T>, late?: (value: T) => Promise<void>): Promise<T> => {
+      check();
+      if (Date.now() >= deadline) throw new WorkspacePending("Workspace readiness is still pending.");
+      const call = start();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const interrupted = new Promise<never>((_, reject) => {
+        const inspect = () => {
+          try {
+            check();
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new WorkspaceReadinessTimeout("Workspace readiness request timed out.");
+            timer = setTimeout(inspect, Math.min(250, remaining));
+          } catch (error) {
+            if (late) void call.then(late, () => {});
+            reject(error);
+          }
+        };
+        timer = setTimeout(inspect, Math.min(250, Math.max(0, deadline - Date.now())));
+      });
+      try {
+        return await Promise.race([call, interrupted]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const setup = async () => {
+      check();
+      const info = await bounded(() => this.workspaces.get(workspaceId, { fresh: true }));
+      check();
+      if (!info || info.archivingAt) throw new UserError("Workspace is unavailable.");
+      if (info.setupStatus === "failed") throw new UserError("Workspace setup failed.");
+      if (info.setupStatus === "blocked") throw new UserError("Workspace setup is blocked.");
+      return info.setupStatus;
+    };
+    while (Date.now() < deadline) {
+      if (await setup() === "running") {
+        await pause();
+        continue;
+      }
+      if (Date.now() >= deadline) break;
+      if (!workspace.terminals?.create) {
+        if (sha) throw new UserError("Verifying the Workspace checkout requires a terminal.");
+        return;
+      }
+      const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
+      const terminal = await bounded(() => workspace.terminals.create({
         name: "Playbooks startup check",
         command: "sh",
         args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
-      }).catch((error: unknown) => {
-        const message = errorText(error);
-        if (TERMINAL_PENDING.some(refusal => message.includes(refusal))) return null;
-        throw error;
-      });
-      if (!terminal) {
-        const remaining = deadline - Date.now();
-        if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
-        continue;
-      }
+      }), late => late.kill().catch(error => console.warn("[playbooks] could not close late startup terminal:", errorText(error))));
+      let ready = false;
+      let probeFailed = false;
       try {
-        // A launcher can exit while the workspace is still preparing. Give each probe a limited
-        // window, then start a fresh terminal in the same workspace so it can observe current readiness.
         const probeDeadline = Math.min(deadline, Date.now() + 60_000);
         while (Date.now() < probeDeadline) {
-          signal.throwIfAborted();
-          assertCurrent();
-          const capture = await terminal.capture({ stripAnsi: true }).catch((error: unknown) => {
-            const message = errorText(error);
-            if (/terminal (?:not found|does not exist)/i.test(message)) return null;
-            if (/timed out/i.test(message)) return undefined;
-            throw error;
-          });
-          signal.throwIfAborted();
-          if (capture === null) break;
-          if (capture?.lines.some((line) => line.trim() === `${marker}-mismatch`)) {
+          check();
+          const capture = await bounded(() => terminal.capture({ stripAnsi: true }));
+          check();
+          if (capture.lines.some(line => line.trim() === `${marker}-mismatch`)) {
             throw new UserError("the workspace checkout differs from the verified origin commit");
           }
-          if (capture?.lines.some((line) => line.trim() === marker) && Date.now() <= deadline) return;
-          const remaining = probeDeadline - Date.now();
-          if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
+          if (capture.lines.some(line => line.trim() === marker)) {
+            ready = true;
+            break;
+          }
+          await pause();
         }
+      } catch (error) {
+        probeFailed = true;
+        throw error;
       } finally {
-        await terminal.kill().catch((error: unknown) => console.warn("[playbooks] could not close startup terminal:", errorText(error)));
+        // Cleanup has a separate grace period, including after cancellation or expiry.
+        // Never start a second probe while the first may still be open.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([terminal.kill(), new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new WorkspaceReadinessTimeout("Workspace probe cleanup timed out.")), 5_000);
+          })]);
+        } catch (error) {
+          if (!probeFailed) throw error;
+          console.warn("[playbooks] could not close failed startup terminal:", errorText(error));
+        } finally {
+          clearTimeout(timer);
+        }
       }
-      const remaining = deadline - Date.now();
-      if (remaining > 0) await sleep(Math.min(750, remaining), undefined, { signal });
+      check();
+      if (Date.now() >= deadline) break;
+      if (ready && await setup() !== "running" && Date.now() < deadline) return;
+      await pause();
     }
-    throw new WorkspaceReadinessTimeout(`the workspace terminal did not confirm readiness within ${timeoutMs / 60_000} minutes`);
+    check();
+    throw new WorkspacePending(`Workspace readiness was not confirmed within ${timeoutMs / 1000} seconds.`);
   }
 
   private async finishVerifiedLaunch(workspaceId: string, reservation: Reservation, beforeDispatch?: () => Promise<void>) {
@@ -10715,7 +10728,7 @@ export class Runtime {
     };
     const workspace = this.api().workspaces.ref(created.id);
     const setStartup = async (state: string | null) => {
-      await workspace.setMetadata({ "playbooks.manager-startup": state }).catch((error: unknown) =>
+      await workspace.setMetadata?.({ "playbooks.manager-startup": state }).catch((error: unknown) =>
         console.warn("[playbooks] could not update manager startup status:", errorText(error)));
     };
     if (child?.attemptId) {
@@ -10776,22 +10789,19 @@ export class Runtime {
     if (reportWorkspace) {
       await setStartup("preparing");
       reportWorkspace({ status: "preparing", workspaceId: created.id, runId });
-      try {
-        await this.awaitVerifiedWorkspace(created.id);
-      } catch (error) {
-        this.launchShutdown.signal.throwIfAborted();
-        await setStartup(workspaceReadinessFailure(error));
-        console.warn(`[playbooks] workspace readiness failed for ${runId} in ${created.id}:`, errorText(error));
-        throw new UserError(`Launch ${runId} kept workspace ${created.id}. Workspace readiness check failed: ${errorText(error)}`);
-      }
-      await setStartup("starting");
-      this.launchShutdown.signal.throwIfAborted();
     }
     try {
-      if (callerId) {
-        if (!reportWorkspace) await this.awaitVerifiedWorkspace(created.id);
-        return await startForCaller(callerId);
-      }
+      await this.awaitVerifiedWorkspace(created.id);
+    } catch (error) {
+      this.launchShutdown.signal.throwIfAborted();
+      if (reportWorkspace || durableKickoff) await setStartup(workspaceReadinessFailure(error));
+      console.warn(`[playbooks] workspace readiness failed for ${runId} in ${created.id}:`, errorText(error));
+      throw new UserError(`Launch ${runId} kept workspace ${created.id}. Workspace readiness check failed: ${errorText(error)}`);
+    }
+    if (reportWorkspace) await setStartup("starting");
+    this.launchShutdown.signal.throwIfAborted();
+    try {
+      if (callerId) return await startForCaller(callerId);
       const config = this.managerConfig(playbook, await this.managerSkips(playbook));
       if (durableKickoff) await this.reserveKickoff(fingerprint, { runId, workspaceId: created.id, branch, priority, quotaExempt });
       const manager = await created.agents.create({
