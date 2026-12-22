@@ -419,7 +419,11 @@ role: { name: implementer, agent: { tier: worker, mode: bypassPermissions } }</c
 <h3 id="manager-questions">Manager questions</h3>
 <p>A question the Playbook Manager asks the human in its own conversation (AskUserQuestion) is mirrored as a <code>manager_question</code> gate on step <code>manager</code>: it shows under <strong>Needs you</strong> with the run, the question and its options as buttons (plus <em>Something else</em>, a typed answer; a question without options takes a typed answer), and in <code>list_gates</code> (choices <code>option-1</code>, <code>option-2</code>, …, <code>other</code>, or <code>answered</code>). Answering in the panel or with <code>resume_gate</code> delivers the answer to the manager's pending question; answering in the manager's conversation closes the gate; the first answer wins. A request with several questions or a multi-select is listed but answered in the manager's conversation. A tool request under <code>escalate</code> stays a <code>permission</code> gate and is not duplicated. No setting.</p>
 <p class="file">Example: defaults/main.yaml or a playbook</p>
-<pre><code>permissions: { on_request: escalate }</code></pre>
+<p>Optional <code>allow</code> rules require explicit <code>on_request: escalate</code> in the same block. A playbook block replaces inherited exceptions. Only Copilot ACP <code>execute</code> supports exact, case-sensitive simple commands. Use ASCII letters, digits, underscores, dots, slashes, hyphens and single spaces. A verified full command and one-time approval option are required. Other tool requests open gates.</p>
+<pre><code>permissions:
+  on_request: escalate
+  allow:
+    - { provider: copilot, tool: execute, command: git status }</code></pre>
 
 <h2 id="start-prerequisites">Start prerequisites</h2>
 <p>Use <code>start.after</code> to defer a standalone run until all prerequisites are ready.

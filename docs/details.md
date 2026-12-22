@@ -677,6 +677,21 @@ behalf; `escalate` opens a `permission` gate (allow / deny) like any human gate,
 run history. See `docs/adrs/2026-11-17-permission-requests-policy.md`. The manager and step prompts also ask for simple
 separate commands and the file tools, so requests are rarer.
 
+To allow one exact Copilot ACP command and gate other tool requests, put this block in a playbook or `defaults/main.yaml`.
+
+```yaml
+permissions:
+  on_request: escalate
+  allow:
+    - { provider: copilot, tool: execute, command: git status }
+```
+
+`allow` requires explicit `on_request: escalate` in the same block. A playbook permissions block replaces inherited exceptions.
+Only `copilot` / `execute` is supported. Use letters and digits (ASCII), underscores, dots, slashes, hyphens and single spaces.
+The original full command must match exactly, including case, and agree with the shell detail. A missing or ambiguous
+one-time action, changed payload, other provider or different command opens a gate. History records the matching rule number.
+This covers requests reaching Playbooks. It cannot restrict provider bypass modes, working directories or script contents.
+
 A question the Playbook Manager asks the human in its own conversation (AskUserQuestion) is no run gate, so it would be
 invisible in the panel. The plugin mirrors it as a `manager_question` gate: it is listed under "Needs you" with the run, the
 question and its options as buttons (plus "Something else" for a typed answer; a question without options takes a typed

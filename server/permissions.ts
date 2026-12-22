@@ -1,4 +1,5 @@
-import type { PermissionPolicy } from "../shared/types";
+import { z } from "zod";
+import type { PermissionPolicy, PermissionRule } from "../shared/types";
 import { GATE_SUMMARY_MAX } from "../shared/gates";
 
 /** The part of an agent's permission request the plugin reads. */
@@ -8,6 +9,9 @@ export interface PermissionRequestLike {
   kind: string;
   title?: string | undefined;
   description?: string | undefined;
+  provider?: string | undefined;
+  actions?: unknown;
+  metadata?: unknown;
   input?: unknown;
   detail?: unknown;
 }
@@ -79,4 +83,56 @@ export function describeQuestion(request: PermissionRequestLike, who: string): {
     answerable ? "" : "Several questions, or several answers allowed: answer in the manager's conversation (the manager button on the run).",
   ].filter(Boolean).join("\n\n");
   return { tool: request.name, summary, details, question: { text: first.text, options: first.options, answerable } };
+}
+
+// Copilot CLI 1.0.20 ACP shell permission and Paseo 0.18 ACP mapPermissionRequest.
+// Shell detail alone can be synthesized from a title. Require the original request too.
+const option = z.object({
+  optionId: z.enum(["allow_once", "allow_always", "reject_once", "reject_always"]),
+  kind: z.enum(["allow_once", "allow_always", "reject_once", "reject_always"]),
+  name: z.string(),
+}).strict().refine((o) => o.optionId === o.kind);
+const options = z.array(option);
+const copilotShell = z.object({
+  provider: z.literal("copilot"),
+  name: z.literal("execute"),
+  kind: z.literal("tool"),
+  input: z.undefined().optional(),
+  detail: z.object({ type: z.literal("shell"), command: z.string(), cwd: z.string().optional(), output: z.string().optional(), exitCode: z.number().optional() }).strict(),
+  actions: z.array(z.object({ id: z.string(), behavior: z.enum(["allow", "deny"]), label: z.string() }).strict()),
+  metadata: z.object({
+    toolCallId: z.string().min(1),
+    options,
+    rawRequest: z.object({
+      sessionId: z.string().min(1),
+      options,
+      toolCall: z.object({
+        toolCallId: z.string(),
+        kind: z.literal("execute"),
+        title: z.string(),
+        status: z.literal("pending"),
+        rawInput: z.object({ command: z.string(), commands: z.array(z.string().min(1)).length(1) }).strict(),
+      }).strict(),
+    }).strict(),
+  }).strict(),
+});
+
+export function oneTimeRule(request: PermissionRequestLike, rules?: PermissionRule[]): number | undefined {
+  if (!rules?.length) return;
+  const parsed = copilotShell.safeParse(request);
+  if (!parsed.success) return;
+  const { metadata, actions, detail, name, provider } = parsed.data;
+  const { toolCall, options: raw } = metadata.rawRequest;
+  const { command, commands } = toolCall.rawInput;
+  if (metadata.toolCallId !== toolCall.toolCallId || command !== detail.command) return;
+  if (command !== commands[0] && !command.startsWith(commands[0] + " ")) return;
+  if (raw.length !== actions.length || raw.length !== metadata.options.length ||
+      new Set(raw.map((o) => o.kind)).size !== raw.length || !raw.some((o) => o.kind === "allow_once")) return;
+  for (const [i, o] of raw.entries()) {
+    const action = actions[i]!;
+    if (metadata.options[i]!.kind !== o.kind || action.id !== o.optionId ||
+        action.behavior !== (o.kind.startsWith("allow_") ? "allow" : "deny")) return;
+  }
+  const index = rules.findIndex((rule) => rule.provider === provider && rule.tool === name && rule.command === command);
+  return index < 0 ? undefined : index + 1;
 }

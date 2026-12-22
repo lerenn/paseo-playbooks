@@ -23,6 +23,16 @@ export const VarDefSchema = z.object({
 });
 export type VarDef = z.infer<typeof VarDefSchema>;
 
+export const PermissionRuleSchema = z.object({
+  /** Provider with verified ACP request and response semantics. */
+  provider: z.literal("copilot"),
+  /** Only shell execution has a verified full command. */
+  tool: z.literal("execute"),
+  /** Literal simple command with single spaces between words. */
+  command: z.string().regex(/^[A-Za-z0-9_./-]+(?: [A-Za-z0-9_./-]+)*$/, "Expected a simple literal command"),
+}).strict();
+export type PermissionRule = z.infer<typeof PermissionRuleSchema>;
+
 /** `authorize`: the plugin allows a run agent's permission request for the human; `escalate`: it becomes a gate; `deny`: refused. */
 export const PermissionPolicySchema = z.enum(["authorize", "escalate", "deny"]);
 export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>;
@@ -649,7 +659,7 @@ export const PlaybookSchema = z.object({
   /** The percentage of a usage window at which a target is skipped (`providers.usage.threshold`). */
   usageThreshold: z.number().default(100),
   /** What the plugin does with a tool permission request of an agent of the run (`permissions.on_request`). */
-  permissions: z.object({ onRequest: PermissionPolicySchema }).default({ onRequest: "authorize" }),
+  permissions: z.object({ onRequest: PermissionPolicySchema, allow: z.array(PermissionRuleSchema).optional() }).default({ onRequest: "authorize" }),
   /** Whether the plugin archives the workspace it created for a run once the run ends; `title` is the template of its title (`workspace.title`), null for the default. */
   workspace: z
     .object({ archive: z.enum(["never", "on_end"]), keepFailed: z.boolean(), archiveWithRun: z.boolean().default(false), archiveAfterMs: z.number().nullable().default(null), title: z.string().nullable().default(null), base: z.string().optional(), metadata: z.record(z.string(), z.json()).default({}) })

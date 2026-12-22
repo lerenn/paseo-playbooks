@@ -17,7 +17,7 @@ afterEach(async () => {
 });
 
 type Request = { id: string; name: string; kind: string; title?: string; input?: unknown };
-type Answer = { agentId: string; requestId: string; behavior: string; message?: string };
+type Answer = { agentId: string; requestId: string; behavior: string; selectedActionId?: string; message?: string };
 
 /** Just enough of the daemon API: agents with pending permissions, and the answers given to them. */
 function fakePaseo(dir: string) {
@@ -32,8 +32,8 @@ function fakePaseo(dir: string) {
     reload: async () => undefined,
     timeline: { refetch: async () => ({ entries: [], hasOlder: false, startCursor: null }) },
     archive: async () => void archived.push(agentId),
-    respondToPermission: async (input: { requestId: string; response: { behavior: string; message?: string } }) => {
-      answers.push({ agentId, requestId: input.requestId, behavior: input.response.behavior, ...(input.response.message ? { message: input.response.message } : {}) });
+    respondToPermission: async (input: { requestId: string; response: { behavior: string; message?: string; selectedActionId?: string } }) => {
+      answers.push({ agentId, requestId: input.requestId, ...input.response });
       pending.set(agentId, (pending.get(agentId) ?? []).filter((request) => request.id !== input.requestId));
     },
   });
@@ -283,5 +283,65 @@ describe("prompts", () => {
   it("reach the step agents", async () => {
     const { run } = await started();
     expect(stepSystemPrompt(run.playbook, run.playbook.steps[0]!, run.playbook.roles.implementer!)).toContain(COMMAND_RULE);
+  });
+});
+
+const allowStatus = "permissions: { on_request: escalate, allow: [{ provider: copilot, tool: execute, command: git status }] }";
+
+// Synthetic shell input through @github/copilot 1.0.20 t1t/q9s and Paseo server
+// 0.18.0 mapPermissionRequest. No account, agent session or private traffic.
+function copilot() {
+  const options = [
+    { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+    { optionId: "allow_always", kind: "allow_always", name: "Always allow" },
+    { optionId: "reject_once", kind: "reject_once", name: "Deny" },
+  ];
+  const title = "Execute shell command";
+  const toolCall = {
+    toolCallId: "shell-permission", title, kind: "execute", status: "pending",
+    rawInput: { command: "git status", commands: ["git"] },
+  };
+  return {
+    id: "req", provider: "copilot", name: "execute", kind: "tool", title,
+    detail: { type: "shell", command: "git status" },
+    actions: options.map(({ optionId, name }) => ({ id: optionId, label: name, behavior: optionId.startsWith("allow") ? "allow" : "deny" })),
+    metadata: { toolCallId: toolCall.toolCallId, rawRequest: { sessionId: "session", toolCall, options: structuredClone(options) }, options },
+  };
+}
+
+describe("one-time permission exceptions", () => {
+  it.each(["live", "recovery"])("selects only allow_once via %s", async (mode) => {
+    const { runtime, agentId, pending, answers, store, run } = await started("", allowStatus);
+    const request = copilot();
+    pending.set(agentId, [request]);
+    const live = () => runtime.onPermissionRequested({ id: agentId, parentAgentId: null }, request);
+    if (mode === "live") await Promise.all([live(), live()]);
+    else await (runtime as unknown as { sweepPermissions(scan: boolean): Promise<void> }).sweepPermissions(true);
+    await live();
+    expect(answers).toEqual([{ agentId, requestId: "req", behavior: "allow", selectedActionId: "allow_once" }]);
+    expect(JSON.stringify(history(store.get(run.id)!))).toContain("permissions.allow rule 1");
+    expect(store.get(run.id)!.gates).toHaveLength(0);
+  });
+
+  it("gates mismatches, missing provenance, compound commands and ambiguous options", async () => {
+    const { runtime, agentId, pending, answers, store, run } = await started(allowStatus);
+    const changes: ((r: ReturnType<typeof copilot>) => void)[] = [
+      r => { r.provider = "claude"; }, r => { r.name = "Bash"; },
+      r => { r.detail.command = "git diff"; },
+      r => { r.title = "git status"; Reflect.deleteProperty(r.metadata, "rawRequest"); },
+      r => { r.metadata.rawRequest.toolCall.rawInput.commands.push("other"); },
+      r => { Object.assign(r.metadata.rawRequest.toolCall.rawInput, { args: ["extra"] }); },
+      r => { r.actions[0]!.id = "allow_always"; },
+      r => { r.metadata.options[0]!.kind = "allow_always"; },
+      r => { r.actions.shift(); r.metadata.options.shift(); r.metadata.rawRequest.options.shift(); },
+      r => { r.actions.push(r.actions[0]!); r.metadata.options.push(r.metadata.options[0]!); r.metadata.rawRequest.options.push(r.metadata.options[0]!); },
+      ...["git status -s", "git status ", "git status\n", "git status && echo extra"].map(command =>
+        (r: ReturnType<typeof copilot>) => { r.detail.command = r.metadata.rawRequest.toolCall.rawInput.command = command; }),
+    ];
+    const requests = changes.map((change, i) => { const r = copilot(); change(r); r.id += i; return r; });
+    pending.set(agentId, requests);
+    for (const r of requests) await runtime.onPermissionRequested({ id: agentId, parentAgentId: null }, r);
+    expect(answers).toEqual([]);
+    expect(store.get(run.id)!.gates).toHaveLength(requests.length);
   });
 });

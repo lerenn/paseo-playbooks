@@ -1144,3 +1144,30 @@ describe("fanout admission", () => {
     if (valid) expect(batch.playbook!.steps[0]?.fanout?.admission).toEqual({ limitInput: "slots", keysInput: "keys", manual: false });
   });
 });
+
+describe("permissions.allow", () => {
+  const rule = "{ provider: copilot, tool: execute, command: git status }";
+  const defaults = `permissions: { on_request: escalate, allow: [${rule}] }`;
+  async function load(block: string, step = "") {
+    const dir = await workspace({
+      "defaults/main.yaml": defaults,
+      "main.yaml": `title: Main\n${block}\nsteps:\n  - id: work\n    role: { name: implementer }\n    ${step}\n`,
+    });
+    return (await loadPlaybooks(dir)).entries[0]!;
+  }
+  it("inherits only when absent and replaces exceptions as a unit", async () => {
+    expect((await load("")).playbook!.permissions.allow).toHaveLength(1);
+    expect((await load(defaults.replace("git status", "git diff"))).playbook!.permissions.allow?.map(r => r.command)).toEqual(["git diff"]);
+    for (const policy of ["escalate", "deny", "authorize"]) {
+      expect((await load(`permissions: { on_request: ${policy} }`)).playbook!.permissions.allow).toBeUndefined();
+    }
+  });
+  it("rejects implicit escalation, incompatible policies, unsafe commands, typos and step placement", async () => {
+    for (const block of [defaults.replace("on_request: escalate, ", ""), defaults.replace("escalate", "deny"),
+      defaults.replace("escalate", "authorize"), defaults.replace("copilot", "claude"), defaults.replace("tool:", "tools:"),
+      defaults.replace("git status", "git *"), defaults.replace("git status", "git status && echo hi")]) {
+      expect((await load(block)).errors.join()).toMatch(/permissions/);
+    }
+    expect((await load("", defaults)).errors.join()).toMatch(/permissions/);
+  });
+});

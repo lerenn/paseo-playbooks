@@ -81,7 +81,7 @@ import { withCodexQuestionGuidance, gateChatPrompt, managerLostNotice, gateDecid
 import { fullPromptMaterial, stepPromptDelta, type StepPromptMaterial } from "./step-prompt-delta";
 import { askHumanText, choicesOfGate, describeCondition, isDeferred, isTracked, managerQuestionAnswer, needsReview, waitsForHuman } from "../shared/gates";
 import { PERMISSION_POLICY_BY } from "./engine";
-import { DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
+import { oneTimeRule, DENY_MESSAGE, describePermission, describeQuestion, policyText, type PermissionRequestLike } from "./permissions";
 import { renderTemplate, templateRefs } from "../shared/vars";
 import { Backoff, describeRemovalError } from "./backoff";
 import { StaleSessions } from "./stale-sessions";
@@ -1367,12 +1367,19 @@ export class Runtime {
     const key = `${agent.id}/${request.id}`;
     if (this.permissionsHandled.has(key)) return;
     const owner = await this.permissionOwner(agent);
-    if (!owner) return;
+    if (!owner || this.permissionsHandled.has(key)) return;
     this.permissionsHandled.add(key);
     const policy = owner.run.playbook.permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY;
     const text = describePermission(request, `${owner.who} ${agent.id.slice(0, 8)}`);
     const handle = this.api().agents.ref(agent.id);
     try {
+      const rule = policy === "escalate" ? oneTimeRule(request, owner.run.playbook.permissions?.allow) : undefined;
+      if (rule !== undefined) {
+        await handle.respondToPermission({ requestId: request.id, response: { behavior: "allow", selectedActionId: "allow_once" } });
+        await this.store.mutate(owner.run.id, (run) => engine.noteEvent(run, "permission_authorized", owner.stepId,
+          `${text.summary}: allowed once by permissions.allow rule ${rule}`, nowIso()));
+        return;
+      }
       if (policy === "escalate") {
         const opened = await this.store.mutate(owner.run.id, (run) => {
           const gate = engine.openPermissionGate(run, { stepId: owner.stepId, agentId: agent.id, requestId: request.id, ...text }, nowIso());
