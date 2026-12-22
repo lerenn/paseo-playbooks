@@ -1144,3 +1144,33 @@ describe("fanout admission", () => {
     if (valid) expect(batch.playbook!.steps[0]?.fanout?.admission).toEqual({ limitInput: "slots", keysInput: "keys", manual: false });
   });
 });
+
+describe("fanout.workspace", () => {
+  it("only lets ordered, compatible runs borrow the parent checkout", async () => {
+    const parent = `manager: { mode: none }
+steps:
+  - id: batch
+    inputs: { jobs: '["one"]' }
+    fanout:
+      workspace: { mode: parent }
+      playbook: child
+      items: "{{ inputs.jobs }}"
+`;
+    const child = "manager: { mode: none }\nsteps: [{ id: read, role: { name: implementer } }]";
+    const dir = await workspace({
+      "child.yaml": child,
+      "good.yaml": parent,
+      "managed.yaml": child.replace("mode: none", "mode: dedicated"),
+      "incompatible.yaml": parent.replace("playbook: child", "playbook: managed"),
+      "parallel.yaml": parent + "  - { id: other, role: { name: implementer } }",
+      "detached.yaml": parent + "      cancel_children: false",
+      "background.yaml": parent + "      background: true",
+      "misplaced.yaml": parent.replace("      workspace:", "    workspace:"),
+      "unknown.yaml": parent.replace("mode: parent", "mode: other"),
+    });
+    const { entries } = await loadPlaybooks(dir);
+    expect(entries.find(e => e.id === "good")?.playbook?.steps[0]?.fanout?.workspace).toEqual({ mode: "parent" });
+    for (const id of ["incompatible", "parallel", "detached", "background", "misplaced", "unknown"])
+      expect(entries.find(e => e.id === id)?.errors.join(), id).toContain("workspace");
+  });
+});

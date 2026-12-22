@@ -291,6 +291,11 @@ const RawFanoutStepSchema = z
     inputs: z.record(z.string(), RawScalarSchema.transform(String)).optional(),
     /** A stable key per item (`{{ item.id }}`): a child run is never started twice for one key. Default: the item itself, for a list of scalars. */
     key: z.string().min(1).optional(),
+    /** Use the parent's checkout for serial child and refill runs. Default: a new workspace per run. */
+    workspace: z.object({
+      /** Only one child or refill may borrow the parent workspace at a time. */
+      mode: z.literal("parent"),
+    }).strict().optional(),
     /** Title of each child's workspace, templated like `inputs`. */
     workspace_name: z.string().min(1).optional(),
     /** At most this many child runs active at once. Default 1. */
@@ -2148,6 +2153,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   const steps: Step[] = [];
   const blocks = new Map<string, Playbook>();
   const handoffs = new Map<string, Playbook>();
+  const onRequest = pb.permissions?.on_request ?? defaults.permissions?.on_request ?? DEFAULT_PERMISSION_POLICY;
   const defaultTimeout = defaults.timeout ? parseDuration(defaults.timeout) ?? undefined : undefined;
   const defaultSilence = defaults.role?.silence ? parseSilence(defaults.role.silence) ?? undefined : undefined;
   for (const { raw: rawStep, task } of rawAll) {
@@ -2342,6 +2348,8 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         if (rawStep[field] !== undefined) err(`${where}: \`${field}\` does not apply to a fan-out step (its outcomes and outputs are fixed: see the format reference)`);
       }
       const fan = rawStep.fanout;
+      if (fan.workspace && (fan.workspace_name !== undefined || fan.background || !fan.cancel_children))
+        err(`${where}: fanout.workspace requires cancellation with the parent and cannot use workspace_name or background`);
       const targetId = fan.playbook;
       let target: Playbook | null = null;
       if (targetId === id || stack.includes(targetId)) {
@@ -2359,6 +2367,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       }
       const mapped = fan.inputs ?? {};
       if (target) {
+        if (fan.workspace && !canBorrowWorkspace(target, onRequest)) err(`${where}: fanout.workspace incompatible with child "${targetId}"`);
         for (const name of Object.keys(mapped)) {
           if (!target.inputs[name]) err(`${where}: fanout.inputs.${name}: playbook "${targetId}" has no input "${name}" (it has: ${Object.keys(target.inputs).join(", ") || "none"})`);
         }
@@ -2387,6 +2396,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         }
         const passInputs = refill.inputs ?? {};
         if (passTarget) {
+          if (fan.workspace && !canBorrowWorkspace(passTarget, onRequest)) err(`${where}: fanout.workspace incompatible with refill "${poolId}"`);
           for (const name of Object.keys(passInputs)) {
             if (!passTarget.inputs[name]) err(`${where}: fanout.pool.refill.inputs.${name}: playbook "${poolId}" has no input "${name}" (it has: ${Object.keys(passTarget.inputs).join(", ") || "none"})`);
           }
@@ -2447,6 +2457,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
           inputs: mapped,
           ...(fan.key !== undefined ? { key: fan.key } : {}),
           ...(fan.workspace_name !== undefined ? { workspaceName: fan.workspace_name } : {}),
+          ...(fan.workspace ? { workspace: fan.workspace } : {}),
           maxActive: fan.max_active,
           ...(fan.admission ? { admission: { limitInput: fan.admission.limit_input, manual: fan.admission.manual, ...(fan.admission.keys_input ? { keysInput: fan.admission.keys_input } : {}) } } : {}),
           cancelChildren: fan.cancel_children,
@@ -2763,6 +2774,10 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     // Concurrency rule: two steps that may run together must not both edit files. Main steps
     // and after-tasks never run together; after-tasks may run with each other.
     const ancestors = new Map(finalSteps.map((step) => [step.id, ancestorsOf(finalSteps, step.id)]));
+    for (const step of finalSteps.filter(s => s.fanout?.workspace)) {
+      if (finalSteps.some(s => s !== step && !ancestors.get(step.id)!.has(s.id) && !ancestors.get(s.id)!.has(step.id)))
+        err(`step "${step.id}": fanout.workspace requires ordering all other steps with needs`);
+    }
     const agents = finalSteps.filter((step) => step.kind === "agent" && step.role && roles[step.role]);
     for (let i = 0; i < agents.length; i++) {
       for (let j = i + 1; j < agents.length; j++) {
@@ -2917,6 +2932,8 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (pb.manager?.mode !== undefined) err("`manager: { mode: none }` does not apply to a singleton: a pipeline's batches each have a manager");
     managerMode = "always_on";
   }
+  if (finalSteps.some(s => s.fanout?.workspace) && (managerMode !== "none" || isolation.mode !== "none" || singleton))
+    err("fanout.workspace requires a managerless parent without worktree isolation");
   const ownRules = parseAgentRules(pb.agent_rules);
   for (const message of ownRules.errors) err(message);
   if (errors.length > 0) return fail(errors);
@@ -2965,7 +2982,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
       metadata: { ...(defaults.workspace?.metadata ?? {}), ...(pb.workspace?.metadata ?? {}) },
     },
     isolation,
-    permissions: { onRequest: pb.permissions?.on_request ?? defaults.permissions?.on_request ?? DEFAULT_PERMISSION_POLICY },
+    permissions: { onRequest },
     blocks: blockInfo,
     groups: groupInfo,
     after: (pb.after ?? []).map((raw) => ({
@@ -2979,6 +2996,13 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
   if (pb.concurrency !== undefined && !singleton) entry.playbook.concurrency = pb.concurrency;
   if (singleton) entry.playbook.singleton = { ...singleton, stages };
   return { entry };
+}
+
+/** Also checked at launch: the target can change after the parent definition was pinned. */
+export function canBorrowWorkspace(target: Playbook, policy: Playbook["permissions"]["onRequest"]): boolean {
+  return target.permissions.onRequest === policy && target.managerMode === "none" && target.isolation.mode === "none" && !target.singleton &&
+    !target.startAfter?.length && !target.startClaim && !target.workspace.base &&
+    !Object.keys(target.workspace.metadata).length && !target.steps.some(step => step.fanout);
 }
 
 /**

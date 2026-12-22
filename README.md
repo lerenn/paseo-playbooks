@@ -162,6 +162,8 @@ For playbooks with `start.after`, `start.claim: { group: delivery, input: ticket
 - **Run:** durable state, history, outputs, workspaces and recovery data; a failed step can be restarted without replaying the rest.
 - **Project Playbooks Manager** opens a project’s coordinator conversation from the Playbooks screen. It watches runs and proposes workflow changes in pull requests. Configure it with `project_playbooks_manager:` in `project_manager/project_manager.yaml`. Existing `project_manager:` blocks still work.
 
+For sequential work in a single checkout, use `workspace: { mode: parent }` inside `fanout`. A managerless parent lends its workspace to one item or refill at a time. The default still creates a workspace per run.
+
 Set `background: true` inside a `fanout` block to hide item and refill workspaces from the sidebar. Descendant fan-outs inherit background visibility.
 
 To launch an isolated playbook from an operational workspace against a separate local Git checkout, pass `repo` and `baseRef` to `start_playbook`. Pass the same pair to `validate_playbooks` to preview the pinned commit and available definitions.

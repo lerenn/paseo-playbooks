@@ -343,7 +343,12 @@ on:
   on: { some_failed: complete }</code></pre>
 <details>
 <summary>Details</summary>
-<p>A <strong>fan-out step</strong> starts one run of a playbook of the same folder per item, each in its own new workspace with its own manager, at most <code>max_active</code> at once, and completes when all have ended.</p>
+<p>A <strong>fan-out step</strong> starts one run of a playbook of the same folder per item, each in its own new workspace by default, at most <code>max_active</code> at once, and completes when all have ended.</p>
+<p>For managerless runs without worktree isolation and with matching permission policies, a fan-out ordered with every other step can lend the parent checkout to one item or refill at a time. Keep cancellation enabled and omit <code>background</code> and <code>workspace_name</code>.</p>
+<pre><code>fanout:
+  playbook: visit
+  items: "{{ inputs.items }}"
+  workspace: { mode: parent }</code></pre>
 <p><code>background: true</code> creates background workspaces for items and pool refills. Descendant fan-outs inherit background visibility, including those inside inline playbooks.</p>
 <p>Outcomes: <code>all_completed</code>, <code>some_failed</code> (any child failed, was canceled or not started; fails the run unless <code>on</code> routes it) and <code>failure</code>. A failing child never stops its siblings. Outputs: <code>results</code> (list of <code>{key, runId, outcome}</code>), <code>total</code>, <code>started</code>, <code>completed</code>, <code>failed</code>, <code>canceled</code>, <code>not_started</code>, <code>any_failed</code>. A child is never started twice for one key, restarts included. Canceling or failing the parent (or resetting the step) cancels the active children unless <code>cancel_children: false</code>. The run view draws one lane per child, with earlier passes of a loop kept.</p>
 <p><strong>Bounded admission.</strong> The optional admission block limits pending, starting and running children together. Name a declared step input with a positive integer no greater than <code>max_active</code>. The optional keys input restricts work to unique string keys. New admissions stop once all keys have children. Oversized lists fail as a unit. Disable manual additions for checked batches. Restart an original child when a slot is free. Use <code>initial: true</code> under <code>pool.refill</code> to check an empty initial list. That check uses one refill.</p>

@@ -626,6 +626,12 @@ workspace** with the parent manager by default, keeps at most `max_active` going
   timeout: 8h
 ```
 
+**Serial reuse.** Put `workspace: { mode: parent }` under `fanout` to run items and refills one at a time
+in the parent checkout, even with a higher `max_active`. Order the fan-out with every other step using `needs`.
+All three playbooks must be managerless, without worktree isolation, with matching permission policies.
+Keep cancellation enabled and omit `background` and `workspace_name`. Children cannot require their own
+workspace base or metadata, prerequisites, start claims or further fan-outs. Each run keeps its own history.
+
 - A manager that wants more runs in its own workspace: give its playbook `isolation: worktree`, and `start_playbook` it with
   no `newWorkspace` (or `false`): an isolated run starts in the caller's workspace (or `workspaceId`), a playbook without
   isolation always in a new one (`newWorkspace: false` is refused for it). `newWorkspace: true` forces a new workspace.
@@ -729,7 +735,7 @@ full). The step ends when no child runs or waits and the last pass added nothing
 `unlocked_jobs` is an ordinary playbook (see `examples/.paseo/plugins/playbooks/queue*.yaml`): an input `done`, an output
 `items` of type `list`, and steps (a script, an agent: any) that read the input and produce the list.
 
-**The refill contract (the author's side).** A pass is a run of the pass playbook, started in a new workspace, and it is
+**The refill contract (the author's side).** A pass is a run of the pass playbook, started in a new workspace by default, and it is
 run many times in one fan-out. So:
 
 - it must be **safe to run many times** and must use the finished keys it is given: a pass that ignores them lists the
