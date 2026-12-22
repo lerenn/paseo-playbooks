@@ -76,6 +76,25 @@ export class RunStore {
     this.listeners.push(listener);
   }
 
+  private readonly observers: Array<(id: string, run: Run | null) => void> = [];
+
+  /** Replay the loaded runs and follow persisted creations, changes and removals. */
+  observeRuns(observer: (id: string, run: Run | null) => void): void {
+    const notify = (id: string, run: Run | null) => {
+      try {
+        observer(id, run);
+      } catch (error) {
+        console.error("[playbooks] run observer failed:", error);
+      }
+    };
+    this.observers.push(notify);
+    for (const [id, run] of this.runs) notify(id, run);
+  }
+
+  private observed(id: string, run: Run | null): void {
+    for (const notify of this.observers) notify(id, run);
+  }
+
   async init(): Promise<void> {
     await mkdir(this.dir, { recursive: true });
     for (const name of await readdir(this.dir)) {
@@ -160,6 +179,7 @@ export class RunStore {
       if (options?.requirePersistence && this.closed) throw new Error("Run store closed before commit");
       await this.write(working);
       this.runs.set(id, working);
+      this.observed(id, working);
       for (const listener of this.changeListeners) {
         try {
           listener(run, working);
@@ -183,6 +203,7 @@ export class RunStore {
     validateReviewLedger(run);
     await this.write(run, true);
     this.runs.set(run.id, run);
+    this.observed(run.id, run);
   }
 
   /**
@@ -240,6 +261,7 @@ export class RunStore {
     if (!this.runs.has(id)) throw new Error("Unknown or quarantined run");
     await this.snapshots.remove(path.join(this.dir, id + ".json"));
     this.runs.delete(id);
+    this.observed(id, null);
     this.queues.delete(id);
     await this.log.remove(id);
   }

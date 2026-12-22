@@ -1,3 +1,4 @@
+import { trackManagerWork } from "./manager-work";
 import { cp, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -145,5 +146,70 @@ describe("reopenAttempt", () => {
   it("reads run files written before silence reminders existed", () => {
     const attempt = { n: 1, agentId: "a", startedAt: "t", endedAt: null, brief: "", inputs: {}, report: null, lastMessage: null, outcome: null, turnEnd: null, readonlySnapshot: null };
     expect(AttemptSchema.parse(attempt)).toMatchObject({ silenceReminded: false, reopenedAt: null });
+  });
+});
+
+describe("manager finish notifications", () => {
+  it("survives a failed startup notification and retries on the next change", async () => {
+    const { store } = await setup({ startedAgo: MIN });
+    const setAgentWork = vi.fn().mockImplementationOnce(() => { throw new Error("host unavailable"); });
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      trackManagerWork(store, { setAgentWork });
+      expect(log).toHaveBeenCalledWith("[playbooks] run observer failed:", expect.any(Error));
+      await store.mutate("run_x", (run) => { run.steps.release!.summary = "progress"; });
+      expect(setAgentWork).toHaveBeenCalledTimes(2);
+      expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "m", state: "pending" });
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("restores work, follows manager replacement and releases on pause, completion and deletion", async () => {
+    const { store } = await setup({ startedAgo: MIN });
+    const setAgentWork = vi.fn();
+    trackManagerWork(store, { setAgentWork });
+    expect(setAgentWork).toHaveBeenCalledWith("run_x", { agentId: "m", state: "pending" });
+    await store.mutate("run_x", (run) => { run.steps.release!.summary = "progress"; });
+    expect(setAgentWork).toHaveBeenCalledTimes(1);
+    await store.mutate("run_x", (run) => { run.managerAgentId = "new"; });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "new", state: "pending" });
+    await store.mutate("run_x", (run) => { run.pausedAt = ago(0); });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", null);
+    await store.mutate("run_x", (run) => { run.pausedAt = null; });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "new", state: "pending" });
+    const copy = structuredClone(store.get("run_x")!);
+    await store.mutate("run_x", (run) => { run.status = "completed"; });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", null);
+    await store.create({ ...copy, id: "another" });
+    expect(setAgentWork).toHaveBeenLastCalledWith("another", { agentId: "new", state: "pending" });
+    await store.delete("another");
+    expect(setAgentWork).toHaveBeenLastCalledWith("another", null);
+  });
+
+  it("stays quiet during a scheduled recheck but releases a stalled manager", async () => {
+    const { store } = await setup({ startedAgo: MIN });
+    const setAgentWork = vi.fn();
+    trackManagerWork(store, { setAgentWork });
+    await store.mutate("run_x", (run) => {
+      run.steps.release!.status = "pending";
+      run.steps.release!.waitUntil = new Date(Date.now() + MIN).toISOString();
+    });
+    expect(setAgentWork).toHaveBeenCalledTimes(1);
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "m", state: "pending" });
+    await store.mutate("run_x", (run) => { run.steps.release!.waitUntil = null; });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", null);
+  });
+
+  it("lets a human gate take priority while another step still runs", async () => {
+    const { store } = await setup({ startedAgo: MIN });
+    const setAgentWork = vi.fn();
+    trackManagerWork(store, { setAgentWork });
+    await store.mutate("run_x", (run) => {
+      run.gates.push({ status: "pending", decider: { by: "human" } } as typeof run.gates[number]);
+    });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "m", state: "needs_input" });
+    await store.mutate("run_x", (run) => { run.gates[0]!.status = "approved"; });
+    expect(setAgentWork).toHaveBeenLastCalledWith("run_x", { agentId: "m", state: "pending" });
   });
 });

@@ -1,3 +1,4 @@
+import { trackManagerWork } from "./server/manager-work";
 import { workspaceExecutions } from "./server/workspace-executions";
 import { homedir } from "node:os";
 import { overviewSettings } from "./shared/overview-settings";
@@ -91,7 +92,7 @@ export default function contribute(server: PluginServerContext) {
   const store = new RunStore(defaultRunsDir());
   const ready = readEventCoreConfig().then((eventCore) => {
     store.configure(eventCore);
-    return store.init();
+    return store.init().then(() => trackManagerWork(store, server));
   });
   const runtime = new Runtime(store);
 
