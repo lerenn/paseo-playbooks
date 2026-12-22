@@ -12,6 +12,7 @@ import { runInWorkspace, workspaceScriptFile } from "./workspace-exec";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { z } from "zod";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 
 /** The daemon API handed to plugin handlers (typed via the SDK, so the build needs no @getpaseo/client). */
@@ -108,10 +109,29 @@ class WorkspaceReadinessTimeout extends UserError {}
 class SandboxHandoffPending extends UserError {}
 
 const SANDBOX_HANDOFF_RETRY_DELAYS_MS = [5_000, 15_000, 30_000, 60_000, 120_000, ...Array<number>(12).fill(300_000)];
-const SANDBOX_TERMINAL_PROVISIONING =
-  "Plugin kubernetes-sandbox terminal.create.before failed: The sandbox is still provisioning.";
-const SANDBOX_HANDOFF_REFUSAL =
-  "Plugin kubernetes-sandbox agent.open.before failed: Your sandbox is reconnecting. Try again shortly.";
+
+// Probe saved routes in place. Only KubePools can check the Gateway's current Pool grants.
+// Older Workspaces may have a profile and no privilege flag. Never rewrite their metadata.
+const poolId = z.string().max(63).regex(/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/);
+const workspaceRoute = z.union([
+  z.strictObject({ connectionId: poolId, pool: poolId, privileged: z.boolean() }),
+  z.strictObject({ connectionId: poolId, profile: poolId, privileged: z.boolean().optional() }),
+]);
+
+// Only known transient hook refusals can be retried. Keep the old plugin's messages for older hosts.
+const TERMINAL_PENDING = [
+  "The workspace is still provisioning.",
+  "KubePools is still checking the workspace repository. Retry the original launch shortly.",
+  "KubePools could not start the workspace: Could not reach the Gateway (timeout).",
+  "Plugin RPC timed out: kubernetes-sandbox.hook",
+  "The sandbox is still provisioning.",
+  "Kubernetes Sandbox is still checking the workspace repository. Retry the original launch shortly.",
+  "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).",
+].map(reason => `Plugin kubernetes-sandbox terminal.create.before failed: ${reason}`);
+const AGENT_HANDOFF_REFUSALS = [
+  "Plugin kubernetes-sandbox agent.open.before failed: Your workspace is reconnecting. Try again shortly.",
+  "Plugin kubernetes-sandbox agent.open.before failed: Your sandbox is reconnecting. Try again shortly.",
+];
 
 function workspaceReadinessFailure(error: unknown): "preflight-timeout" | "preflight-failed" {
   return error instanceof WorkspaceReadinessTimeout || (error instanceof Error && error.cause instanceof WorkspaceReadinessTimeout)
@@ -3835,7 +3855,7 @@ export class Runtime {
       ? (this.options.sandboxHandoffRetryDelaysMs ?? SANDBOX_HANDOFF_RETRY_DELAYS_MS)[count] : undefined;
     if (delay === undefined) {
       if (count > 0) await this.store.mutate(runId, (run) => {
-        engine.noteEvent(run, "step_start_retry_ended", stepId, "Automatic sandbox retries ended.", nowIso());
+        engine.noteEvent(run, "step_start_retry_ended", stepId, "Automatic Workspace retries ended.", nowIso());
       });
       return false;
     }
@@ -3859,7 +3879,7 @@ export class Runtime {
     await this.store.mutate(runId, (run) => {
       if (run.steps[stepId]?.status === "ready") {
         engine.noteEvent(run, "step_start_deferred", stepId,
-          `The sandbox is reconnecting. Playbooks will retry the step after ${new Date(nextAt).toISOString()}.`, nowIso());
+          `Waiting for the Workspace. Playbooks will retry the step after ${new Date(nextAt).toISOString()}.`, nowIso());
       }
     });
     return true;
@@ -5985,9 +6005,10 @@ export class Runtime {
       if (isActive(run)) {
         const workspace = await this.lookupWorkspace(run.workspaceId);
         const execution = workspace?.metadata?.["kubernetes-sandbox.execution"];
-        if (typeof execution === "object" && execution !== null &&
-            "connectionId" in execution && typeof execution.connectionId === "string" &&
-            "profile" in execution && typeof execution.profile === "string") {
+        if (execution !== undefined && execution !== "local") {
+          if (!workspaceRoute.safeParse(execution).success) {
+            throw new UserError("Invalid Workspace execution. Select a Pool in KubePools or check connectionId, pool and privileged.");
+          }
           const assertCurrent = () => {
             const current = this.store.get(runId);
             if (!current || !isActive(current) || isPaused(current) || current.steps[stepId]?.status !== "ready") {
@@ -5995,12 +6016,12 @@ export class Runtime {
             }
           };
           try {
-            // Terminal probes use the same sandbox route without starting a provider.
+            // Terminal probes use the same Workspace route without starting a provider.
             await this.awaitVerifiedWorkspace(run.workspaceId, undefined, assertCurrent, 5_000);
           } catch (error) {
             if (error instanceof WorkspaceReadinessTimeout) {
               assertCurrent();
-              throw new SandboxHandoffPending("The sandbox is still preparing.", { cause: error });
+              throw new SandboxHandoffPending("The Workspace is still preparing.", { cause: error });
             }
             throw error;
           }
@@ -6058,8 +6079,8 @@ export class Runtime {
           title: `${run.playbook.title} · ${role.title} #${attemptNo}`,
           labels: { [RUN_LABEL]: run.id, [STEP_LABEL]: stepId, "playbooks/attempt": String(attemptNo) },
         }).catch((error: unknown) => {
-          if (errorText(error).includes(SANDBOX_HANDOFF_REFUSAL)) {
-            throw new SandboxHandoffPending("The sandbox is reconnecting. Try again shortly.", { cause: error });
+          if (AGENT_HANDOFF_REFUSALS.some(refusal => errorText(error).includes(refusal))) {
+            throw new SandboxHandoffPending("The Workspace is reconnecting. Try again shortly.", { cause: error });
           }
           throw error;
         });
@@ -9591,7 +9612,7 @@ export class Runtime {
       });
       if (prior) {
         const launch = prior.metadata!["playbooks.launch"] as { runId: string };
-        throw new UserError(`Run ${launch.runId} already reserved workspace ${prior.id}. Verify the sandbox is Ready and resume that launch with recover_launch.`);
+        throw new UserError(`Run ${launch.runId} already reserved workspace ${prior.id}. Verify the Workspace is ready and resume that launch with recover_launch.`);
       }
       // The workspace lookup above yields. A competing start may have reserved it since the first check.
       const pending = this.duplicateOf(projectId, playbook.id, resolved.inputs);
@@ -10511,11 +10532,7 @@ export class Runtime {
         args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
       }).catch((error: unknown) => {
         const message = errorText(error);
-        const sandboxHook = "Plugin kubernetes-sandbox terminal.create.before failed: ";
-        if (message.includes(SANDBOX_TERMINAL_PROVISIONING)
-          || message.includes(sandboxHook + "Kubernetes Sandbox is still checking the workspace repository. Retry the original launch shortly.")
-          || message.includes(sandboxHook + "Kubernetes Sandbox could not start the sandbox: Could not reach the Gateway (timeout).")
-          || message.includes(sandboxHook + "Plugin RPC timed out: kubernetes-sandbox.hook")) return null;
+        if (TERMINAL_PENDING.some(refusal => message.includes(refusal))) return null;
         throw error;
       });
       if (!terminal) {

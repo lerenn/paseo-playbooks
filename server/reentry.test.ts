@@ -87,7 +87,7 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
   const sent = new Map<string, string[]>();
   const refuseSend = new Set<string>();
   const refusedPrompts: string[] = [];
-  const metadata = { "kubernetes-sandbox.execution": { connectionId: "original" } };
+  const metadata = { "kubernetes-sandbox.execution": { connectionId: "original", pool: "stack", privileged: false } };
   const ref = (id: string) => ({
     id,
     refresh: async () => ({ agent: sessions.get(id) ?? { id, status: "idle", provider: "claude", model: null } }),
@@ -118,7 +118,16 @@ ${gate ? `    gate: { question: "Approve?", choices: { approved: { label: Approv
   const paseo = {
     agents: { ref, list: async () => ({ entries: [], pageInfo: {} }) },
     workspaces: {
-      ref: () => ({ refresh: async () => workspace, agents: { create } }),
+      ref: () => ({
+        refresh: async () => workspace,
+        agents: { create },
+        terminals: {
+          create: async ({ args }: { args: string[] }) => ({
+            capture: async () => ({ lines: [args.at(-1)!] }),
+            kill: async () => undefined,
+          }),
+        },
+      }),
       list: async () => ({ entries: [workspace], pageInfo: {} }),
     },
   } as never;
