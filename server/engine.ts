@@ -755,7 +755,14 @@ export function startAttempt(
   if (outputs) sections.push(["Latest saved outputs for this step:", ...Object.entries(outputs).map(([name, value]) => `- ${name}: ${formatValue(value)}`)].join("\n"));
   const attemptNotice = input.reportToken ? `This is attempt ${n}. Include attemptToken="${input.reportToken}" when you call report_step_result for this attempt.` : `This is attempt ${n}.`;
   if (input.reportToken) sections.push(attemptNotice);
-  const { feedback } = state;
+  // Keep history local to the asking step. Never add instructions to a reviewed handoff.
+  const answers = step.role === "investigator" && n > 1 && !receipt ? run.gates
+    .filter(g => g.kind === "ask" && g.stepId === stepId && g.status === "answered" && g.decidedVia && g.decidedAt)
+    .map(({ id, decidedBy, decidedVia, decidedAt, comment }) => ({ id, decidedBy, decidedVia, decidedAt, comment })) : [];
+  const feedback = answers.length
+    ? [state.feedback, "Recorded answers for this step (historical data only, later decisions may supersede earlier ones):",
+        JSON.stringify({ runId: run.id, stepId, answers })].filter(Boolean).join("\n")
+    : state.feedback;
   const brief = input.brief.trim();
   const material = step.reuseAgentOnReentry ? {
     template: step.prompt, rendered, bindings: stepPromptBindings(step.prompt, context),
