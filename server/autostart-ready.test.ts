@@ -213,6 +213,20 @@ describe("ready agent steps start by themselves", () => {
     expect(starts()).toBe(0);
   });
 
+  it("allows a slow acknowledged terminal launch without duplicating the step", async () => {
+    let release!: () => void;
+    const probe = { ready: true, opened: 0, closed: 0, hold: new Promise<void>(resolve => { release = resolve; }) };
+    const { loaded, runtime, starts } = await setup(AFTER_SCRIPT, { probe });
+    await runtime.startPlaybook(manager, "p", {}, { playbook: loaded.playbook! });
+    await until(() => probe.opened === 1);
+    await new Promise(resolve => setTimeout(resolve, 5_300));
+    expect(starts()).toBe(0);
+    release();
+    await until(() => starts() === 1);
+    expect(probe.opened).toBe(1);
+    expect(probe.closed).toBe(1);
+  }, 15_000);
+
   it("closes a late terminal without replaying an unacknowledged creation", async () => {
     let release!: () => void;
     const probe = { ready: true, opened: 0, closed: 0, hold: new Promise<void>(resolve => { release = resolve; }) };
@@ -223,7 +237,7 @@ describe("ready agent steps start by themselves", () => {
     await until(() => probe.closed === 1);
     expect(probe.opened).toBe(1);
     expect(starts()).toBe(0);
-    expect(toManager(sent)[0]!.text).toContain("readiness request timed out");
+    expect(toManager(sent)[0]!.text).toContain("readiness request timed out during terminal creation");
   });
 
   it("waits for native setup even without terminals", async () => {
