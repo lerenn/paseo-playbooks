@@ -306,6 +306,9 @@ const START_REQUEST_TTL_MS = 10 * 60 * 1000;
 
 /** A fan-out child whose run does not exist this long after its start is given up on. */
 const FANOUT_START_TIMEOUT_MS = 10 * 60 * 1000;
+// A daemon launch hook can spend 30s preparing the terminal. Leave time for
+// workspace lookups, marker capture and the final setup check as well.
+const STEP_READINESS_TIMEOUT_MS = 45_000;
 // Leave time in the fan-out startup window for worktree creation and manager kickoff.
 const FANOUT_READINESS_TIMEOUT_MS = 8 * 60 * 1000;
 
@@ -5997,7 +6000,7 @@ export class Runtime {
             throw new UserError("the step is no longer waiting to start");
           }
         };
-        await this.awaitVerifiedWorkspace(run.workspaceId, undefined, assertCurrent, this.options.stepReadinessMs ?? 5_000);
+        await this.awaitVerifiedWorkspace(run.workspaceId, undefined, assertCurrent, this.options.stepReadinessMs ?? STEP_READINESS_TIMEOUT_MS);
         assertCurrent();
       }
       const chosen = model ?? run.steps[stepId]?.nextModel ?? this.routedStepModel(run, step);
@@ -10495,7 +10498,7 @@ export class Runtime {
     };
     // These SDK calls have no AbortSignal. Stop waiting on cancellation or deadline,
     // but still close a terminal whose creation is acknowledged late.
-    const bounded = async <T>(start: () => Promise<T>, late?: (value: T) => Promise<void>): Promise<T> => {
+    const bounded = async <T>(phase: string, start: () => Promise<T>, late?: (value: T) => Promise<void>): Promise<T> => {
       check();
       if (Date.now() >= deadline) throw new WorkspacePending("Workspace readiness is still pending.");
       const call = start();
@@ -10505,7 +10508,7 @@ export class Runtime {
           try {
             check();
             const remaining = deadline - Date.now();
-            if (remaining <= 0) throw new WorkspaceReadinessTimeout("Workspace readiness request timed out.");
+            if (remaining <= 0) throw new WorkspaceReadinessTimeout(`Workspace readiness request timed out during ${phase} (${timeoutMs} ms total budget).`);
             timer = setTimeout(inspect, Math.min(250, remaining));
           } catch (error) {
             if (late) void call.then(late, () => {});
@@ -10522,7 +10525,7 @@ export class Runtime {
     };
     const setup = async () => {
       check();
-      const info = await bounded(() => this.workspaces.get(workspaceId, { fresh: true }));
+      const info = await bounded("setup lookup", () => this.workspaces.get(workspaceId, { fresh: true }));
       check();
       if (!info || info.archivingAt) throw new UserError("Workspace is unavailable.");
       if (info.setupStatus === "failed") throw new UserError("Workspace setup failed.");
@@ -10540,7 +10543,7 @@ export class Runtime {
         return;
       }
       const marker = `playbooks-ready-${randomBytes(12).toString("hex")}`;
-      const terminal = await bounded(() => workspace.terminals.create({
+      const terminal = await bounded("terminal creation", () => workspace.terminals.create({
         name: "Playbooks startup check",
         command: "sh",
         args: ["-c", 'if test -z "$1" || test "$(git rev-parse HEAD)" = "$1"; then printf "%s\\n" "$2"; else printf "%s\\n" "$2-mismatch"; fi; read -r line', "playbooks-startup", sha ?? "", marker],
@@ -10551,7 +10554,7 @@ export class Runtime {
         const probeDeadline = Math.min(deadline, Date.now() + 60_000);
         while (Date.now() < probeDeadline) {
           check();
-          const capture = await bounded(() => terminal.capture({ stripAnsi: true }));
+          const capture = await bounded("marker capture", () => terminal.capture({ stripAnsi: true }));
           check();
           if (capture.lines.some(line => line.trim() === `${marker}-mismatch`)) {
             throw new UserError("the workspace checkout differs from the verified origin commit");
