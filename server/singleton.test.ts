@@ -1206,6 +1206,25 @@ steps:
     expect(createManager).toHaveBeenCalledTimes(1);
   });
 
+  it("directs archived failed follow-ups to restart without opening a second launch", async () => {
+    const s = await setup(FILES);
+    const { batch, jobId } = await ejected(s);
+    const rework = await s.runtime.startPlaybook({ id: "rework", workspaceId: "ws2", cwd: s.dir }, "rework", { pr_url: "2" }, { hold: true });
+    await s.runtime.recordFollowUp(jobId, { runId: rework.id, note: null, by: batch.managerAgentId }, batch.id);
+    await s.store.mutate(rework.id, (run) => {
+      run.status = "failed";
+      run.failure = "manager lost (archived)";
+      run.archivedAt = new Date().toISOString();
+    });
+    const start = vi.fn();
+    await expect(s.runtime.startJobFollowUp(jobId, batch.managerAgentId!, start))
+      .rejects.toThrow(new RegExp(rework.id + ".*ws2.*restart_run"));
+    expect(start).not.toHaveBeenCalled();
+    const job = pipelineOf(s.store).jobs[0]!;
+    expect(s.runtime.followUpPending(pipelineOf(s.store), job)).toBe(false);
+    expect(await s.runtime.followUpLaunchStates(job)).toMatchObject([{ runId: rework.id, archived: true, status: "failed" }]);
+  });
+
   it("keeps a legacy phantom follow-up pending and requires a failed dispatch receipt before replacing its missing manager", async () => {
     const s = await setup(FILES);
     const { batch, jobId } = await ejected(s);

@@ -5059,7 +5059,14 @@ export class Runtime {
       await this.loadLaunchJobs();
       const pipeline = this.pipelineOfJob(jobId);
       const job = pipeline.jobs.find(({ id }) => id === jobId)!;
-      if (!this.followUpPending(pipeline, job)) throw new UserError(`Job ${jobId} has no pending follow-up.`);
+      if (!this.followUpPending(pipeline, job)) {
+        const saved = job.followUps.flatMap(({ runId }) => runId ? [this.store.get(runId)] : []);
+        const failed = saved.find((run) => run?.archivedAt && run.status === "failed");
+        if (failed && saved.length === 1 && job.followUps.length === 1) {
+          throw new UserError(`Job ${jobId} already has archived failed follow-up ${failed.id} in workspace ${failed.workspaceId}. Check get_run for successors and receipts, then list_runs with all:true and archived:true for restartableFrom. Use restart_run on the first unfinished step with a fresh workspaceId if needed. Do not start a duplicate.`);
+        }
+        throw new UserError(`Job ${jobId} has no pending follow-up.`);
+      }
       const prior = [...this.launchJobs.values()].find(({ followUp }) =>
         followUp?.jobId === jobId && followUp.endedAt === job.endedAt && followUp.reopenCount === job.reopens.length);
       const legacy = job.followUps.find(({ runId }) => runId && !this.followUpRunSaved(runId));
@@ -5079,7 +5086,7 @@ export class Runtime {
     }
     return Promise.all([...ids].map(async (runId) => {
       const saved = this.store.get(runId);
-      if (saved) return { runId, workspaceId: saved.workspaceId, status: saved.status, ...(saved.failure ? { error: saved.failure } : {}) };
+      if (saved) return { runId, workspaceId: saved.workspaceId, status: saved.status, ...(saved.archivedAt ? { archived: true } : {}), ...(saved.failure ? { error: saved.failure } : {}) };
       const job = await this.pendingLaunch(runId);
       if (job) return job;
       const reservation = [...this.reservations.entries()].find(([, entries]) => entries.some((entry) => entry.runId === runId));

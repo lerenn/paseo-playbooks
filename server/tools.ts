@@ -529,7 +529,7 @@ export function managerTools(runtime: Runtime): AgentToolDefinition[] {
         forJob: z
           .string()
           .optional()
-          .describe("A batch manager starting the follow-up (rework) of a detached job it settled with an outcome (ejected...): its job id. The plugin keeps the follow-up pending until its run is saved. Check get_run jobs[].followUpLaunches for startup or recovery status. Works whether the run starts in a workspace of its own or in yours (isolated playbook)"),
+          .describe("A batch manager starting the follow-up (rework) of a detached job it settled with an outcome (ejected...): its job id. The plugin keeps the follow-up pending until its run is saved. Check get_run jobs[].followUpLaunches for startup or recovery status. Recover an archived failed run with restart_run after checking successors and receipts. Works whether the run starts in a workspace of its own or in yours (isolated playbook)"),
         replaces: z
           .string()
           .optional()
