@@ -1,7 +1,8 @@
+import { bucketOf, buckets, type Bucket } from "./dashboard";
 import { agentTarget, playbookAgents, selectedOnline } from "./host-activity";
 import { needsPeerName, projectLabels } from "./project-names";
 import { getPaseoClient, useHosts, openExternalUrl, usePaseo, useRpc, useSettings, useTranslation, type PluginIconProps, type PluginScreenProps, type PluginSidebarItemProps } from "@getpaseo/plugin/client";
-import { copyText, Icon, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, TextInput, ScrollView, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Easing, Pressable, Text, useWindowDimensions, View } from "react-native";
@@ -9,7 +10,7 @@ import { archiveRunRpc, dismissLaunchRpc, listPlaybooks, markRunSeenRpc } from "
 import { gateText, isWaiting, needsReview, waitsForHuman } from "../shared/gates";
 import { BringBack, DeferForm, WaitingInfo } from "./defer";
 import { PanelHeader } from "./panel-header-view";
-import { headerPad, HEADER, SUMMARY_LINE, TABS, TAB_ICONS, tabParts } from "./panel-header";
+import { headerPad, HEADER, TABS, TAB_ICONS, tabParts } from "./panel-header";
 import { overviewSettings } from "../shared/overview-settings";
 import { canToggleTab, effectiveTab, normalizeOpenTabs, openTab, toggleTab, visibleTabs, PANEL_TABS, type PanelTab } from "../shared/panel-tabs";
 import { DEFAULT_PLAYBOOK_SORT, PLAYBOOK_SORTS, sortPlaybooks, type PlaybookSort } from "../shared/sort";
@@ -36,7 +37,7 @@ import { PreReleaseFlag } from "./pre-release";
 import { ProfilesView } from "./profiles";
 import { ProjectManagerMenu } from "./project_manager-menu";
 import { defaultProject, projectTarget, projectsOf, runButtonState, runnablePlaybooks } from "./run-form";
-import { Button, GateActions } from "./sheet";
+import { Button, GateActions, statusText } from "./sheet";
 import { messages } from "./i18n";
 import { OverviewRunForm, RunPlaybookButton } from "./start-form";
 import { openJobsLabel, Stages, batchName } from "./stages";
@@ -400,7 +401,10 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
   }, [listedWorkspaces, registry]);
   const [projectFilter, setProjectFilter] = useState<string | null | undefined>(undefined);
   const [workspaceFilter, setWorkspaceFilter] = useState<string | null>(null);
-  const [showDone, setShowDone] = useState(false);
+  const [filter, setFilter] = useState<Bucket | null>(null);
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState<string | null>(null);
+  const [width, setWidth] = useState(0);
   // The order of the playbooks: kept by the host (default Name, which never jumps); a pick shows at once, before the save lands.
   const settings = useSettings(overviewSettings);
   const [picked, setPicked] = useState<PlaybookSort | null>(null);
@@ -465,9 +469,15 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
     (!project || launch.projectId === project) && (!scope || launch.workspaceId === scope));
   const deferred = launches.filter((launch) => launch.deferred);
   const reservations = launches.filter((launch) => !launch.deferred);
-  const isDone = (run: RunSummary) => run.status === "completed" && !isActive(run);
-  // Done runs, opened or not, are listed with Show done; everything else (working, waiting, failed) always.
-  const runs = inScope.filter((run) => showDone || !isDone(run)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  const needle = query.trim().toLowerCase();
+  const matches = inScope.filter(run => !needle || [run.id, run.title, run.playbook.title, names.get(run.workspaceId),
+    ...pendingGates(run).map(gate => gateText(gate).summary)].some(value => value?.toLowerCase().includes(needle)));
+  const lists = new Map(buckets.map(key => [key, [] as RunSummary[]]));
+  for (const run of matches) lists.get(bucketOf(run))!.push(run);
+  const visible = filter ? [filter] : buckets.filter(key => key !== "done" && key !== "trains");
+  const runs = visible.flatMap(key => lists.get(key)!).sort((a,b) => b.updatedAt.localeCompare(a.updatedAt));
+  const detail = tab === "runs" && !runForm ? matches.find(run => run.id === selected) : undefined;
+  const narrow = layout.compact || width < 960;
 
   // Group by project: off by default, kept by the host with the sort; a pick shows at once, before the save lands.
   const [pickedGrouping, setPickedGrouping] = useState<boolean | null>(null);
@@ -496,74 +506,33 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
       statusRank: Math.min(...group.runs.map((run) => TONE_RANK[progress(t, locale, run).tone])),
     }));
   };
-  const groups = useMemo(() => playbookGroupsOf(runs), [runs, playbookSort, t, locale]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Keep decisions in the inbox even when grouping is enabled.
+  const groupedRuns = filter === "trains"
+    ? [...runs, ...matches.filter(run => run.batch && runs.some(train => train.playbook.id === run.batch?.playbook))]
+    : runs.filter(run => !pendingGates(run).length);
+  const groups = useMemo(() => playbookGroupsOf(groupedRuns), [groupedRuns, playbookSort, t, locale]); // eslint-disable-line react-hooks/exhaustive-deps
   // The project a run runs in (a global playbook's run goes under its own project), blocked or failed projects first.
   const sections = useMemo(
-    () => (grouped ? groupByProject(runs, projectOf, (run) => byId.get(run.workspaceId)?.projectLabel ?? run.projectId).map((section) => ({ ...section, groups: playbookGroupsOf(section.runs) })) : []),
-    [grouped, runs, byId, playbookSort, t, locale], // eslint-disable-line react-hooks/exhaustive-deps
+    () => (grouped ? groupByProject(groupedRuns, projectOf, (run) => byId.get(run.workspaceId)?.projectLabel ?? run.projectId).map((section) => ({ ...section, groups: playbookGroupsOf(section.runs) })) : []),
+    [grouped, groupedRuns, byId, playbookSort, t, locale], // eslint-disable-line react-hooks/exhaustive-deps
   );
-  // Same order as the groups below, so "Needs you" does not jump either.
-  const needs = groups.flatMap((group) => group.runs.flatMap((run) => run.gates.filter(needsReview).map((gate) => ({ run, gate }))));
-  // Deferred after a review: still open and decidable, but not asked for now.
-  const waiting = groups.flatMap((group) => group.runs.flatMap((run) => run.gates.filter(isWaiting).map((gate) => ({ run, gate }))));
-
-  const counts = {
-    needsYou: needs.length,
-    waiting: waiting.length,
-    // A live pipeline stays running while it exists, idle or not: only its batches count.
-    working: runs.filter((run) => !isPipeline(run) && isActive(run) && !isPaused(run) && pendingGates(run).length === 0).length,
-    paused: runs.filter((run) => isPaused(run)).length,
-    // Counted even when hidden, so new done runs are not missed.
-    done: inScope.filter(isDone).length,
-    failed: runs.filter((run) => run.status === "failed").length,
-    canceled: runs.filter((run) => run.status === "canceled").length,
-  };
-
   const playbookSortOptions = PLAYBOOK_SORTS.map((sort) => ({ key: sort.key, label: t(`cards.playbookSort.${sort.key}.label`), hint: t(`cards.playbookSort.${sort.key}.hint`) }));
   const pad = headerPad(layout.compact);
-  const summaryGroup = (
-    <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 8, flexShrink: 0, ...(layout.compact ? {} : { height: SUMMARY_LINE }) }}>
-      <PreReleaseFlag theme={theme} alignRight />
-      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, flexShrink: 0 }}>
-            <Text style={{ color: semanticColor(theme, "waiting") }}>{counts.needsYou}</Text> {t("cards.summary.needsYou", { count: counts.needsYou })} ·{" "}
-            <Text style={{ color: semanticColor(theme, "running") }}>{counts.working}</Text> {t("cards.summary.working")}
-            {counts.waiting > 0 ? ` · ${t("cards.summary.waiting", { count: counts.waiting })}` : ""}
-            {counts.paused > 0 ? ` · ${t("cards.summary.paused", { count: counts.paused })}` : ""}
-            {counts.failed > 0 ? (
-              <>
-                {" · "}
-                <Text style={{ color: semanticColor(theme, "failed") }}>{counts.failed}</Text> {t("cards.summary.failed")}
-              </>
-            ) : null}
-            {counts.canceled > 0 ? (
-              <>
-                {" · "}
-                <Text style={{ color: semanticColor(theme, "canceled") }}>{counts.canceled}</Text> {t("cards.summary.canceled")}
-              </>
-            ) : null}
-            {counts.done > 0 ? (
-              <>
-                {" · "}
-                <Text style={{ color: semanticColor(theme, "done") }}>{counts.done}</Text> {t("cards.summary.done")}
-              </>
-            ) : null}
-          </Text>
-    </View>
-  );
   if (activity) return <HostActivity {...props} onBack={() => setActivity(false)} />;
   const onOpenWorkspace = navigation ? (workspaceId: string) => navigation.openWorkspace({ workspaceId }) : undefined;
   const onOpenAgent = navigation ? (agentId: string) => navigation.openAgent({ agentId }) : undefined;
   return (
     <StoreContext.Provider value={store}>
-    <View style={{ flex: 1, flexDirection: "row", backgroundColor: theme.colors.surface0 }}>
-      <View style={{ flex: 1 }}>
+    <View onLayout={event => setWidth(event.nativeEvent.layout.width)} style={{ flex: 1, flexDirection: "row", backgroundColor: theme.colors.surface0 }}>
+      <View style={{ flex: 1, display: detail && narrow ? "none" : "flex" }}>
         <View style={{ zIndex: 60 }}>
           <PanelHeader
             theme={theme}
             compact={layout.compact}
-            summary={summaryGroup}
+            hideTagline
             actions={
               <>
+            <PreReleaseFlag theme={theme} alignRight />
             <RunPlaybookButton theme={theme} compact={layout.compact} loading={runState === "loading"} emptyReason={runState === "empty" ? (runProjects.length === 0 ? t("form.noWorkspaces") : t("form.noRunnable")) : undefined} onPress={() => setRunForm(true)} />
             {onOpenAgent ? <ProjectManagerMenu theme={theme} compact={layout.compact} projects={registry} openAgent={onOpenAgent} /> : null}
             <Pressable
@@ -585,7 +554,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           <TabBar theme={theme} compact={layout.compact} open={openTabs} selected={tab} onSelect={selectTab} onToggle={flipTab} />
         </View>
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: pad, gap: 18 }}>
-        {layout.compact ? <View style={{ zIndex: 50 }}>{summaryGroup}</View> : null}
+
 
 
         {tab === "analytics" ? (
@@ -599,39 +568,35 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
         ) : (
           <>
         <View style={{ gap: 8 }}>
-          {/* The playbook sort sits at the right of the filter row, in the Runs tab only; zIndex so its menu opens over what follows. */}
-          <View style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, zIndex: 50 }}>
-          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+            {buckets.map(key => {
+              const count = lists.get(key)!.length;
+              if (!count && key !== filter && !["attention","running","waiting","done"].includes(key)) return null;
+              const color = key === "trains" ? theme.colors.foreground : toneColor(theme, key === "attention" ? "waiting" : key);
+              return <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: filter === key }}
+                onPress={() => { setFilter(filter === key ? null : key); setSelected(null); }}
+                style={{ flexGrow: 1, flexBasis: 126, padding: 12, gap: 6, borderRadius: 10, borderWidth: 1,
+                  borderColor: filter === key ? color : theme.colors.border, backgroundColor: filter === key ? theme.colors.surface2 : theme.colors.surface1 }}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{t(`cards.dashboard.${key}`)}</Text>
+                <Text style={{ color: count ? color : theme.colors.foregroundMuted, fontSize: 22, fontWeight: "600" }}>{count}</Text>
+              </Pressable>;
+            })}
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 8, zIndex: 50 }}>
+            <TextInput value={query} onChangeText={setQuery} accessibilityLabel={t("cards.dashboard.search")} placeholder={t("cards.dashboard.search")}
+              placeholderTextColor={theme.colors.foregroundMuted} style={{ flexGrow: 1, flexBasis: 180, padding: 8, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border, color: theme.colors.foreground }} />
+            {filter ? <Chip theme={theme} label={t("cards.dashboard.overview")} selected={false} onPress={() => setFilter(null)} /> : null}
             {hosts.length > 1 ? <Chip theme={theme} icon="Server" label={t("cards.hosts.title")} selected={false} onPress={() => setActivity(true)} /> : null}
-            <Chip
-              theme={theme}
-              label={t("cards.chip.allProjects")}
-              selected={!project}
-              onPress={() => {
-                setProjectFilter(null);
-                setWorkspaceFilter(null);
-              }}
-            />
-            {projects.map((chip) => (
-              <Chip
-                key={chip.id}
-                theme={theme}
-                label={chip.label}
-                count={chip.needsYou}
-                selected={project === chip.id}
-                onPress={() => {
-                  setProjectFilter(project === chip.id ? null : chip.id);
-                  setWorkspaceFilter(null);
-                }}
-              />
-            ))}
+            <SortMenu theme={theme} outline icon="Folder" ariaLabel={label => label} value={project ?? ""}
+              options={[{ key: "", label: t("cards.chip.allProjects"), hint: "" }, ...projects.map(chip => ({
+                key: chip.id, label: registry.find(item => item.projectId === chip.id)?.label ?? (chip.label.startsWith("prj_") ? "…"+chip.id.slice(-6) : chip.label), hint: chip.id
+              })), ...(project && !projects.some(item => item.id === project) ? [{ key: project, label: project, hint: project }] : [])]}
+              onChange={id => { setProjectFilter(id || null); setWorkspaceFilter(null); setSelected(null); }} />
             <Chip theme={theme} label={t("cards.byProject.toggle")} icon={grouped ? "Check" : undefined} selected={grouped} onPress={() => {
               setPickedGrouping(!grouped);
               if (settings.status === "ready") void settings.save({ ...settings.values, groupByProject: !grouped }, settings.revision);
             }} />
-            <Chip theme={theme} label={t("cards.chip.showDone")} icon={showDone ? "Check" : undefined} selected={showDone} onPress={() => setShowDone(!showDone)} />
-          </View>
-          <View style={{ flexShrink: 0 }}>
+          {grouped || filter === "trains" ? <View style={{ flexShrink: 0 }}>
           <SortMenu
             theme={theme}
             outline
@@ -644,7 +609,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
               if (settings.status === "ready") void settings.save({ ...settings.values, sort: key }, settings.revision);
             }}
           />
-          </View>
+          </View> : null}
           </View>
           {project && workspaceChips.length > 0 ? (
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, paddingLeft: 12, borderLeftWidth: 2, borderLeftColor: theme.colors.border }}>
@@ -667,31 +632,40 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
         {overview.error ? <Text style={{ color: semanticColor(theme, "failed") }}>{overview.error}</Text> : null}
         {overview.runs === null && !overview.error ? <Text style={{ color: theme.colors.foregroundMuted }}>{t("common.loading")}</Text> : null}
 
-        {needs.length > 0 ? (
-          <Raised style={{ gap: 8 }}>
-            <SectionTitle theme={theme} icon="CircleDot" iconColor={semanticColor(theme, "waiting")} title={t("cards.section.needsYou")} count={needs.length} />
-            <View style={{ borderRadius: 10, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
-              {needs.map(({ run, gate }, index) => (
-                <NeedsYouRow key={needsYouRowKey(run.id, gate.id)} allRuns={runs} theme={theme} run={run} gate={gate} first={index === 0} workspace={names.get(run.workspaceId) ?? run.workspaceId} hostLabel={props.host.label} compact={layout.compact} onOpenWorkspace={onOpenWorkspace} onOpenAgent={onOpenAgent} />
-              ))}
+        {filter !== "trains" ? visible.map(key => {
+          const rows = runs.filter(run => (!grouped || pendingGates(run).length) && bucketOf(run) === key);
+          if (!rows.length) return null;
+          return <View key={key} style={{ gap: 8 }}>
+            <SectionTitle theme={theme} title={t(`cards.dashboard.${key}`)} count={rows.length} />
+            <View style={{ borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, overflow: "hidden" }}>
+              {rows.map((run, index) => {
+                const state = progress(t, locale, run);
+                const color = toneColor(theme, state.tone);
+                const gate = run.gates.find(needsReview);
+                const status = gate ? gateText(gate).summary : run.gates.some(isWaiting) ? t("cards.section.waiting") : state.status;
+                const steps = mainSteps(run);
+                return <Pressable key={run.id} accessibilityRole="button" accessibilityState={{ selected: selected === run.id }}
+                  onPress={() => setSelected(run.id)}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 14, borderTopWidth: index ? 1 : 0,
+                    borderColor: theme.colors.border, backgroundColor: selected === run.id ? theme.colors.surface2 : theme.colors.surface1 }}>
+                  <ToneIcon tone={state.tone} color={color} />
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text numberOfLines={1} style={{ color: theme.colors.foreground, fontWeight: "600" }}>{runTitle(t,run)}</Text>
+                    <Text numberOfLines={1} style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{run.playbook.title} · {names.get(run.workspaceId) ?? shortId(run)}</Text>
+                    <Text numberOfLines={1} style={{ color, fontSize: 12 }}>{status}</Text>
+                  </View>
+                  {!narrow && !detail && !gate && steps.length ? <ProgressLine theme={theme} total={steps.length+1} position={state.position} marks={state.marks} color={color} moving={isMoving(state.tone)} /> : null}
+                  {!layout.compact ? <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{ago(t,run.updatedAt)}</Text> : null}
+                  {gate ? <Text style={{ color: theme.colors.accentForeground, backgroundColor: theme.colors.accent, padding: 8, borderRadius: 6 }}>{t("cards.row.review")}</Text> : <Icon name="ChevronRight" size={16} color={theme.colors.foregroundMuted} />}
+                </Pressable>;
+              })}
             </View>
-          </Raised>
-        ) : null}
+          </View>;
+        }) : null}
 
-        {waiting.length > 0 ? (
-          <Raised style={{ gap: 8 }}>
-            <SectionTitle theme={theme} icon="Clock" iconColor={theme.colors.foregroundMuted} title={t("cards.section.waiting")} count={waiting.length} description={t("cards.section.waitingHint")} />
-            <View style={{ borderRadius: 10, borderWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
-              {waiting.map(({ run, gate }, index) => (
-                <WaitingRow key={needsYouRowKey(run.id, gate.id)} theme={theme} run={run} gate={gate} first={index === 0} workspace={names.get(run.workspaceId) ?? run.workspaceId} hostLabel={props.host.label} compact={layout.compact} onOpenWorkspace={onOpenWorkspace} onOpenAgent={onOpenAgent} />
-              ))}
-            </View>
-          </Raised>
-        ) : null}
+        {!filter && !needle && deferred.length > 0 ? <DeferredLaunchRows theme={theme} launches={deferred} /> : null}
 
-        {deferred.length > 0 ? <DeferredLaunchRows theme={theme} launches={deferred} /> : null}
-
-        {reservations.length > 0 ? (
+        {!filter && !needle && reservations.length > 0 ? (
           <LaunchReservations
             theme={theme}
             launches={reservations}
@@ -701,7 +675,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
         ) : null}
 
         {/* Earlier groups stack above later ones, so a group's sort menu is not covered by the groups below it. */}
-        {grouped
+        {!grouped && filter !== "trains" ? null : grouped
           ? sections.map((section, sectionIndex) => {
               const open = !collapsedProjects.has(section.id);
               return (
@@ -757,7 +731,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
           />
         ))}
 
-        {overview.runs && groups.length === 0 && deferred.length === 0 ? (
+        {overview.runs && runs.length === 0 && (filter || needle || deferred.length === 0) ? (
           <View style={{ alignItems: "center", gap: 8, paddingVertical: 32 }}>
             <Icon name="Workflow" size={28} color={theme.colors.foregroundMuted} />
             {overview.runs.length === 0 ? (
@@ -779,7 +753,7 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
               </>
             ) : (
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, textAlign: "center" }}>
-                {showDone ? t("cards.empty.noRunsShort") : t("cards.empty.nothingRunning")}
+                {filter || needle ? t("cards.dashboard.empty") : t("cards.empty.nothingRunning")}
               </Text>
             )}
           </View>
@@ -788,6 +762,33 @@ export function PlaybooksScreen(props: PluginScreenProps & { store: OverviewStor
         )}
       </ScrollView>
       </View>
+      {detail ? (
+        <View key={detail.id} style={{ width: narrow ? "100%" : 440, borderLeftWidth: 1, borderColor: theme.colors.border, backgroundColor: theme.colors.surface1 }}>
+          <View style={{ padding: 14, flexDirection: "row", alignItems: "center", gap: 8 }}>
+            <Text style={{ flex: 1, color: theme.colors.foreground, fontSize: 17, fontWeight: "600" }}>{runTitle(t,detail)}</Text>
+            <Button theme={theme} label={t("cards.row.close")} onPress={() => setSelected(null)} />
+          </View>
+          <ScrollView contentContainerStyle={{ padding: 12, gap: 12 }}>
+            <Text style={{ color: theme.colors.foregroundMuted }}>{detail.playbook.title} · {shortId(detail)}</Text>
+            {pendingGates(detail).map((gate,index) => {
+              const common = { theme, run: detail, gate, first: index === 0, workspace: names.get(detail.workspaceId) ?? detail.workspaceId, hostLabel: props.host.label, compact: true, onOpenWorkspace, onOpenAgent };
+              const key = needsYouRowKey(detail.id,gate.id);
+              return needsReview(gate) ? <NeedsYouRow key={key} {...common} allRuns={allRuns} initiallyOpen /> : <WaitingRow key={key} {...common} />;
+            })}
+            <RunRow theme={theme} run={detail} compact first workspace={names.get(detail.workspaceId) ?? detail.workspaceId}
+              runs={new Map(allRuns.map(run => [run.id, run]))} openBlocks={expandedBlocksOf(expanded,detail.playbook.id)}
+              onToggleBlock={id => toggleExpanded("blocks", blockKey(detail.playbook.id,id))} onOpenWorkspace={onOpenWorkspace} onOpenAgent={onOpenAgent} />
+            {mainSteps(detail).map(step => {
+              const status = detail.steps[step.id]?.status ?? "pending";
+              return <View key={step.id} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+                <Icon name={status === "completed" ? "CheckCircle" : "Circle"} size={14} color={status === "completed" ? semanticColor(theme,"done") : theme.colors.foregroundMuted} />
+                <Text style={{ flex: 1, color: theme.colors.foreground }}>{stepTitle(step)}</Text>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>{statusText(t,status)}</Text>
+              </View>;
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
       {runForm && runnableProjects.length > 0 ? (
         <OverviewRunForm
           theme={theme}
@@ -977,6 +978,7 @@ function SectionTitle(props: { theme: Theme; title: string; count?: number; icon
 
 /** A pending gate: what it asks, where it is, and Review, which opens the gate's choices in place. */
 function NeedsYouRow(props: {
+  initiallyOpen?: boolean;
   theme: Theme;
   allRuns: RunSummary[];
   run: RunSummary;
@@ -990,7 +992,7 @@ function NeedsYouRow(props: {
 }) {
   const { theme, run, gate } = props;
   const { t } = useTranslation(messages);
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(props.initiallyOpen ?? false);
   const [deferring, setDeferring] = useState(false);
   const refresh = useStoreRefresh();
   const warning = semanticColor(theme, "waiting");
@@ -1132,6 +1134,7 @@ function SortMenu<K extends string>(props: {
   ariaLabel: (current: string) => string;
   options: ReadonlyArray<{ key: K; label: string; hint: string }>;
   value: K;
+  icon?: string;
   outline?: boolean;
   align?: "left" | "right";
   onChange(key: K): void;
@@ -1156,7 +1159,7 @@ function SortMenu<K extends string>(props: {
               : { flexDirection: "row", alignItems: "center", gap: 3, borderRadius: 6, paddingHorizontal: 6, paddingVertical: 2, backgroundColor: open ? theme.colors.surface2 : "transparent" }
           }
         >
-          <Icon name="ArrowDownUp" size={outline ? 16 : 11} color={theme.colors.foregroundMuted} />
+          <Icon name={props.icon ?? "ArrowDownUp"} size={outline ? 16 : 11} color={theme.colors.foregroundMuted} />
           <Text style={{ color: outline ? theme.colors.foregroundMuted : theme.colors.foreground, fontSize: outline ? 12 : 11, fontWeight: outline ? "600" : "400" }}>{current.label}</Text>
           <Icon name={open ? "ChevronUp" : "ChevronDown"} size={outline ? 14 : 11} color={theme.colors.foregroundMuted} />
         </Pressable>

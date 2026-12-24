@@ -51,14 +51,11 @@ describe("panel header and tabs", () => {
     // the tabs are where the geometry test above pins them
     expect(g.tabsTop).toBe(28 + 44 + 14);
   });
-  it("renders all three counts on one line, right-aligned with the buttons, in a column that does not shrink", () => {
-    const view = readFileSync(new URL("./panel-header-view.tsx", import.meta.url), "utf8");
+  it("moves the summary into selectable dashboard counters", () => {
     const overview = readFileSync(new URL("./overview.tsx", import.meta.url), "utf8");
-    expect(view).toMatch(/alignItems: "flex-end", flexShrink: 0/);
-    expect(overview).toContain('t("cards.summary.needsYou"');
-    expect(overview).toContain('t("cards.summary.working")');
-    expect(overview).toContain('t("cards.summary.done")');
-    expect(overview).not.toMatch(/numberOfLines=\{layout\.compact \? undefined : 1\}/);
-    expect(overview).not.toContain('position: "absolute", right: pad');
+    expect(overview).toContain("buckets.map(key =>");
+    expect(overview).toContain("accessibilityState={{ selected: filter === key }}");
+    expect(overview).toContain("setFilter(filter === key ? null : key)");
+    expect(overview).not.toContain("summary={summaryGroup}");
   });
 });

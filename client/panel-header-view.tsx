@@ -11,7 +11,7 @@ import type { Theme } from "./theme";
  * pitch on the left, `actions` (the header buttons) on the right. The tagline is left out on a
  * compact layout.
  */
-export function PanelHeader(props: { theme: Theme; compact: boolean; actions?: ReactNode; summary?: ReactNode }) {
+export function PanelHeader(props: { theme: Theme; compact: boolean; hideTagline?: boolean; actions?: ReactNode; summary?: ReactNode }) {
   const { theme } = props;
   const { t } = useTranslation(messages);
   const pad = headerPad(props.compact);
@@ -27,7 +27,7 @@ export function PanelHeader(props: { theme: Theme; compact: boolean; actions?: R
       </View>
       <View style={{ flex: 1, minWidth: 120, gap: HEADER.textGap }}>
         <Text accessibilityRole="header" numberOfLines={1} style={{ color: theme.colors.foreground, fontSize: props.compact ? HEADER.titleSizeCompact : HEADER.titleSizeWide, fontWeight: "700" }}>{t("title")}</Text>
-        {props.compact ? null : (
+        {props.compact || props.hideTagline ? null : (
           <Text numberOfLines={2} style={{ color: theme.colors.foregroundMuted, fontSize: HEADER.taglineSize }}>{t("panel.tagline")}</Text>
         )}
       </View>
