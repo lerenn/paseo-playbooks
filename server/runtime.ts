@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { PolicyGuard, appendEvidence, boundary, requireProvider, type Binding, type ScriptChannel } from "./capabilities";
 import type { StepDiscovery } from "./step-discovery";
 import { runTreeIds } from "./run-tree";
 import { enablePlanningOnly, guardDecider, guardPlanning } from "./planning-only";
@@ -397,6 +399,8 @@ interface PendingKickoff {
 }
 
 interface Reservation {
+  binding?: Binding;
+  requiredCapability?: string;
   /** Manager conversation lives independently of the execution workspace. */
   callerId?: string;
   runId: string;
@@ -743,6 +747,7 @@ export class Runtime {
   private readonly startsInFlight = new Map<string, { runId: string; projectId?: string | null; playbook?: Playbook }>();
   private readonly launchShutdown = new AbortController();
   private readonly launchJobs = new Map<string, LaunchJob>();
+  retainedLaunch(id: string) { return structuredClone(this.launchJobs.get(id)) }
   private loadingLaunchJobs?: Promise<void>;
   private deferredTimer: ReturnType<typeof setInterval> | null = null;
   private readonly checkingDeferred = new Map<"run" | "check", Promise<void>>();
@@ -763,6 +768,7 @@ export class Runtime {
   /** Script steps in flight, by attempt id: the running check, or the timer of the next one. */
   /** Refill pass runs being created right now in this process (their reservation may not exist yet). */
   private readonly startingPasses = new Set<string>();
+  private readonly channels = new Map<string, ScriptChannel>();
   private readonly scripts = new Map<string, { child: ChildProcess | null; next: ReturnType<typeof setTimeout> | null }>();
   /** What a script attempt's checks printed, by attempt id: the running check's live tail and the last few checks. In memory only; dropped when the attempt stops. */
   private readonly scriptLive = new Map<string, ScriptLive>();
@@ -821,10 +827,23 @@ export class Runtime {
   private eventScan: { startedAt: number } | null = null;
   private eventsTimer: ReturnType<typeof setInterval> | null = null;
 
+  private guarded(run?: Run) {
+    return !!run && (!!run.requiredCapability || !!run.playbook.requiredCapability || this.guard.provider?.governs(run) === true);
+  }
+  private evidence(run: Run, step: string) {
+    this.store.requireExecutable(run.id);
+    return this.guarded(run) ? this.guard.provider?.evidence?.(run, step) ?? "" : "";
+  }
+  private launch(id?: string) {
+    const provider = requireProvider(this.guard.provider, id);
+    if (!provider.launch) throw new UserError("Required launch capability absent");
+    return provider.launch;
+  }
   constructor(
     private readonly store: RunStore,
     private readonly options: { dataDir?: string; debounceMs?: number; pollMs?: number; /** Tests: period of the idle cleanup tick (default 10 min). */ cleanupIntervalMs?: number; wakeGapMs?: number; /** Tests: how long a failed run's worktree is kept (default 24h). */ failedRetentionMs?: number; /** Tests: the used fraction of the volume holding the worktrees. */ diskUsedFraction?: (dir: string) => Promise<number>; admissionTimeoutMs?: number; /** How long one archive_workspace call is awaited (default 30 s, or PLAYBOOKS_ARCHIVE_TIMEOUT_MS). */ archiveTimeoutMs?: number; /** Tests: false keeps the old manual flow (the plugin starts no ready agent step by itself). */ autoStartAgents?: boolean; /** Tests: the grace period of a ProjectPlaybooksManager subagent's workspace archive when the project sets none. */ subagentArchiveAfterMs?: number; /** Tests: the open PRs of a project (default: `gh pr list`). */ listOpenPrs?: (dir: string, repo: string | null) => Promise<OpenPr[]>; /** Tests: the checks a base branch's ruleset requires (default: `gh api`). */ rulesetChecks?: (repo: string, base: string) => Promise<string[]>; /** Tests: sessions reloaded at once after a plugin update (default 4). */ reloadConcurrency?: number; /** Tests: pause after each reload (default 20 ms). */ reloadPauseMs?: number; /** Tests: debounce of the immediate re-check of held runs when capacity frees (default 250 ms). */ limitKickMs?: number; stepReadinessMs?: number; workspaceRetryDelaysMs?: readonly number[] } = {},
     private readonly discovery?: StepDiscovery,
+    private readonly guard = new PolicyGuard(),
   ) {
     const dir = options.dataDir ?? path.dirname(store.dir);
     this.worktreesDir = path.join(dir, "worktrees");
@@ -1097,6 +1116,7 @@ export class Runtime {
     for (const timer of this.subagentArchiveTimers.values()) clearTimeout(timer);
     this.subagentArchiveTimers.clear();
     for (const id of [...this.scripts.keys()]) this.stopScript(id);
+    this.guard.provider?.dispose?.();
     if (this.limitKick) clearTimeout(this.limitKick);
     return Promise.all([Promise.allSettled(this.checkingDeferred.values()), this.archiveLoop.then(() => this.store.close()), this.bus.close(), this.sessions.flush(), this.usageLedger.flush(), this.usageLog.flush()]).then(() => undefined);
   }
@@ -1142,6 +1162,7 @@ export class Runtime {
   }
 
   private async reconcileRun(run: Run): Promise<void> {
+    if (this.store.heldForLocalWork(run.id)) return;
     {
       if (run.status === "boarding" || (isPipeline(run) && !isTerminal(run.status) && (run.playbook.singleton?.stages.length ?? 0) === 0)) {
         // Boarding runs and singleton runs of v0.30.0 were replaced by pipelines.
@@ -1233,18 +1254,27 @@ export class Runtime {
         throw new UserError("Checkout or authorization changed before continuation. Repeat review.");
       }
     }
+    const active = engine.currentAttempt(run, stepId);
+    if (active?.capabilityReceipt) this.guardDispatch(runId, stepId, agentId, active.n);
     await send();
   }
 
-  private guardDispatch(runId: string, stepId: string, agentId: string, attemptNo: number) {
+  private guardDispatch(runId: string, stepId: string, agentId: string, attemptNo: number, first = false) {
+    this.store.requireExecutable(runId);
     const run = this.store.get(runId);
     if (!run) throw new UserError("Unknown run before dispatch");
+    if (run.steps[stepId]?.attempts.at(-1)?.reviewReceipt) engine.requireReview(run, stepId, nowIso(), true);
     guardPlanning(run, stepId);
-    if (!run.planningOnly && !run.steps[stepId]?.attempts.at(-1)?.reviewReceipt) return;
+    const admitted = this.evidence(run, stepId);
+    if (!this.guarded(run) && !admitted && !run.planningOnly && !run.steps[stepId]?.attempts.at(-1)?.reviewReceipt) return;
     const state = run.steps[stepId];
     if (state?.status !== "running" || state.attempts.at(-1)?.agentId !== agentId || state.attempts.at(-1)?.n !== attemptNo) {
       throw new UserError("Guarded step: stale dispatch");
     }
+    if (state.attempts.at(-1)?.capabilityReceipt && !this.guard.provider?.dispatch)
+      throw new UserError("Attempt dispatch proof absent");
+    if (this.guarded(run) && !this.guard.provider?.dispatch) throw new UserError("Worker dispatch unavailable");
+    this.guard.provider?.dispatch?.(run, stepId, agentId, attemptNo, first);
   }
 
   /** A model move and provider failover can race for the same attempt. Both
@@ -2007,6 +2037,7 @@ export class Runtime {
 
   /** Hands a run whose manager cannot call the plugin's tools to a new manager from the playbook's tier. */
   private async replaceManagerWithoutTools(runId: string, managerId: string, tool: string): Promise<boolean> {
+    if (this.guarded(this.store.get(runId))) return false;
     const run = this.store.get(runId);
     if (!run || run.managerAgentId !== managerId) return false;
     const replacement = await this.createReplacementManager(run.workspaceId, run.playbook).catch((error: unknown) => {
@@ -2093,6 +2124,7 @@ export class Runtime {
   }
 
   async adoptRun(agent: { id: string; workspaceId: string | null }, runId: string, takeOver = false, expectedManagerId?: string) {
+    if (this.guarded(this.store.get(runId))) throw new UserError("Protected launch caller and attempt are immutable");
     const run = this.store.get(runId);
     if (!run) throw new UserError("Unknown run.");
     if (this.stepRunOf(agent.id) || this.deciderOf(agent.id)) throw new UserError("A worker cannot adopt runs.");
@@ -2103,6 +2135,7 @@ export class Runtime {
   }
 
   private async transferManager(runId: string, agentId: string, takeOver: boolean, expected: string | undefined, requireExpected: boolean) {
+    if (this.guarded(this.store.get(runId))) throw new UserError("Protected launch caller and attempt are immutable");
     return this.managerOperation(runId, async () => {
       await this.store.mutate(runId, async run => {
         if (!isActive(run) || run.archivedAt || isManagerless(run)) throw new UserError("Only active managed runs or pipelines can be adopted.");
@@ -2557,7 +2590,15 @@ export class Runtime {
     const runId = options.inPlaceLaunchId ?? reservation?.runId ?? `run_${shortId()}`;
     const pinned = options.verifiedLaunchId ? reservation?.verifiedLaunch : undefined;
     const verifiedBase = options.external?.checkout ?? (pinned ? { sha: pinned.sha, ref: pinned.ref ?? pinned.sha } : undefined);
-    const created = playbook.isolation.mode === "worktree" ? await this.createRunWorktree(runId, playbook, repo, reservation?.branch ?? null, verifiedBase) : undefined;
+    const boundJob = this.launchJobs.get(runId);
+    const requirement = this.guard.resolve(workspace.projectId, playbook, inputs, reservation?.requiredCapability);
+    const isGuarded = !!requirement || !!reservation?.binding;
+    if (isGuarded) {
+      if (!boundJob || !reservation?.binding || boundJob.status !== "starting" || boundJob.workspaceId !== workspace.id ||
+        manager.id !== reservation.binding.caller || playbook.managerMode !== "caller" || !(await this.verifyBinding(boundJob)))
+        throw new UserError("Protected launch independent admission required");
+    }
+    const created = !isGuarded && playbook.isolation.mode === "worktree" ? await this.createRunWorktree(runId, playbook, repo, reservation?.branch ?? null, verifiedBase) : undefined;
     const worktree = created && (options.external ? { ...created.worktree, sourceRepo: repo } : created.worktree);
     // The run's rules are the base branch's as of now, read from its own worktree: no need to fast-forward the workspace.
     const chosen = options.external ? { playbook, definition: options.external.definition } : verifiedBase
@@ -2610,9 +2651,18 @@ export class Runtime {
         throw new UserError("The launch claim or prerequisites changed in the selected checkout. Revalidate this launch.");
       if (reservation?.checkedAttempt && reservation.parent)
         this.assertClaimedChild(reservation.parent, reservation.runId, reservation.checkedAttempt, run.inputs, playbook);
+      if (isGuarded && boundJob) {
+        const id = reservation?.requiredCapability;
+        if (!id || requirement?.id !== id) throw Error("Reservation lost its required capability");
+        run.requiredCapability = id;
+        await this.launch(id).start(boundJob, run);
+        await this.guard.before(id, boundary(run));
+        await this.verifyBinding(boundJob);
+      }
       await this.store.create(run);
       if (this.launchJobs.has(run.id)) await this.announceLaunch(run.id, "saved");
     } catch (error) {
+      if (isGuarded) this.guard.provider?.close?.(runId);
       if (worktree) await this.dropWorktree(runId, worktree, repo, true).catch(() => undefined);
       throw error;
     } finally {
@@ -2887,6 +2937,9 @@ export class Runtime {
    * origin/<branch>; when the playbook there is invalid (or missing), the workspace checkout is the source, said in `note`.
    */
   async refreshScripts(runId: string, reason: string, by: string): Promise<RefreshResult> {
+    if (this.guarded(this.store.get(runId))) throw new UserError("Protected launch caller and attempt are immutable");
+    this.store.requireExecutable(runId);
+
     if (this.restricting.has(runId) || this.store.get(runId)?.planningOnly) {
       throw new UserError("Planning only: the pinned definition and scripts cannot be refreshed");
     }
@@ -4213,6 +4266,7 @@ export class Runtime {
   private async driveFanoutsOf(listed: Run): Promise<void> {
     if (this.store.get(listed.id)?.planningOnly) return;
     {
+      if (this.store.heldForLocalWork(listed.id)) return;
       for (const stepId of engine.readyFanouts(listed)) {
         const begun = await this.store.mutate(listed.id, (current) => {
           if (current.steps[stepId]!.status !== "ready" || isPaused(current)) return null;
@@ -4672,6 +4726,7 @@ export class Runtime {
   /** Starts the ready hand-off steps of every active, unpaused run: each hands a job to its singleton's pipeline. */
   private async startHandoffs(): Promise<void> {
     for (const run of this.store.list()) {
+      if (this.store.heldForLocalWork(run.id)) continue;
       if (!isActive(run) || isPaused(run) || isPipeline(run)) continue;
       // A restart may fall between saving the pipeline job and receiving its acknowledgement.
       for (const step of run.playbook.steps) {
@@ -4701,6 +4756,7 @@ export class Runtime {
     const run = this.store.get(runId)!;
     guardPlanning(run, stepId);
     const step = engine.stepDef(run, stepId);
+    if (this.guarded(run)) throw new UserError("Protected run has no handoff authority");
     const loaded = await loadPlaybooks(run.workspaceDir, { projectId: run.projectId });
     const entry = lookup(loaded.entries, step.handoff ?? "");
     if (!entry?.playbook) throw new UserError(entry ? `playbook "${step.handoff}" is invalid: ${entry.errors[0] ?? ""}` : `no playbook "${step.handoff}" in ${run.workspaceDir}`);
@@ -4828,6 +4884,7 @@ export class Runtime {
 
   /** Creates the singleton's shared workspace from its branch, and its pipeline run there. */
   private async createPipeline(playbook: Playbook, projectId: string, sourceDir: string, owner?: string): Promise<Run> {
+    if (this.guard.resolve(projectId, playbook, {})) throw new UserError("Required capability needs a bound launch");
     const base = playbook.singleton?.branch ?? (await defaultBranch(sourceDir)) ?? undefined;
     if (base) assertBranchName(base, "singleton.branch");
     // Branch off origin's copy: the source checkout's local branch may be far behind.
@@ -5348,6 +5405,7 @@ export class Runtime {
   /** Starts the ready script steps of every active, unpaused run: the plugin runs them, not the manager. */
   private async startScripts(): Promise<void> {
     for (const run of this.store.list()) {
+      if (this.store.heldForLocalWork(run.id)) continue;
       if (!isActive(run) || isPaused(run)) continue;
       for (const stepId of engine.readyScripts(run)) {
         if (await this.rateCheck(this.store.get(run.id) ?? run, "", false)) break;
@@ -5368,6 +5426,7 @@ export class Runtime {
 
   /** Runs the script once in the run's worktree. "Not yet" schedules the next check; anything else ends the attempt. */
   private runCheck(runId: string, stepId: string, attemptId: string, trigger: string): void {
+    if (this.store.heldForLocalWork(runId)) return;
     const run = this.store.get(runId);
     const attempt = run?.steps[stepId]?.attempts.at(-1);
     if (!run || attempt?.agentId !== attemptId || run.steps[stepId]!.status !== "running") return this.stopScript(attemptId);
@@ -5398,15 +5457,28 @@ export class Runtime {
     const resultCapture = new ScriptResultCapture();
     /** The `where: workspace` fallback line, kept out of stdout (the script's result is read from it); shown in the check's tail. */
     let note = "";
+    let channel: ScriptChannel | undefined;
     let settled = false;
     const live = this.scriptLive.get(attemptId) ?? { runningSince: null, trigger: null, tail: "", checks: [] };
     this.scriptLive.set(attemptId, live);
     live.runningSince = nowIso();
     live.trigger = trigger;
     live.tail = "";
+    const selectedCheck = this.guarded(run) && this.guard.provider?.script?.(run, stepId) === true;
+    if (this.guarded(run) && !selectedCheck) return;
     const done = (exit: { code: number | null; signal: string | null }, spawnError?: string) => {
       if (settled) return;
       settled = true;
+      if (selectedCheck && !channel) return; // Failed admission cannot settle a claimed attempt.
+      if (channel) {
+        if (!channel.finish(!spawnError && (exit.code === 0 || (exit.code === 75 && !!step.pollMs)) && !exit.signal, resultCapture.result())) {
+          spawnError = "Script evidence unavailable. Reconcile this attempt with its owner.";
+          stdout = stderr = live.tail = "";
+          channel.stop();
+          return; // Hold the original slot. Never schedule a check on uncertain exit.
+        }
+        if (this.channels.get(attemptId) === channel) this.channels.delete(attemptId);
+      }
       slot.child = null;
       // Stopped (canceled, reset by a goto, timed out): whoever stopped it owns the attempt now.
       if (this.scripts.get(attemptId) !== slot) return;
@@ -5441,7 +5513,33 @@ export class Runtime {
         : { file: path.isAbsolute(step.script!) ? step.script!
           : refreshed && existsSync(refreshed) ? refreshed : inWorktree && existsSync(inWorktree) ? inWorktree : path.join(run.workspaceDir, step.script!) };
       if ("error" in resolved) return done({ code: null, signal: null }, resolved.error);
-      const scriptFile = resolved.file;
+      const cwd = engine.workDir(run);
+      const env = selectedCheck ? {} : scriptEnv(run, stepId, attempt, this.scriptFeedback.get(attemptId) ?? null);
+      let scriptFile = resolved.file;
+      if (selectedCheck) {
+        const baseline = JSON.stringify([run.playbook, run.inputs, run.scripts, attempt.inputs, attempt.n, attempt.checks]);
+        const current = () => {
+          const latest = this.store.get(runId);
+          const state = latest?.steps[stepId], live = state?.attempts.at(-1);
+          if (!latest || !live || !isActive(latest) || isPaused(latest) || latest.held.includes(stepId) || latest.planningOnly ||
+            this.store.heldForLocalWork(runId) || state?.status !== "running" || live.agentId !== attemptId ||
+            this.scripts.get(attemptId) !== slot || latest.managerAgentId !== run.managerAgentId ||
+            latest.callerManagerId !== run.callerManagerId || latest.projectId !== run.projectId ||
+            latest.workspaceId !== run.workspaceId || engine.workDir(latest) !== cwd ||
+            JSON.stringify([latest.playbook, latest.inputs, latest.scripts, live.inputs, live.n, live.checks]) !== baseline) return;
+          return latest;
+        };
+        if (!current() || step.where === "workspace" || !this.guard.provider?.open) throw Error("Script capability unavailable");
+        const selected = this.guard.provider.open({ run, root: cwd, step: stepId, attempt: attemptId, script: step.script!, file: scriptFile, env, current });
+        if (!selected?.channel?.selected || !selected.file || !current()) {
+          selected?.channel?.stop();
+          throw Error("Script capability refused");
+        }
+        scriptFile = selected.file;
+        channel = selected.channel;
+        this.channels.set(attemptId, channel);
+      }
+      if (selectedCheck && !existsSync(scriptFile)) return done({ code: null, signal: null }, "Script file unavailable");
       if (!existsSync(scriptFile)) {
         // Fail fast with where it looked, instead of a bare ENOENT: a checkout behind origin is the usual cause.
         const dir = engine.workDir(run);
@@ -5449,11 +5547,12 @@ export class Runtime {
           done({ code: null, signal: null }, `script file not found: ${scriptFile} (workspace ${dir}, head ${sha}); the workspace checkout may be behind origin or the path is wrong`));
         return;
       }
-      const launch = scriptLaunch(scriptFile, { platform: process.platform, interpreter: step.interpreter, env: process.env, exists: existsSync });
+      const childEnv = channel?.env ?? env;
+      const launch = scriptLaunch(scriptFile, { platform: process.platform, interpreter: step.interpreter, env: channel ? childEnv : process.env, exists: existsSync });
+      this.store.requireExecutable(runId);
+      if (channel && !channel.current()) throw Error("Script admission withdrawn");
       const { child, fallback } = runInWorkspace(step.where, launch.command, launch.args, {
-        cwd: engine.workDir(run),
-        env: scriptEnv(run, stepId, attempt, this.scriptFeedback.get(attemptId) ?? null),
-        stdio: ["ignore", "pipe", "pipe"],
+        cwd, env: childEnv, stdio: channel ? ["ignore", "pipe", "pipe", "pipe"] : ["ignore", "pipe", "pipe"],
       });
       // Once per attempt, in the step's own output (its checks' tails and the live tail), not only in the log.
       if (fallback && !live.noted) {
@@ -5471,10 +5570,16 @@ export class Runtime {
         stderr = tailOf(stderr + chunk.toString());
         live.tail = tailOf(live.tail + chunk.toString());
       });
-      child.on("error", (error) => done({ code: null, signal: null }, errorText(error)));
-      child.on("close", (code, signal) => done({ code, signal }));
+      if (!channel?.selected) {
+        child.on("error", (error) => done({ code: null, signal: null }, errorText(error)));
+        child.on("close", (code, signal) => done({ code, signal }));
+      }
+      if (channel) {
+        try { channel.bind(child.stdio[3], child, code => done({ code, signal: null })); }
+        catch { channel.stop(); stopScriptProcess(child); }
+      }
     } catch (error) {
-      done({ code: null, signal: null }, errorText(error));
+      done({ code: null, signal: null }, selectedCheck ? "Private script launch refused" : errorText(error));
     }
   }
 
@@ -5656,6 +5761,8 @@ export class Runtime {
   /** Kills a script's running check and drops its next one. */
   private stopScript(attemptId: string): void {
     const slot = this.scripts.get(attemptId);
+    this.channels.get(attemptId)?.stop();
+    this.channels.delete(attemptId);
     this.scripts.delete(attemptId);
     this.scriptFeedback.delete(attemptId);
     this.scriptLive.delete(attemptId);
@@ -5973,6 +6080,7 @@ export class Runtime {
   }
 
   async startStep(managerId: string, runId: string, stepId: string, brief: string, model?: ModelChoice): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
+    this.store.requireExecutable(runId);
     // managerId "": the plugin itself, for a run with no manager (manager.mode: none); its step agents are top-level agents of the workspace.
     let run = managerId === "" ? this.store.get(runId)! : this.ownedRun(managerId, runId);
     if (this.restricting.has(runId)) throw new UserError("Planning only: activation in progress");
@@ -6024,8 +6132,14 @@ export class Runtime {
   }
 
   private async startStepNow(managerId: string, run: Run, step: Step, brief: string, model?: ModelChoice, fallback?: PaceFallback): Promise<{ agentId: string; attempt: number; target: string; skipped?: string[] }> {
+    this.store.requireExecutable(run.id);
     const stepId = step.id;
     const role = run.playbook.roles[step.role!]!;
+    const evidence = this.evidence(run, stepId);
+    const recheck = (current: Run) => {
+      if (this.evidence(current, stepId) !== evidence)
+        throw new UserError("Required evidence changed before dispatch");
+    };
     // The manager's model, else the one restart_run left for this step, else the role's chain.
     const chosen = model ?? run.steps[stepId]!.nextModel ?? undefined;
     const skips: string[] = [];
@@ -6055,6 +6169,7 @@ export class Runtime {
     const reentryContext = step.reuseAgentOnReentry ? await this.stepReentryContext(run, config) : undefined;
     const createAgent = async (replaces?: string) => {
       guardPlanning(this.store.get(run.id)!, stepId);
+      recheck(this.store.get(run.id)!);
       return this.createStepAgent(run, stepId, attemptNo,
         withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
         `${run.playbook.title} · ${role.title} #${attemptNo}`, replaces);
@@ -6088,6 +6203,8 @@ export class Runtime {
     if (!live || !isStepLive(live, stepId) || isPaused(live) || live.steps[stepId]?.status !== "ready") {
       throw new UserError(`step "${stepId}" is no longer waiting to start`);
     }
+    this.store.requireExecutable(live.id);
+    recheck(live);
     let agent = reused ? resumeRef : await createAgent();
     let started: ReturnType<typeof engine.startAttempt>;
     const why = fallback ? "pace_fallback" : chosen ? "model" : "chain";
@@ -6103,6 +6220,7 @@ export class Runtime {
         if (reviewed?.fingerprint !== currentReview?.fingerprint) {
           throw new UserError("Authorization changed while the worker was starting.");
         }
+        recheck(current);
         const begun = engine.startAttempt(current, stepId, {
           agentId: agent.id, brief, now: nowIso(), readonlySnapshot: snapshot, guardUnarmed,
           reportToken: reused ? randomBytes(16).toString("hex") : undefined,
@@ -6118,6 +6236,7 @@ export class Runtime {
           engine.noteEvent(current, "provider_pace_fallback", stepId, note, attempt.startedAt);
         }
         if (fallbackReason) engine.noteEvent(current, "step_reentry_fallback", stepId, `attempt ${attemptNo}: ${fallbackReason}`, attempt.startedAt);
+        this.guard.beforeAttempt(current, stepId, agent.id, attemptNo);
         return begun;
       });
     } catch (error) {
@@ -6167,8 +6286,9 @@ export class Runtime {
           throw error;
         }
       }
-      this.guardDispatch(run.id, stepId, target.id, attemptNo);
-      await target.send(continuation ?? prompt);
+      this.guardDispatch(run.id, stepId, target.id, attemptNo, !continuation);
+      recheck(this.store.get(run.id)!);
+      await target.send(appendEvidence(continuation ?? prompt, evidence));
       const current = this.store.get(run.id);
       const attempt = current?.steps[stepId]?.attempts.at(-1);
       if (!material || !current || !isActive(current) || current.archivedAt ||
@@ -6345,6 +6465,7 @@ export class Runtime {
   }
 
   async completeStep(managerId: string, runId: string, stepId: string, input: { outcome: string; summary?: string; outputs?: Record<string, unknown> }): Promise<Run> {
+    this.store.requireExecutable(runId);
     const run = this.ownedRun(managerId, runId);
     const stepState = run.steps[stepId];
     const autoApplied = run.playbook.steps.find((candidate) => candidate.id === stepId)?.autoComplete;
@@ -7165,6 +7286,7 @@ export class Runtime {
     const config = await this.stepAgentConfig(run, step, isManagerless(run) ? MANAGERLESS_STEP_TOOL_NAMES : STEP_TOOL_NAMES, model);
     const role = run.playbook.roles[step.role]!;
     guardPlanning(this.store.get(runId)!, stepId);
+    this.evidence(this.store.get(runId)!, stepId);
     const agent = await this.createStepAgent(run, stepId, attempt.n,
       withCodexQuestionGuidance({ ...config, systemPrompt: stepSystemPrompt(run.playbook, step, role, run) }),
       `${run.playbook.title} · ${role.title} #${attempt.n}`);
@@ -7176,7 +7298,8 @@ export class Runtime {
     const prompt = [attempt.prompt, handover, message.trim() ? `Message from the Playbook Manager:\n${message.trim()}` : ""].filter(Boolean).join("\n\n");
     engine.requireReview(this.store.get(runId)!, stepId, nowIso(), true);
     this.guardDispatch(runId, stepId, agent.id, attempt.n);
-    await agent.send(withPreamble(prompt, this.store.get(runId)!));
+    await agent.send(appendEvidence(withPreamble(prompt, this.store.get(runId)!),
+      this.evidence(this.store.get(runId)!, stepId)));
     this.armTimeout(this.store.get(runId)!, stepId);
     if (oldAgent !== agent.id) await this.archiveStepAgent(oldAgent);
     return { agentId: agent.id, target: config.provider ?? "" };
@@ -7229,6 +7352,8 @@ export class Runtime {
     model?: ModelChoice,
     refresh?: { reason: string },
   ): Promise<{ run: Run; newManager: boolean; refreshed?: RefreshResult }> {
+    if (this.guarded(this.store.get(runId))) throw new UserError("Protected launch caller and attempt are immutable");
+    this.store.requireExecutable(runId);
     const run = this.store.get(runId);
     if (!run) throw new UserError(`unknown run "${runId}"`);
     if (run.planningOnly && (refresh || takeOver || (workspaceId && workspaceId !== run.workspaceId) ||
@@ -7577,6 +7702,7 @@ export class Runtime {
 
   /** A manager-only CAS handoff. Creation is unprompted until the binding is durable. */
   async recoverManager(runId: string, expectedManagerId: string, reason: string, target?: string, outcome?: string, auto = false) {
+    if (this.guarded(this.store.get(runId))) throw new UserError("Protected launch caller and attempt are immutable");
     return this.managerOperation(runId, async () => {
       this.recoveringManagers.add(expectedManagerId);
       let result;
@@ -7660,6 +7786,7 @@ export class Runtime {
    * failing. Steps whose agents went with it end as lost; the new manager retries them.
    */
   private async adoptOrphanedRun(runId: string, parentId: string | null): Promise<boolean> {
+    if (this.guarded(this.store.get(runId))) return false;
     const run = this.store.get(runId)!;
     const replacement = await this.createReplacementManager(run.workspaceId, run.playbook).catch((error: unknown) => {
       console.error(`[playbooks] could not hand run ${runId} to a new manager:`, errorText(error));
@@ -7712,6 +7839,7 @@ export class Runtime {
     if (!found) throw new UserError("you are not the current attempt of any playbook step");
     this.checkReportedOutcomes(found.run, found.stepId, report.outputs);
     const attemptNo = await this.store.mutate(found.run.id, (current) => {
+      this.evidence(current, found.stepId);
       engine.recordReport(current, agentId, report, nowIso(), attemptToken);
       if (repairNote) engine.noteEvent(current, "report_repaired", found.stepId, repairNote, nowIso());
       return engine.currentAttempt(current, found.stepId)!.n;
@@ -8012,7 +8140,8 @@ export class Runtime {
     this.guardDispatch(runId, stepId, agent.id, attempt.n);
     try {
       await this.sendStepContinuation(runId, stepId, agent.id, () =>
-        agent.send(withPreamble(attempt.prompt, this.store.get(runId)!)).catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error))));
+        agent.send(appendEvidence(withPreamble(attempt.prompt, this.store.get(runId)!),
+          this.evidence(this.store.get(runId)!, stepId))).catch((error: unknown) => console.error(`[playbooks] could not brief ${agent.id}:`, errorText(error))));
     } catch (error) {
       await this.archiveStepAgent(agent.id).catch(() => undefined);
       if (!(error instanceof UserError || error instanceof engine.EngineError)) throw error;
@@ -8760,6 +8889,7 @@ export class Runtime {
     const workspace = input.workspaceId ? await this.lookupWorkspace(input.workspaceId) : input.project ? await this.projectCheckout(input.project) : null;
     if (!workspace) throw new UserError(input.workspaceId ? "workspace not found" : "project not found");
     const workspaceDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
+    this.guard.resolve(workspace.projectId, { id: input.playbook }, input.inputs);
     const prior = input.requestKey && await this.readInPlaceLaunch(input.requestKey);
     if (prior && prior.workspaceId !== workspace.id) throw new UserError("This request_id belongs to another workspace.");
     const prepared = input.checkout ? await this.prepareExternalLaunch(workspaceDir, input.checkout, workspace.projectId, prior?.checkout) : undefined;
@@ -8768,6 +8898,7 @@ export class Runtime {
     const entry = lookup(entries, input.playbook);
     if (!entry?.playbook) throw new UserError(entry ? `playbook "${input.playbook}" is invalid:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}"`);
     const playbook = { ...entry.playbook, managerMode: background?.managerMode ?? entry.playbook.managerMode };
+    if (this.guard.resolve(workspace.projectId, playbook, input.inputs) && (input.sameWorkspace || input.agentId || input.child || playbook.singleton)) throw Error("A reserved capability requires original admission");
     const after = [...(playbook.startAfter ?? []), ...(input.after ?? background?.after ?? [])];
     const checkedChild = input.child?.attemptId && playbook.startClaim && playbook.startAfter?.length === 1 &&
       after.length === 1 && "check" in after[0]! ? input.child : null;
@@ -9056,6 +9187,14 @@ export class Runtime {
           this.launchJobs.set(job.runId, job);
           if (this.store.get(job.runId)) continue;
           if (this.launchShutdown.signal.aborted) return;
+          if (job.status === "preparing" && (job.reservation.binding || job.reservation.requiredCapability || job.reservation.playbook.requiredCapability)) {
+            // The provider may already have consumed its claim, even without a workspace ID.
+            await this.saveLaunchJob({
+              ...job, status: "recovery-required",
+              error: "Protected launch preparation was interrupted. Reconcile the original claim and workspace before recovery.",
+            });
+            continue;
+          }
           if (job.status === "preparing") {
             void this.runLaunchJob(job).catch((error: unknown) =>
               console.warn(`[playbooks] launch ${job.runId} needs attention:`, errorText(error)));
@@ -9105,7 +9244,24 @@ export class Runtime {
     }
   }
 
+  private async verifyBinding(job: LaunchJob) {
+    const r = job.reservation;
+    const required = this.guard.resolve(r.projectId, r.playbook, r.inputs, r.requiredCapability);
+    if (!r.binding && !required) return;
+    if (!r.binding || !r.requiredCapability || r.binding.capability !== r.requiredCapability) throw Error("Missing required binding");
+    const owner = this.launch(r.requiredCapability), p = owner.check(job);
+    if (p.runId !== job.runId || r.runId !== job.runId || p.caller !== r.callerId ||
+      p.capability !== r.requiredCapability || !job.requestKey || !isDeepStrictEqual(p, r.binding)) {
+      throw new UserError("Protected launch binding changed");
+    }
+    const agent = (await this.api().agents.ref(p.caller).refresh())?.agent;
+    if (!agent || agent.archivedAt || agent.id !== p.caller || this.launchShutdown.signal.aborted ||
+      !isDeepStrictEqual(owner.check(job), p)) throw new UserError("Protected launch caller unavailable");
+    return owner;
+  }
+
   private async checkDeferredStart(job: LaunchJob, deferred: NonNullable<LaunchJob["deferred"]>): Promise<void> {
+    await this.verifyBinding(job);
     const blockers: LaunchBlocker[] = [];
     let impossible = false;
     const states = [...deferred.states];
@@ -9135,6 +9291,7 @@ export class Runtime {
       if (impossible || !checksDue) continue;
       const { name, inputs } = condition.check;
       try {
+        await this.verifyBinding(job);
         const { result, intervalMs } = await runStartCheck(path.dirname(this.worktreesDir), name, {
           requestId: job.runId, projectId: job.reservation.projectId, inputs, state: states[index],
         }, this.launchShutdown.signal);
@@ -9158,6 +9315,7 @@ export class Runtime {
     }
     await this.changeLaunchJob(job.runId, async () => {
       if (this.launchShutdown.signal.aborted || this.launchJobs.get(job.runId) !== job) return;
+      await this.verifyBinding(job);
       const status = impossible ? "blocked" : blockers.length > 0 ? "deferred" : "preparing";
       const next = {
         ...job, status, blockers: blockers.slice(0, 20),
@@ -9317,6 +9475,7 @@ export class Runtime {
     const signal = this.launchShutdown.signal;
     const beforeDispatch = async () => {
       signal.throwIfAborted();
+      await this.verifyBinding(job);
       await this.saveLaunchJob({ ...job, workspaceId, status: "starting" });
       dispatching = true;
       await setStartup("starting");
@@ -9324,9 +9483,23 @@ export class Runtime {
     };
     try {
       signal.throwIfAborted();
+      // Admission belongs to the saved launch. Record a refusal against the same
+      // request, including failures before there is a workspace to report it on.
+      const binding = await this.verifyBinding(job);
+      if (binding) {
+        if (workspaceId || job.status !== "preparing") throw new UserError("Protected launch activation replay refused");
+        await this.guard.before(reservation.requiredCapability!, Object.freeze(structuredClone({
+          phase: "provision" as const, projectId: reservation.projectId, runId,
+          playbook, inputs, caller: reservation.callerId!,
+        })));
+        await this.verifyBinding(job);
+        binding.provision(job);
+      }
+      signal.throwIfAborted();
       if (!workspaceId) {
         // The daemon may have created the workspace before its response was lost.
-        const created = await this.createWorkspace(job.request).catch(() => {
+        const created = await this.createWorkspace(job.request).catch((error) => {
+          if (binding) throw error;
           signal.throwIfAborted();
           return this.createWorkspace(job.request);
         });
@@ -9351,7 +9524,10 @@ export class Runtime {
           if (reservation.callerId) {
             // A deferred launch can outlive its conversation.
             const owner = await this.api().agents.ref(reservation.callerId).refresh();
-            if (!owner || owner.agent.archivedAt) delete reservation.callerId;
+            if (!owner || owner.agent.archivedAt) {
+              if (binding) throw new UserError("Protected launch caller lost");
+              delete reservation.callerId;
+            }
           }
           if (job.followUp || job.deferred || reservation.callerId) {
             await beforeDispatch();
@@ -10327,6 +10503,9 @@ export class Runtime {
 
   /** Resumes a failed top-level new-workspace launch, including one whose reservation was lost on reload. */
   async recoverLaunch(callerWorkspaceId: string | null, input: { runId: string; workspaceId: string; playbook: string; inputs: Record<string, VarValue>; failedManagerId?: string | undefined }) {
+    await this.loadLaunchJobs();
+    if (this.guard.provider?.launch?.applies(input.playbook, input.inputs) || this.launchJobs.get(input.runId)?.reservation.binding || this.launchJobs.get(input.runId)?.reservation.requiredCapability || this.guarded(this.store.get(input.runId)))
+      throw new UserError("Protected launch recovery requires reconciled original records");
     const { runId, workspaceId } = input;
     if (!/^run_[a-f0-9]{6}$/.test(runId)) throw new UserError("invalid run id");
     if (this.recoveringLaunches.has(workspaceId) || [...this.recoveringLaunches.values()].includes(runId)) throw new UserError(`launch recovery for ${runId} or workspace ${workspaceId} is already in progress`);
@@ -10629,6 +10808,19 @@ export class Runtime {
     const caller = child ? this.store.get(child.parent.runId)?.managerAgentId : background?.callerId;
     const callerId = playbook.managerMode === "caller" ? caller : undefined;
     let runId = child?.runId ?? preassignedRunId ?? `run_${shortId()}`;
+    let binding: Binding | undefined;
+    const required = this.guard.resolve(projectId, playbook, inputs);
+    if (required) {
+      if (!background?.requestKey || playbook.singleton ||
+        playbook.steps.some(step => step.kind === "handoff" || step.kind === "fanout" || step.where === "workspace")) {
+        throw new UserError("Capability requires a durable, standalone caller launch");
+      }
+      if (!callerId || background?.managerMode !== "caller" || child || allowDuplicate || background.takeOver ||
+        background.expectedManagerId || background.followUp || (!after.length && !background.acknowledge))
+        throw new UserError("Protected launch requires an original caller launch and durable request");
+      binding = this.launch(required.id).bind(projectId, runId, callerId, background.requestKey, playbook, inputs);
+      if (!binding || binding.capability !== required.id || binding.caller !== callerId) throw Error("Launch binding refused");
+    }
     let branch = worktreeBranch(playbook.id, runId.replace(/^run_/, ""));
     let base = verified?.sha;
     if (!base && playbook.workspace.base) {
@@ -10660,7 +10852,7 @@ export class Runtime {
       ...(durableKickoff ? { metadata: { ...metadata, [KICKOFF_METADATA]: { runId, fingerprint } } } : {}),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
     };
-    if (verified?.requestFingerprint && after.length === 0) {
+    if (!binding && verified?.requestFingerprint && after.length === 0) {
       // Paseo de-duplicates creates only when both the key and request match.
       const intentPath = path.join(this.launchIntentsDir, `${fingerprint}.json`);
       const previous = await this.readLaunchIntent(intentPath);
@@ -10681,7 +10873,8 @@ export class Runtime {
         await rename(temp, index);
       }
     }
-    const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(callerId ? { callerId } : {}), ...(child ? { parent: child.parent, checkedAttempt: child.checkedAttempt } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
+    if (binding && binding.runId !== runId) throw new UserError("Protected launch identity changed");
+    const reservation: Reservation = { runId, projectId, branch, playbook, inputs, created: true, ...(binding ? { binding: binding, requiredCapability: binding.capability } : {}), ...(callerId ? { callerId } : {}), ...(child ? { parent: child.parent, checkedAttempt: child.checkedAttempt } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt: true } : {}), ...(verified ? { verifiedLaunch: { ...verified, phase: "preflight" } } : {}) };
     if (child?.checkedAttempt) {
       this.assertClaimedChild(child.parent, runId, child.checkedAttempt, inputs, playbook);
     } else if (after.length > 0) {
@@ -10714,6 +10907,7 @@ export class Runtime {
       background.acknowledge(this.launchJobSummary(job));
       return running;
     }
+    if (reservation.requiredCapability) throw Error("Bound launch journal required");
     const created = await this.createWorkspace(request);
     this.addReservation(created.id, reservation);
     if (verified) return this.finishVerifiedLaunch(created.id, reservation);

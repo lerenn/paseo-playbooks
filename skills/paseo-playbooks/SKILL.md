@@ -331,6 +331,18 @@ steps:
       changes_requested: { goto: implement, max_loops: 3 }
 ```
 
+### Host capabilities
+
+Use `capability: { required: artifact-reader }` at the root of a standalone
+caller-managed playbook only when its host provides that capability. Start in
+a new workspace with the original caller and a durable request ID. No
+capability is installed by default. Keep the original reservation when
+admission is held. An operator must reconcile any spent request before recovery.
+
+Selected scripts run locally with a private channel. They must use the exact
+helper and operation list measured by the host. A workspace runner, hand-off,
+fan-out, singleton or nested invocation cannot satisfy this contract.
+
 ### Steps
 
 | Field | Meaning |

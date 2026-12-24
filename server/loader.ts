@@ -400,7 +400,14 @@ type MovedField = keyof typeof MOVED_FIELDS;
 /** Longest step `description`, in characters. */
 const STEP_DESCRIPTION_MAX = 2000;
 
+const misplacedCapability = z.never({
+  error: "use \`capability: { required: artifact-reader }\` at the playbook root",
+}).optional();
+
 const RawStepSchema = z.object({
+    /** Only the outer playbook can require a host capability. */
+    capability: misplacedCapability,
+    requiredCapability: misplacedCapability,
     permissions: z.never({ error: "permissions only applies to a playbook or defaults" }).optional(),
     skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     id: z.string(),
@@ -930,6 +937,13 @@ const RawGroupSchema = z
   .strict();
 
 const RawPlaybookSchema = z.object({
+    /** Reject a flat spelling instead of silently running without a guard. */
+    requiredCapability: misplacedCapability,
+    /** Require a capability from the host for the lifetime of a caller-managed run. */
+    capability: z.object({
+      /** Opaque name matched against trusted project policy and the installed host. */
+      required: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+    }).strict().optional(),
     skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     title: z.string().optional(),
     description: z.string().optional(),
@@ -2246,6 +2260,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         const loaded = await folder.load(subId, [...stack, id]);
         sub = loaded.entry.playbook;
         if (!sub) err(`${where}: playbook "${subId}" is invalid: ${loaded.entry.errors[0] ?? "see that file"}`);
+        else if (sub.requiredCapability) err(`${where}: a playbook with a required capability must run standalone`);
         else if (sub.singleton) {
           err(`${where}: playbook "${subId}" is a singleton: its runs only come from hand-offs and Start, so it cannot be ${task ? "an after-task" : "a sub-playbook"}; use \`handoff: { name: ${subId} }\``);
           sub = null;
@@ -2358,6 +2373,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
         const loaded = await folder.load(targetId, [...stack, id]);
         target = loaded.entry.playbook;
         if (!target) err(`${where}: fanout.playbook: playbook "${targetId}" is invalid: ${loaded.entry.errors[0] ?? "see that file"}`);
+        else if (target.requiredCapability) err(`${where}: a playbook with a required capability must run standalone`);
         else if (target.singleton) {
           err(`${where}: fanout.playbook: playbook "${targetId}" is a singleton: its runs only come from hand-offs; use \`handoff: { name: ${targetId} }\``);
           target = null;
@@ -2386,6 +2402,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
           const loaded = await folder.load(poolId, [...stack, id]);
           passTarget = loaded.entry.playbook;
           if (!passTarget) err(`${where}: fanout.pool.refill.playbook: playbook "${poolId}" is invalid: ${loaded.entry.errors[0] ?? "see that file"}`);
+          else if (passTarget.requiredCapability) err(`${where}: a playbook with a required capability must run standalone`);
           else if (passTarget.singleton) {
             err(`${where}: fanout.pool.refill.playbook: playbook "${poolId}" is a singleton: its runs only come from hand-offs`);
             passTarget = null;
@@ -2923,6 +2940,12 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     if (pb.manager?.mode !== undefined) err("`manager: { mode: none }` does not apply to a singleton: a pipeline's batches each have a manager");
     managerMode = "always_on";
   }
+  if (pb.capability) {
+    if (singleton || managerMode !== "caller") err("capability requires a standalone playbook with manager.mode caller");
+    if (finalSteps.some(step => step.where === "workspace" || step.kind === "handoff" || step.kind === "fanout")) {
+      err("capability requires local scripts and does not support hand-offs or fan-out");
+    }
+  }
   const ownRules = parseAgentRules(pb.agent_rules);
   for (const message of ownRules.errors) err(message);
   if (errors.length > 0) return fail(errors);
@@ -2944,6 +2967,7 @@ async function loadPlaybook(folder: Folder, name: string, file: string, id: stri
     quotaLimits: defaults.quotaLimits ?? {},
     ...(pb.pacing ? { paceOnHold: pb.pacing.on_hold } : {}),
     managerMode,
+    ...(pb.capability ? { requiredCapability: pb.capability.required } : {}),
     ...(pb.start ? { startAfter: pb.start.after } : {}),
     ...(pb.start?.claim ? { startClaim: pb.start.claim } : {}),
     exhaustedForMs: (defaults.providers?.exhausted_for ? parseDuration(defaults.providers.exhausted_for) : null) ?? DEFAULT_EXHAUSTED_FOR_MS,

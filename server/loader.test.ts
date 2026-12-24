@@ -28,6 +28,34 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
+  it("accepts a required capability only as a standalone playbook block", async () => {
+    const steps = "steps: [{ id: draft, role: { name: implementer } }]";
+    const required = "capability: { required: artifact-reader }";
+    const dir = await workspace({
+      "good.yaml": required + "\n" + steps,
+      "plain.yaml": steps,
+      "flat.yaml": "requiredCapability: reader\n" + steps,
+      "empty.yaml": "capability: {}\n" + steps,
+      "typo.yaml": "capability: { required: reader, typo: true }\n" + steps,
+      "invalid.yaml": "capability: { required: '../reader' }\n" + steps,
+      "misplaced.yaml": "steps: [{ id: draft, role: { name: implementer }, " + required + " }]",
+      "dedicated.yaml": required + "\nmanager: { mode: dedicated }\n" + steps,
+      "nested.yaml": "steps: [{ id: use, playbook: { name: good } }]",
+      "remote.yaml": required + "\nsteps: [{ id: read, script: { run: check.sh, where: workspace } }]",
+      "scripts/check.sh": "#!/bin/sh\nexit 0\n",
+    });
+    await chmod(path.join(dir, ".paseo/plugins/playbooks/scripts/check.sh"), 0o755);
+    const { entries } = await loadPlaybooks(dir);
+    const get = (id: string) => entries.find(entry => entry.id === id)!;
+    expect(get("good").playbook?.requiredCapability).toBe("artifact-reader");
+    expect(get("plain").playbook?.requiredCapability).toBeUndefined();
+    for (const id of ["flat", "misplaced"]) expect(get(id).errors.join()).toContain("at the playbook root");
+    for (const id of ["empty", "typo", "invalid", "dedicated", "nested", "remote"]) {
+      expect(get(id).errors.join()).toContain("capability");
+      expect(get(id).playbook).toBeNull();
+    }
+  });
+
   it("resolves role skill names and rejects typos and misplaced policies", async () => {
     const dir = await workspace({
       "defaults/main.yaml": "skills: { inherit: false, allow: [common] }",

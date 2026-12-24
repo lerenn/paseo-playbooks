@@ -18,6 +18,10 @@ import { jobsArea } from "./job-events";
 export const EVENT_AREAS: readonly Area[] = [jobsArea];
 
 export interface StoreOptions {
+  admission?: (r: Run) => void;
+  beforeGates?: (r: Run, prior?: Run) => Promise<void>;
+  /** Immutable host hold list, restored before loading runs. No agent operation can lift it. */
+  executionHolds?: readonly string[];
   /** Supplied only by an authenticated host integration. Absent by default. */
   reviewAuthority?: ReviewAuthority;
   /** `event_core` of the user config; tests may set `parity: "throw"` (or env `PLAYBOOKS_EVENT_PARITY=throw`). */
@@ -51,7 +55,28 @@ export class RunStore {
   private readonly listeners: EventListener[] = [];
 
   private readonly reviewAuthority?: ReviewAuthority;
+  private readonly beforeGates?: StoreOptions["beforeGates"];
+  private readonly admission?: StoreOptions["admission"];
+  private readonly holds: ReadonlySet<string>;
+  heldForLocalWork(id: string) {
+    if (this.holds.has(id)) return true;
+    const run = this.runs.get(id);
+    if (!run) return false;
+    if ((run.requiredCapability || run.playbook?.requiredCapability) && !this.admission) return true;
+    try {
+      this.admission?.(run);
+      return false;
+    } catch {
+      return true;
+    }
+  }
+  requireExecutable(id: string) {
+    if (this.heldForLocalWork(id)) throw Error("Local-only hold. Run execution and advancement are disabled.");
+  }
   constructor(readonly dir: string, options: StoreOptions = {}) {
+    this.admission = options.admission;
+    this.beforeGates = options.beforeGates;
+    this.holds = new Set(options.executionHolds);
     this.reviewAuthority = options.reviewAuthority;
     this.log = new EventLog(dir);
     const parity = options.eventCore?.parity ?? (process.env.PLAYBOOKS_EVENT_PARITY === "throw" ? "throw" : DEFAULT_EVENT_CORE.parity);
@@ -85,6 +110,12 @@ export class RunStore {
         const raw = await this.snapshots.read(path.join(this.dir, name));
         validateReviewLedger(raw);
         const run = RunSchema.parse(upcastRunNames(raw));
+        // Schema parsing may reorder keys. Preserve the bytes of a measured graph
+        // only after independently validating every value, including nested fields.
+        if (run.requiredCapability) {
+          if (!isDeepStrictEqual(raw.playbook, run.playbook)) throw Error("Protected playbook changed during recovery");
+          run.playbook = raw.playbook;
+        }
         if (name !== run.id + ".json") throw new Error("Run identity does not match its file");
         validateReviewLedger(run, raw);
         validatePlanningOnly(run);
@@ -128,6 +159,7 @@ export class RunStore {
 
   /** Runs one mutation at a time per run, then persists. The callback's result is returned. */
   mutate<T>(id: string, fn: (run: Run) => T | Promise<T>, options?: { requirePersistence: boolean; finishCancellation?: boolean }): Promise<T> {
+    if (this.heldForLocalWork(id)) return Promise.reject(Error("Local-only hold. Run mutation refused."));
     const previous = this.queues.get(id) ?? Promise.resolve();
     const next = previous.then(async () => {
       const run = this.runs.get(id);
@@ -137,7 +169,19 @@ export class RunStore {
       const working = structuredClone(run);
       repairRun(working);
       bindReviewAuthority(working, this.reviewAuthority);
+      this.admission?.(run);
       const result = await fn(working);
+      if (working.requiredCapability !== run.requiredCapability) throw Error("Cannot change a run requirement");
+      for (const [key, state] of Object.entries(run.steps)) {
+        state.attempts.forEach((attempt, i) => {
+          if (attempt.capabilityReceipt !== working.steps[key]?.attempts[i]?.capabilityReceipt) {
+            throw Error("Cannot replace attempt evidence");
+          }
+        });
+      }
+      this.admission?.(run);
+      await this.beforeGates?.(working, run);
+      this.admission?.(working);
       if (working.id !== id) throw new Error("Cannot change run identity");
       RunSchema.shape.cancellationCleanup.parse(working.cancellationCleanup);
       if (run.cancellationCleanup && !isDeepStrictEqual(run.cancellationCleanup, working.cancellationCleanup)
@@ -158,6 +202,7 @@ export class RunStore {
       if (events.length > 0) await this.commit(run, working, events);
       // During shutdown ordinary cleanup can still run in memory. A guarded operation must commit.
       if (options?.requirePersistence && this.closed) throw new Error("Run store closed before commit");
+      this.admission?.(working);
       await this.write(working);
       this.runs.set(id, working);
       for (const listener of this.changeListeners) {
@@ -175,12 +220,16 @@ export class RunStore {
   }
 
   async create(run: Run): Promise<void> {
+    this.requireExecutable(run.id);
+    if ((run.requiredCapability || run.playbook?.requiredCapability) && !this.admission) throw Error("Capability absent");
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
     validatePlanningOnly(run);
     RunSchema.shape.cancellationCleanup.parse(run.cancellationCleanup);
     bindReviewAuthority(run, this.reviewAuthority);
     recheckReviews(run, new Date().toISOString());
     validateReviewLedger(run);
+    await this.beforeGates?.(run);
+    this.admission?.(run);
     await this.write(run, true);
     this.runs.set(run.id, run);
   }
@@ -236,6 +285,7 @@ export class RunStore {
   }
 
   async delete(id: string): Promise<void> {
+    this.requireExecutable(id);
     await (this.queues.get(id) ?? Promise.resolve());
     if (!this.runs.has(id)) throw new Error("Unknown or quarantined run");
     await this.snapshots.remove(path.join(this.dir, id + ".json"));
@@ -252,6 +302,7 @@ export class RunStore {
 
   private async write(run: Run, create = false): Promise<void> {
     if (this.closed && (hasReviewGuard(run) || run.cancellationCleanup)) throw new Error("Cannot persist guards on a closed store");
+    if (this.closed && run.requiredCapability) throw Error("Capability persistence unavailable");
     if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);

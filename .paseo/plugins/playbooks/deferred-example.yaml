@@ -1,5 +1,7 @@
 title: After an upstream run
 hidden: true
+# On a host with a trusted reader, the following optional block also guards recovery.
+# capability: { required: artifact-reader }
 inputs:
   upstream_run: { type: string, required: true }
 start:

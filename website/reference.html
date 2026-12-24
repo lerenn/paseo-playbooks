@@ -425,6 +425,14 @@ role: { name: implementer, agent: { tier: worker, mode: bypassPermissions } }</c
   allow:
     - { provider: copilot, tool: execute, command: git status }</code></pre>
 
+<h2 id="required-capability">Required host capability</h2>
+<p>A standalone playbook managed by its caller can require a named host capability.
+Use a new workspace and a durable request ID. The trusted host supplies the
+implementation and verifies the caller. Missing or conflicting evidence holds
+the launch or restored run. The name grants no access. This option supports
+local scripts and excludes singleton pipelines, hand-offs and fan-out.</p>
+<pre><code>capability: { required: artifact-reader }</code></pre>
+
 <h2 id="start-prerequisites">Start prerequisites</h2>
 <p>Use <code>start.after</code> to defer a standalone run until all prerequisites are ready.
 The Runs list shows blockers and offers Dismiss before provisioning is claimed.

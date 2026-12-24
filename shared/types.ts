@@ -643,6 +643,7 @@ export const PlaybookSchema = z.object({
     .default({}),
   /** `manager.mode`: `none` = no manager agent, the plugin drives the run. Unset on runs from before it (= always_on). */
   startAfter: StartAfterSchema.optional(),
+  requiredCapability: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional(),
   /** Project-scoped claim shared by new-workspace launchers. */
   startClaim: z.object({ group: z.string(), input: z.string() }).optional(),
   managerMode: ManagerModeSchema.default("always_on"),
@@ -862,6 +863,7 @@ export const RejectionSchema = z.strictObject({
 export const AttemptSchema = z.object({
   /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
   reviewReceipt: ReviewReceiptSchema.optional(),
+  capabilityReceipt: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   /** Survives report replacement, goto, re-entry and restart with the original attempt. */
   rejection: RejectionSchema.optional(),
   n: z.number().int().positive(),
@@ -1357,6 +1359,7 @@ export const PlanningOnlySchema = z.strictObject({
 export type PlanningOnly = z.infer<typeof PlanningOnlySchema>;
 
 export const RunSchema = z.object({
+  requiredCapability: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional(),
   planningOnly: PlanningOnlySchema.optional(),
   version: z.literal(1),
   id: z.string(),

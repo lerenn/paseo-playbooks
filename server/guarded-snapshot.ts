@@ -10,7 +10,7 @@ const capture = (file: string) => file + ".captured";
 const staging = (file: string) => file + ".fencing";
 
 function guarded(run: Run): boolean {
-  return "planningOnly" in run || "cancellationCleanup" in run ||
+  return !!run.requiredCapability || "planningOnly" in run || "cancellationCleanup" in run ||
     run.history?.some(e => e.type.startsWith("planning_only_") || e.type === "after_skipped") || hasReviewGuard(run);
 }
 
