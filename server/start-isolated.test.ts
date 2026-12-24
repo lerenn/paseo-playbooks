@@ -2,6 +2,7 @@ import { access, readFile, cp, mkdtemp, mkdir, realpath, rm, writeFile } from "n
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { PolicyGuard } from "./capabilities";
 import * as engine from "./engine";
 import { loadPlaybooks } from "./loader";
 import { git } from "./git";
@@ -39,7 +40,7 @@ async function externalRepo(callerDir: string) {
   return { repo, sha };
 }
 
-async function setup(opts: { createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean; loseManagerReply?: boolean; managerModeMismatch?: boolean } = {}) {
+async function setup(opts: { guard?: PolicyGuard; createGate?: Promise<void>; createFails?: { value: boolean }; managerWaiting?: boolean; loseManagerReply?: boolean; managerModeMismatch?: boolean } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), "start-iso-"));
   temps.push(dir);
   const root = path.join(dir, ".paseo/plugins/playbooks");
@@ -47,7 +48,11 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
   await cp(path.join(EXAMPLES, ".paseo/plugins/playbooks/roles"), path.join(root, "roles"), { recursive: true });
   await writeFile(path.join(root, "iso.yaml"), `title: Iso\nmanager: { mode: dedicated }\nisolation: { mode: worktree }\ninputs:\n  n: { type: string, default: x }\n${STEPS}`);
   await writeFile(path.join(root, "plain.yaml"), `title: Plain\nmanager: { mode: dedicated }\ninputs:\n  n: { type: string, default: x }\n${STEPS}`);
-  const store = new RunStore(path.join(dir, "runs"));
+  const guard = opts.guard;
+  const store = new RunStore(path.join(dir, "runs"), guard && {
+    admission: run => guard.check(run),
+    beforeGates: (run, previous) => guard.gates(run, previous),
+  });
   await store.init();
   const managers: Array<{ workspaceId: string; title: string; parent?: string | undefined }> = [];
   const managerIds = new Map<string, string>();
@@ -114,7 +119,7 @@ async function setup(opts: { createGate?: Promise<void>; createFails?: { value: 
       listModes: async (provider: string) => ({ provider, modes: [{ id: "requested" }] }),
     },
   };
-  const runtime = new Runtime(store, { autoStartAgents: false, debounceMs: 0 });
+  const runtime = new Runtime(store, { autoStartAgents: false, debounceMs: 0 }, undefined, guard);
   runtimes.push(runtime);
   await runtime.attach(paseo as never);
   vi.spyOn(runtime, "isProjectPlaybooksManager").mockImplementation(async (id: string) => id === "project_manager");
@@ -600,6 +605,92 @@ describe("start_playbook right after another start with the same inputs", () => 
     const final = { status: "completed", steps: { a: { outcome: "success", summary: "Filed both issues" } } };
     expect((await invoke(runtime, "get_run", { runId })).structuredContent).toMatchObject(final);
     expect((await invoke(reader, "get_run", { runId })).structuredContent).toMatchObject(final);
+  });
+
+  it.each([
+    ["caller", "Protected launch caller unavailable", ["bind"]],
+    ["settlement", "Run capability settlement unavailable", ["bind", "settle"]],
+    ["provision", "Provision refused", ["bind", "settle", "claim"]],
+    ["interrupted", "preparation was interrupted", ["bind", "settle", "claim"]],
+    ["success", "", ["bind", "settle", "claim", "start"]],
+  ] as const)("journals protected preparation across reload without replay (%s)", async (mode, error, expected) => {
+    const effects: string[] = [];
+    const capability = "artifact-reader";
+    let closing: Promise<void> | undefined;
+    const guard = new PolicyGuard({
+      id: capability,
+      governs: run => run.requiredCapability === capability,
+      check() {},
+      current: () => true,
+      preflight: async ctx => ctx.phase,
+      async settle(ctx) {
+        if (ctx.phase !== "provision") return true;
+        effects.push("settle");
+        return mode !== "settlement";
+      },
+      launch: {
+        applies: book => book === "plain",
+        bind(_project, runId, caller, request) {
+          effects.push("bind");
+          return { runId, caller, capability, record: request!.key };
+        },
+        check: job => job.reservation.binding!,
+        provision() {
+          effects.push("claim");
+          if (mode === "provision") throw Error("Provision refused");
+          if (mode === "interrupted") closing = runtime.dispose();
+        },
+        async start() { effects.push("start"); },
+      },
+    }, { requiredCapability: (_, book) => book === "plain" ? capability : undefined });
+    const { call, dir, runtime, store, paseo, newWorkspaces, managers } = await setup({ guard });
+    const ref = paseo.agents.ref;
+    vi.spyOn(paseo.agents, "ref").mockImplementation(id =>
+      mode === "caller" && id === "agent" && effects.length > 0
+        ? { ...ref(id), refresh: async () => null as never }
+        : ref(id));
+    const input = {
+      playbook: "plain", managerMode: "caller", request_id: "guarded", autoStart: false, waitForPreflightMs: 2000,
+    };
+    const first = await call("agent", "ws-user", input);
+    const runId = first.structuredContent!.runId!;
+    const status = mode === "success" ? "manager-started" : mode === "interrupted" ? "recovery-required" : "failed";
+    const history = { runId, status, ...(error && { error: expect.stringContaining(error) }) };
+    if (mode !== "interrupted") {
+      expect(first.structuredContent, first.text).toMatchObject(history);
+      if (mode === "success") expect(await runtime.pendingLaunch(runId)).toBeUndefined();
+      else expect(await runtime.pendingLaunch(runId)).toMatchObject(history);
+    }
+    await (closing ?? runtime.dispose());
+
+    const restored = new RunStore(store.dir, {
+      admission: run => guard.check(run),
+      beforeGates: (run, previous) => guard.gates(run, previous),
+    });
+    await restored.init();
+    const reader = new Runtime(restored, { autoStartAgents: false }, undefined, guard);
+    runtimes.push(reader);
+    await reader.attach(paseo as never);
+    const pending = await reader.pendingLaunch(runId);
+    if (status === "manager-started") expect(pending).toBeUndefined();
+    else expect(pending).toMatchObject(history);
+    const journal = path.join(dir, "launch-intents", "jobs", `${runId}.json`);
+    expect(JSON.parse(await readFile(journal, "utf8"))).toMatchObject(history);
+    if (status === "failed") {
+      expect(await reader.overviewLaunches()).toMatchObject([{ runId, dismissible: true, error }]);
+      await reader.dismissLaunch(runId);
+      expect(await reader.overviewLaunches()).toEqual([]);
+    } else if (status === "recovery-required") {
+      expect(await reader.overviewLaunches()).toMatchObject([{ runId, dismissible: false }]);
+    } else {
+      expect(restored.get(runId)).toMatchObject({ managerAgentId: "agent", requiredCapability: capability });
+    }
+    const repeated = await call("agent", "ws-user", input, reader);
+    expect(repeated.structuredContent).toMatchObject({ ...history, reused: true });
+    expect(effects).toEqual(expected);
+    expect(managers).toEqual([]);
+    expect(newWorkspaces).toHaveLength(mode === "success" ? 1 : 0);
+    expect(restored.list()).toHaveLength(mode === "success" ? 1 : 0);
   });
 
   it("reports a failed launch through its original request id", async () => {

@@ -1,3 +1,4 @@
+import { PolicyGuard, type Policy, type CapabilityFactory } from "./server/capabilities";
 import { StepDiscovery, type DiscoveryHost } from "./server/step-discovery";
 import { workspaceExecutions } from "./server/workspace-executions";
 import { homedir } from "node:os";
@@ -84,25 +85,42 @@ function installSafetyNet(): void {
 }
 
 /** Optional trusted host composition. The distributed entry has no discovery provider. */
-export function createPlaybooks(provider?: DiscoveryHost) {
-  return (server: PluginServerContext) => contribute(server, provider);
+export function createPlaybooks(provider?: DiscoveryHost, factory?: CapabilityFactory, policy?: Policy) {
+  return (server: PluginServerContext) => contribute(server, provider, factory, policy);
 }
 
 export default createPlaybooks();
 
-function contribute(server: PluginServerContext, provider?: DiscoveryHost) {
+function contribute(server: PluginServerContext, provider?: DiscoveryHost, factory?: CapabilityFactory, policy?: Policy) {
   installSafetyNet();
   migrateDataDir();
   // The Playbooks screen's preferences (the order of the playbooks), kept by the host.
   server.registerSettings(overviewSettings);
   // `event_core` of config.yaml is read once, at start: change it, then reload the plugin.
-  const store = new RunStore(defaultRunsDir());
+  let native: Runtime | undefined;
+  let runs: RunStore | undefined;
+  const capabilities = factory?.({
+    job: id => native?.retainedLaunch(id),
+    run: id => structuredClone(runs?.get(id)),
+  });
+  const guard = new PolicyGuard(capabilities, policy);
+  const store: RunStore = new RunStore(defaultRunsDir(), {
+    reviewAuthority: capabilities?.reviewAuthority, executionHolds: capabilities?.executionHolds,
+    admission: r => guard.check(r), beforeGates: (r, before) => guard.gates(r, before)
+  });
+  runs = store;
+  store.onChange((before, run) => {
+    if ((!before.archivedAt && run.archivedAt) || (before.status !== run.status && ["failed", "completed", "canceled"].includes(run.status))) {
+      capabilities?.close?.(run.id);
+    }
+  });
   const ready = readEventCoreConfig().then((eventCore) => {
     store.configure(eventCore);
     return store.init();
   });
   const discovery = provider && new StepDiscovery(store, provider);
-  const runtime = new Runtime(store, {}, discovery);
+  const runtime = new Runtime(store, {}, discovery, guard);
+  native = runtime;
 
   /** Every entry point waits for the store, hands the runtime the daemon API and waits (briefly) for the runs to be picked up again, never for the sweeps or the session reload. */
   const enter = async (paseo: PaseoApi) => {

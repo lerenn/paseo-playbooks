@@ -22,6 +22,18 @@ The Playbooks panel makes the entire process visible across every workspace:
 
 For a playbook that creates a new run workspace, use `workspace: { base: origin/main }` to fetch and branch from that origin branch. Verified launches use their pinned commit. `start_playbook` waits up to five seconds for background preflight by default. A pending launch includes its run ID for `get_run`.
 
+### Requiring a host capability
+
+A standalone, caller-managed playbook can require evidence from a trusted host.
+For example, add `capability: { required: artifact-reader }` to the playbook root
+to require an installed reader. A host policy can require the same reader
+independently. Neither the file nor the capability name grants access.
+
+Use a new workspace and a stable request ID. The host checks the original
+caller before provisioning, at entry, and before each gate. A missing reader
+holds the operation, including after a restart. Existing unmarked workflows
+keep their defaults. See the [host contract](docs/adrs/2026-12-24-required-capabilities.md).
+
 ### Choosing a manager
 
 By default, the conversation calling `start_playbook` manages the run, even in a new workspace. One conversation can manage multiple runs. Each wake-up identifies the run and workspace. Include `runId` on every manager command.
