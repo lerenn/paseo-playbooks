@@ -213,6 +213,11 @@ cp -R examples/.paseo/plugins/playbooks .paseo/plugins/
 The [playbook-writing skill](skills/paseo-playbooks/SKILL.md) teaches agents the format and
 validation rules.
 
+Keep project-local playbooks outside Git in `~/.paseo/plugins/playbooks/<project>/` (same layout; `<project>` is the
+project name or id). They apply to every worktree for both the Project Playbooks Manager and ordinary sessions, and a
+same-id definition overrides the repository's. Configure with `user_playbooks: { enabled, dir }` in the plugin's
+`config.yaml` (enabled by default; default directory `~/.paseo/plugins/playbooks`).
+
 ### Playbooks agents across hosts
 
 With multiple hosts configured, open **Runs → Agents across hosts**. The current host starts selected. Choose additional hosts to see their unarchived Playbooks agents together, most recently updated first. The list refreshes every minute. Select an agent to open its chat on the host shown, where navigation is available.

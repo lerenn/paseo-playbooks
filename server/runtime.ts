@@ -57,13 +57,19 @@ import { createWorktree, diskUsedFraction, dirtyPaths, purgeScratch, linkedSubmo
 import { chooseDefinition, definitionMismatch, externalPlaybooks, isAdoptable, readAtRef, resolveExternalCheckout, resolveForNewRun, shortReason, workspaceWarning, type CheckoutRequest, type PinnedCheckout } from "./fresh";
 import { runWorktreeTeardown } from "./teardown";
 import { invalidateDisplayCache } from "./display-cache";
-import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH, gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadProjectPlaybooksManager, loadProjectPlaybooksManagerForDisplay, type ProjectPlaybooksManagerConfig, type ProjectPlaybooksManagerProviders } from "./loader";
-import { findEntry, isGlobalPlaybook } from "../shared/repos";
+import { DEFAULT_PROJECT_PLAYBOOKS_MANAGER_WATCH, gatesOnBehalfSetting, wardenPrSetting, loadPlaybooks, loadPlaybooksForDisplay, loadProjectPlaybooksManager, loadProjectPlaybooksManagerForDisplay, projectFolderNameOf, type ProjectPlaybooksManagerConfig, type ProjectPlaybooksManagerProviders } from "./loader";
+import { findEntry, isGlobalPlaybook, USER_REPO } from "../shared/repos";
 
 /** The entry a stored or typed playbook id means: bare ids resolve to the one namespaced entry (and the reverse); ambiguity or absence gives undefined. */
 function lookup(entries: Parameters<typeof findEntry>[0], ref: string) {
   const found = findEntry(entries, ref);
   return "entry" in found ? found.entry : undefined;
+}
+
+/** Load options for a workspace: its project id and the project name its user playbooks folder matches. */
+function loadOptionsOfWorkspace(workspace: { projectId: string; projectDisplayName?: string | null; projectRootPath?: string | null }): { projectId: string; projectName?: string } {
+  const projectName = projectFolderNameOf(workspace);
+  return { projectId: workspace.projectId, ...(projectName ? { projectName } : {}) };
 }
 import { ArchiveTimeout, DEFAULT_ARCHIVE_TIMEOUT_MS, SubmittedArchiveStore, withArchiveTimeout, type ArchiveOrigin } from "./workspace-archive-queue";
 import { DEFAULT_SUBAGENT_ARCHIVE_AFTER_MS, subagentWorkspaceRefusal, SubagentArchiveStore } from "./project_manager-archive";
@@ -329,7 +335,7 @@ export interface DuplicateStart {
   message: string;
 }
 
-type VerifiedLaunch = { sha: string; ref: string; autoStart: boolean; requestFingerprint?: string | undefined };
+type VerifiedLaunch = { sha: string; ref: string; autoStart: boolean; requestFingerprint?: string | undefined; source?: "user" };
 type LaunchIntent = {
   runId: string;
   branch: string;
@@ -416,7 +422,7 @@ interface Reservation {
   /** `start_playbook`'s `quota.exempt` for the run. */
   quotaExempt?: boolean;
   managerAgentId?: string;
-  verifiedLaunch?: { sha: string; ref?: string; phase: "preflight" | "manager"; autoStart: boolean };
+  verifiedLaunch?: { sha: string; ref?: string; phase: "preflight" | "manager"; autoStart: boolean; source?: "user" };
 }
 
 /** Kept of a script's output: the end of stdout and stderr, shown in the panel and to the manager. */
@@ -2524,7 +2530,7 @@ export class Runtime {
     if (expected && reservation?.runId !== expected) throw new UserError("the workspace launch reservation changed");
     let playbook: Playbook | null = options.playbook ?? (reservation && reservation.playbook.id === playbookId ? reservation.playbook : null);
     if (!playbook) {
-      const loaded = await loadPlaybooks(workspaceDir, { projectId: workspace.projectId });
+      const loaded = await loadPlaybooks(workspaceDir, loadOptionsOfWorkspace(workspace));
       const found = findEntry(loaded.entries, playbookId);
       if ("error" in found) throw new UserError(found.error);
       const entry = found.entry;
@@ -2561,10 +2567,12 @@ export class Runtime {
     const worktree = created && (options.external ? { ...created.worktree, sourceRepo: repo } : created.worktree);
     // The run's rules are the base branch's as of now, read from its own worktree: no need to fast-forward the workspace.
     const chosen = options.external ? { playbook, definition: options.external.definition } : verifiedBase
-      ? { playbook, definition: isGlobalPlaybook(playbook.id)
-        ? { source: "global" as const, ref: null, sha: null, note: null, warning: null }
-        : { source: "origin" as const, ...verifiedBase, note: null, warning: null } }
-      : created ? await chooseDefinition({ projectId: workspace.projectId, playbook, worktreeDir: created.worktree.path, baseRef: created.worktree.base, baseSha: created.worktree.baseSha, fetchError: created.fetchError }) : undefined;
+      ? { playbook, definition: pinned?.source === "user"
+        ? { source: "user" as const, ref: null, sha: null, note: null, warning: null }
+        : isGlobalPlaybook(playbook.id)
+          ? { source: "global" as const, ref: null, sha: null, note: null, warning: null }
+          : { source: "origin" as const, ...verifiedBase, note: null, warning: null } }
+      : created ? await chooseDefinition({ projectId: workspace.projectId, projectName: projectFolderNameOf(workspace), playbook, worktreeDir: created.worktree.path, baseRef: created.worktree.base, baseSha: created.worktree.baseSha, fetchError: created.fetchError }) : undefined;
     if (chosen) playbook = { ...chosen.playbook, managerMode: playbook.managerMode };
     let run: Run;
     try {
@@ -2924,11 +2932,13 @@ export class Runtime {
     const originSha = await resolveCommit(repo, fresh.ref);
 
     // An ended run re-reads its definition from origin, else (origin's playbook unusable) from the workspace checkout.
+    const projectName = await this.projectNameForWorkspaceId(run.workspaceId);
+    const loadOptions = { projectId: run.projectId, ...(projectName ? { projectName } : {}) };
     let source: "origin" | "workspace" = "origin";
     let why: string | null = null;
     let next: Playbook | null = null;
     if (ended) {
-      const read = await readAtRef(repo, fresh.ref, { projectId: run.projectId });
+      const read = await readAtRef(repo, fresh.ref, loadOptions);
       if ("error" in read) why = `the playbooks of ${fresh.ref} could not be read: ${shortReason(read.error)}`;
       else {
         const entry = read.loaded.entries.find((candidate) => candidate.id === run.playbook.id);
@@ -2939,7 +2949,7 @@ export class Runtime {
       }
       if (why) {
         source = "workspace";
-        const local = await loadPlaybooks(run.workspaceDir, { projectId: run.projectId }).catch(() => null);
+        const local = await loadPlaybooks(run.workspaceDir, loadOptions).catch(() => null);
         const entry = local?.entries.find((candidate) => candidate.id === run.playbook.id);
         next = isAdoptable(entry) ? entry.playbook : null;
       }
@@ -3775,7 +3785,7 @@ export class Runtime {
           // The project's main checkout, not whichever workspace the panel listed first (an old run worktree may predate a change of
           // the defaults); isolated playbooks then come from their base on origin, as `list_playbooks` and a new run resolve them.
           const root = workspace.projectRootPath;
-          const loaded = await loadPlaybooksForDisplay(root, { projectId }).catch(() => null);
+          const loaded = await loadPlaybooksForDisplay(root, loadOptionsOfWorkspace(workspace)).catch(() => null);
           const resolved = loaded ? await resolveForNewRun(root, loaded).catch(() => loaded.entries.map((entry) => ({ entry }))) : [];
           const sets = new Map<string, { repos: string[]; config: RateLimitsConfig }>();
           // The largest measured cost of one step among the project's playbooks, per provider and window (the throttle's fallback need).
@@ -4701,7 +4711,8 @@ export class Runtime {
     const run = this.store.get(runId)!;
     guardPlanning(run, stepId);
     const step = engine.stepDef(run, stepId);
-    const loaded = await loadPlaybooks(run.workspaceDir, { projectId: run.projectId });
+    const projectName = await this.projectNameForWorkspaceId(run.workspaceId);
+    const loaded = await loadPlaybooks(run.workspaceDir, { projectId: run.projectId, ...(projectName ? { projectName } : {}) });
     const entry = lookup(loaded.entries, step.handoff ?? "");
     if (!entry?.playbook) throw new UserError(entry ? `playbook "${step.handoff}" is invalid: ${entry.errors[0] ?? ""}` : `no playbook "${step.handoff}" in ${run.workspaceDir}`);
     if (!entry.playbook.singleton) throw new UserError(`playbook "${entry.playbook.id}" is not a singleton`);
@@ -4841,7 +4852,7 @@ export class Runtime {
     });
     const workspace = await this.lookupWorkspace(created.id);
     const workspaceDir = workspace?.workspaceDirectory ?? sourceDir;
-    const entry = lookup((await loadPlaybooks(workspaceDir, { projectId })).entries, playbook.id);
+    const entry = lookup((await loadPlaybooks(workspaceDir, workspace ? loadOptionsOfWorkspace(workspace) : { projectId })).entries, playbook.id);
     if (!entry?.playbook?.singleton) {
       // Nothing will run there: do not leave an empty workspace behind.
       await this.archiveWorkspace(created.id).catch((error) => console.error(`[playbooks] could not archive workspace ${created.id}:`, errorText(error)));
@@ -4893,7 +4904,8 @@ export class Runtime {
     const pipeline = this.store.get(pipelineId)!;
     const ref = pipeline.playbook.singleton?.branch ?? (await defaultBranch(pipeline.workspaceDir));
     if (ref) await fastForward(pipeline.workspaceDir, ref);
-    const entry = lookup((await loadPlaybooks(pipeline.workspaceDir, { projectId: pipeline.projectId })).entries, pipeline.playbook.id);
+    const projectName = await this.projectNameForWorkspaceId(pipeline.workspaceId);
+    const entry = lookup((await loadPlaybooks(pipeline.workspaceDir, { projectId: pipeline.projectId, ...(projectName ? { projectName } : {}) })).entries, pipeline.playbook.id);
     if (!entry?.playbook?.singleton) return;
     const playbook = entry.playbook;
     const ended = await this.store.mutate(pipelineId, (current) => {
@@ -8706,13 +8718,13 @@ export class Runtime {
 
   async preflightExternalPlaybooks(agent: { workspaceId: string | null; cwd: string }, request: CheckoutRequest, dir?: string) {
     const workspace = agent.workspaceId ? await this.lookupWorkspace(agent.workspaceId) : null;
-    return this.prepareExternalLaunch(dir ?? workspace?.workspaceDirectory ?? workspace?.projectRootPath ?? agent.cwd, request, workspace?.projectId ?? undefined);
+    return this.prepareExternalLaunch(dir ?? workspace?.workspaceDirectory ?? workspace?.projectRootPath ?? agent.cwd, request, workspace?.projectId ?? undefined, workspace ? projectFolderNameOf(workspace) : undefined);
   }
 
-  private async prepareExternalLaunch(workspaceDir: string, request: CheckoutRequest, projectId?: string, pinned?: PinnedCheckout) {
+  private async prepareExternalLaunch(workspaceDir: string, request: CheckoutRequest, projectId?: string, projectName?: string, pinned?: PinnedCheckout) {
     try {
       const checkout = pinned ?? await resolveExternalCheckout(request);
-      const entries = (await externalPlaybooks(workspaceDir, checkout, projectId ? { projectId } : {})).map(({ entry, ...source }) => {
+      const entries = (await externalPlaybooks(workspaceDir, checkout, { ...(projectId ? { projectId } : {}), ...(projectName ? { projectName } : {}) })).map(({ entry, ...source }) => {
         if (entry.playbook && (!isAdoptable(entry) || entry.playbook.managerMode === "none")) {
           return { ...source, entry: { ...entry, playbook: null, errors: [...entry.errors, "External checkout launches require a standalone worktree-isolated playbook with a manager."] } };
         }
@@ -8762,9 +8774,9 @@ export class Runtime {
     const workspaceDir = workspace.workspaceDirectory ?? workspace.projectRootPath;
     const prior = input.requestKey && await this.readInPlaceLaunch(input.requestKey);
     if (prior && prior.workspaceId !== workspace.id) throw new UserError("This request_id belongs to another workspace.");
-    const prepared = input.checkout ? await this.prepareExternalLaunch(workspaceDir, input.checkout, workspace.projectId, prior?.checkout) : undefined;
+    const prepared = input.checkout ? await this.prepareExternalLaunch(workspaceDir, input.checkout, workspace.projectId, projectFolderNameOf(workspace), prior?.checkout) : undefined;
     const checkout = prepared?.checkout;
-    const entries = prepared?.entries.map(({ entry }) => entry) ?? (await loadPlaybooks(workspaceDir, { projectId: workspace.projectId })).entries;
+    const entries = prepared?.entries.map(({ entry }) => entry) ?? (await loadPlaybooks(workspaceDir, loadOptionsOfWorkspace(workspace))).entries;
     const entry = lookup(entries, input.playbook);
     if (!entry?.playbook) throw new UserError(entry ? `playbook "${input.playbook}" is invalid:\n${entry.errors.join("\n")}` : `no playbook "${input.playbook}"`);
     const playbook = { ...entry.playbook, managerMode: background?.managerMode ?? entry.playbook.managerMode };
@@ -8869,23 +8881,25 @@ export class Runtime {
     return this.trackNewStart(workspace.projectId, playbook, resolved.inputs, (runId) => this.startInNewWorkspace(workspace.projectId, workspaceDir, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, undefined, input.force, reportWorkspace, background, input.autoStart !== false, input.executionId, after, workspace.projectRootPath), input.force);
   }
 
-  private async verifiedProjectPlaybooks(projectId: string, root: string) {
+  private async verifiedProjectPlaybooks(projectId: string, root: string, projectName?: string) {
     const base = await defaultBranch(root);
     if (!base) throw new UserError("the project has no default Git branch to verify");
     const { ref, fetchError } = await freshRefInfo(root, base);
     if (fetchError || ref !== `origin/${base}`) throw new UserError(`could not verify origin/${base} from the project checkout; check daemon Git read access`);
     const sha = await resolveCommit(root, ref);
-    const source = await readAtRef(root, sha, { projectId });
+    const name = projectName ?? projectFolderNameOf({ projectRootPath: root });
+    const options = { projectId, ...(name ? { projectName: name } : {}) };
+    const source = await readAtRef(root, sha, options);
     if ("error" in source) throw new UserError(source.error);
-    const global = (await loadPlaybooks(root, { projectId })).entries.filter((entry) => isGlobalPlaybook(entry.id));
+    const global = (await loadPlaybooks(root, options)).entries.filter((entry) => isGlobalPlaybook(entry.id));
     return { ref, sha, entries: [...source.loaded.entries, ...global] };
   }
 
   async listPlaybooksForAgent(agent: { id: string; workspaceId: string | null; cwd: string }) {
     const manager = await this.projectManagerRegistry.findByAgent(agent.id);
     const workspace = agent.workspaceId ? await this.lookupWorkspace(agent.workspaceId) : null;
-    if (manager && workspace?.projectId === manager.projectId) return this.verifiedProjectPlaybooks(workspace.projectId, workspace.projectRootPath);
-    return loadPlaybooks(agent.cwd, workspace ? { projectId: workspace.projectId } : {});
+    if (manager && workspace?.projectId === manager.projectId) return this.verifiedProjectPlaybooks(workspace.projectId, workspace.projectRootPath, projectFolderNameOf(workspace));
+    return loadPlaybooks(agent.cwd, workspace ? loadOptionsOfWorkspace(workspace) : {});
   }
 
   private get launchIntentsDir(): string {
@@ -9589,7 +9603,7 @@ export class Runtime {
     }
     if (after.length === 0) this.checkConcurrency(playbook, projectId);
     return this.trackNewStart(projectId, playbook, resolved.inputs, (runId) =>
-      this.startInNewWorkspace(projectId, root, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, { sha, ref, autoStart: input.autoStart !== false, requestFingerprint }, input.allowDuplicate, undefined, background, input.autoStart !== false, undefined, after), input.allowDuplicate,
+      this.startInNewWorkspace(projectId, root, playbook, resolved.inputs, input.workspaceName, undefined, input.priority, input.quotaExempt, runId, { sha, ref, autoStart: input.autoStart !== false, requestFingerprint, ...(entry?.repo === USER_REPO ? { source: "user" as const } : {}) }, input.allowDuplicate, undefined, background, input.autoStart !== false, undefined, after), input.allowDuplicate,
     );
   }
 
@@ -9696,8 +9710,20 @@ export class Runtime {
 
   /** The project of a workspace (null when it is unknown): for callers that load the playbooks a project has turned profiles on for. */
   async projectIdOf(workspaceId: string | null | undefined): Promise<string | null> {
+    return (await this.projectContextOf(workspaceId))?.projectId ?? null;
+  }
+
+  /** The workspace's project id and folder name, for loading its playbooks (the user playbooks directory matches by name, then id). */
+  async projectContextOf(workspaceId: string | null | undefined): Promise<{ projectId: string; projectName?: string } | null> {
     if (!workspaceId) return null;
-    return (await this.projectOf(workspaceId).catch(() => null))?.projectId ?? null;
+    const workspace = await this.lookupWorkspace(workspaceId).catch(() => null);
+    return workspace ? loadOptionsOfWorkspace(workspace) : null;
+  }
+
+  private async projectNameForWorkspaceId(workspaceId: string | null | undefined): Promise<string | undefined> {
+    if (!workspaceId) return undefined;
+    const workspace = await this.lookupWorkspace(workspaceId).catch(() => null);
+    return workspace ? projectFolderNameOf(workspace) : undefined;
   }
 
   /** The directories of every workspace the daemon lists (where an image shown in the chat may be read from). */
@@ -10366,7 +10392,7 @@ export class Runtime {
       }
       let playbook = reserved?.playbook ?? launchJob?.reservation.playbook;
       if (!playbook) {
-        const options = { projectId: workspace.projectId };
+        const options = loadOptionsOfWorkspace(workspace);
         if (readinessSha && !isGlobalPlaybook(input.playbook)) {
           const source = await readAtRef(workspace.workspaceDirectory, readinessSha, options);
           if ("error" in source) throw new UserError(source.error);
@@ -10449,7 +10475,7 @@ export class Runtime {
         if (legacyRetry && retainedManagerId) throw new UserError("A live manager already exists for the legacy launch. Recover it without a failed manager receipt.");
         if (!reserved) this.addReservation(workspaceId, {
           runId, projectId: workspace.projectId, branch, playbook, inputs: resolved.inputs, created: true,
-          ...(readinessSha ? { verifiedLaunch: { sha: readinessSha, ref: typeof verified?.ref === "string" ? verified.ref : readinessSha, phase: "manager", autoStart: verified?.autoStart !== false } } : {}),
+          ...(readinessSha ? { verifiedLaunch: { sha: readinessSha, ref: typeof verified?.ref === "string" ? verified.ref : readinessSha, phase: "manager", autoStart: verified?.autoStart !== false, ...(verified?.source === "user" ? { source: "user" as const } : {}) } } : {}),
           ...(pendingKickoff?.priority !== undefined ? { priority: pendingKickoff.priority }
             : launchJob?.reservation.priority !== undefined ? { priority: launchJob.reservation.priority }
             : typeof verified?.priority === "number" ? { priority: verified.priority } : {}),
@@ -10656,7 +10682,7 @@ export class Runtime {
     let request: Parameters<PaseoApi["workspaces"]["create"]>[0] = {
       title: workspaceTitle(playbook.title, inputs, workspaceName, playbook.workspace.title),
       ...(verified ? { background: false, idempotencyKey: `playbooks:workspace:${runId}` } : child?.background ? { background: true } : {}),
-      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, sha: verified.sha, ref: verified.ref, autoStart: verified.autoStart, ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint } } } : metadata ? { metadata } : {}),
+      ...(verified ? { metadata: { ...metadata, "playbooks.launch": { runId, sha: verified.sha, ref: verified.ref, autoStart: verified.autoStart, ...(verified.source ? { source: verified.source } : {}), ...(priority !== undefined ? { priority } : {}), ...(quotaExempt ? { quotaExempt } : {}), fingerprint } } } : metadata ? { metadata } : {}),
       ...(durableKickoff ? { metadata: { ...metadata, [KICKOFF_METADATA]: { runId, fingerprint } } } : {}),
       source: { kind: "worktree", cwd: workspaceDir, action: "branch-off", branchName: branch, ...(base ? { refName: base } : {}) },
     };
@@ -10840,15 +10866,17 @@ export class Runtime {
     let workspaceDir = manager.cwd;
     let checkoutRoot = manager.cwd;
     let projectId: string | null = null;
+    let projectName: string | undefined;
     if (manager.workspaceId) {
       const workspace = await this.lookupWorkspace(manager.workspaceId);
       if (workspace) {
         workspaceDir = workspace.workspaceDirectory ?? manager.cwd;
         checkoutRoot = workspace.projectRootPath;
         projectId = workspace.projectId;
+        projectName = projectFolderNameOf(workspace);
       }
     }
-    const loaded = await loadPlaybooks(workspaceDir, projectId ? { projectId } : {});
+    const loaded = await loadPlaybooks(workspaceDir, projectId ? { projectId, ...(projectName ? { projectName } : {}) } : {});
     const found = findEntry(loaded.entries, playbookId);
     if ("error" in found) throw new UserError(found.error);
     const entry = found.entry;
@@ -10881,7 +10909,7 @@ export class Runtime {
   async isIsolatedPlaybook(workspaceId: string, playbookId: string): Promise<boolean> {
     const workspace = await this.lookupWorkspace(workspaceId);
     if (!workspace) return false;
-    const loaded = await loadPlaybooks(workspace.workspaceDirectory ?? workspace.projectRootPath, { projectId: workspace.projectId });
+    const loaded = await loadPlaybooks(workspace.workspaceDirectory ?? workspace.projectRootPath, loadOptionsOfWorkspace(workspace));
     return lookup(loaded.entries, playbookId)?.playbook?.isolation.mode === "worktree";
   }
 

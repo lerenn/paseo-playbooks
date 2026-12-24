@@ -7,8 +7,8 @@ import { resolveForNewRun } from "./fresh";
 vi.mock("./loader", async (original) => ({ ...await original<typeof import("./loader")>(), loadPlaybooks: vi.fn() }));
 vi.mock("./fresh", async (original) => ({ ...await original<typeof import("./fresh")>(), resolveForNewRun: vi.fn() }));
 
-const projectIdOf = vi.fn(async () => "target-project");
-const runtime = { projectIdOf } as unknown as Runtime;
+const projectContextOf = vi.fn(async () => ({ projectId: "target-project", projectName: "target-project" }));
+const runtime = { projectContextOf } as unknown as Runtime;
 const agent = { id: "implementer", cwd: "/target/worktree", workspaceId: "target-workspace" };
 const execute = (input: Record<string, unknown>, caller = agent) => {
   const validator = stepTools(runtime, false).find((tool) => tool.name === "validate_playbooks")!;
@@ -30,16 +30,16 @@ describe("step tool contract", () => {
 
   it.each(["implementer", "reviewer"])("uses the %s's workspace project and cwd", async (id) => {
     await execute({}, { ...agent, id });
-    expect(projectIdOf).toHaveBeenCalledWith("target-workspace");
-    expect(loadPlaybooks).toHaveBeenCalledWith("/target/worktree", { projectId: "target-project" });
+    expect(projectContextOf).toHaveBeenCalledWith("target-workspace");
+    expect(loadPlaybooks).toHaveBeenCalledWith("/target/worktree", { projectId: "target-project", projectName: "target-project" });
   });
 
   it("overrides only the root for an explicit path, retaining the caller's profile context", async () => {
     await execute({ path: "/another/worktree" });
-    expect(loadPlaybooks).toHaveBeenCalledWith("/another/worktree", { projectId: "target-project" });
+    expect(loadPlaybooks).toHaveBeenCalledWith("/another/worktree", { projectId: "target-project", projectName: "target-project" });
     expect(resolveForNewRun).toHaveBeenCalledWith("/another/worktree", expect.anything());
     // The runtime provides only a project lookup: validation cannot mutate runs through it.
-    expect(Object.keys(runtime)).toEqual(["projectIdOf"]);
+    expect(Object.keys(runtime)).toEqual(["projectContextOf"]);
   });
 
   it("reports an empty selection explicitly rather than inventing validation results", async () => {

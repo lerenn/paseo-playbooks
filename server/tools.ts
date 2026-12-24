@@ -9,6 +9,7 @@ import { defineAgentTool, type AgentToolDefinition, type AgentToolResult } from 
 import { askHumanText, choicesOfGate, describeCondition, GATE_SUMMARY_MAX, waitsForHuman } from "../shared/gates";
 import { z } from "zod";
 import type { PlaybookEntry, Run, When } from "../shared/types";
+import { isGlobalPlaybook, USER_REPO } from "../shared/repos";
 import { findingSignature, normalizeFindingFile, normalizePr } from "./findings";
 import { repairReport } from "./malformed";
 import { isActive, isAgentlessAttempt, isPaused, isPipeline, isTerminal, restartBlocker, runningAfterTasks, VarValueSchema, workspaceKeptUntil } from "../shared/types";
@@ -367,11 +368,12 @@ function whenView(conditions: When[]) {
 }
 
 function describeEntry(entry: PlaybookEntry) {
-  if (!entry.playbook) return { id: entry.id, repo: entry.repo, file: entry.file, valid: false, errors: entry.errors };
+  if (!entry.playbook) return { id: entry.id, repo: entry.repo, file: entry.file, valid: false, errors: entry.errors, ...(entry.overrides ? { overrides: entry.overrides } : {}) };
   const pb = entry.playbook;
   return {
     id: pb.id,
     repo: entry.repo,
+    ...(entry.overrides ? { overrides: entry.overrides } : {}),
     file: pb.file,
     valid: true,
     title: pb.title,
@@ -448,6 +450,7 @@ export function definitionNote(run: Pick<Run, "definition">): string {
   const def = run.definition;
   if (!def) return "";
   if (def.source === "global") return "\nPlaybook definition and roles: read from the global playbook library.";
+  if (def.source === "user") return "\nPlaybook definition and roles: read from the user playbooks directory (local override, outside Git).";
   if (def.source === "origin") return `\nPlaybook definition and roles: read from ${def.ref} at ${def.sha?.slice(0, 10) ?? "?"} (fetched at start), not from the workspace checkout.`;
   return `\nWARNING: playbook definition and roles come from the workspace checkout, which may be behind origin: ${def.note ?? "no fresh copy was used"}.`;
 }
@@ -1526,7 +1529,7 @@ export function validateTool(runtime: Runtime): AgentToolDefinition {
   return defineAgentTool({
     name: "validate_playbooks",
     description:
-      'Validate playbooks without creating a run or worktree. Pass repo and baseRef to preview the exact Git checkout and playbook definitions for an external isolated run. Compact by default (results[]: id, valid, errors); view "full" returns playbooks in detail (use playbookId for large results).',
+      'Validate playbooks without creating a run or worktree. Pass repo and baseRef to preview the exact Git checkout and playbook definitions for an external isolated run. Compact by default (results[]: id, valid, errors, and source: origin | workspace | global | user, plus overrides when a user playbook replaces a repository definition); view "full" returns playbooks in detail (use playbookId for large results).',
     input: z.object({
       projectId: ProjectArg,
       path: z.string().optional().describe("Workspace folder to check; defaults to yours. Changes only the root; active profiles still come from your workspace project"),
@@ -1540,8 +1543,13 @@ export function validateTool(runtime: Runtime): AgentToolDefinition {
         if (targetProject) {
           if (path || repo || baseRef) throw new UserError("Do not combine projectId with path, repo or baseRef.");
           const { entries, ref, sha } = await runtime.verifiedTarget(agent.id, targetProject);
-          const results = describeEntries(entries, view, playbookId);
           if (playbookId && !entries.some(entry => entry.id === playbookId)) throw new UserError("Unknown playbook on verified branch.");
+          const selected = playbookId ? entries.filter((entry) => entry.id === playbookId) : entries;
+          const described = describeEntries(selected, view) as Array<{ id: string }>;
+          const results = described.map((result, index) => {
+            const entry = selected[index]!;
+            return { ...result, source: entry.repo === USER_REPO ? "user" : isGlobalPlaybook(entry.id) ? "global" : "origin", ...(entry.overrides ? { overrides: entry.overrides } : {}) };
+          });
           const data = { projectId: targetProject, ref, sha, results };
           return ok(JSON.stringify(data), data);
         }
@@ -1552,20 +1560,20 @@ export function validateTool(runtime: Runtime): AgentToolDefinition {
           const described = describeEntries(entries.map(({ entry }) => entry), view, playbookId) as Array<{ id: string; valid: boolean }>;
           const results = described.map((result) => {
             const definition = entries.find(({ entry }) => entry.id === result.id)!;
-            return { ...result, source: definition.source, ...(definition.ref ? { ref: definition.ref } : {}) };
+            return { ...result, source: definition.source, ...(definition.ref ? { ref: definition.ref } : {}), ...(definition.entry.overrides ? { overrides: definition.entry.overrides } : {}) };
           });
           if (playbookId && results.length === 0) throw new UserError(`no playbook "${playbookId}" at ${checkout.ref} or in the caller's workspace`);
           return ok(`Validated ${results.length} playbook(s) for "${checkout.repo}" at ${checkout.ref} (${checkout.sha}).`, { checkout, results });
         }
-        const projectId = await runtime.projectIdOf(agent.workspaceId);
-        const loaded = await loadPlaybooks(dir, projectId ? { projectId } : {});
+        const context = await runtime.projectContextOf(agent.workspaceId);
+        const loaded = await loadPlaybooks(dir, context ?? {});
         if (!loaded.exists) return ok(`No playbooks folder: create .paseo/plugins/playbooks/ or .paseo/playbooks/ in ${dir}.`, { exists: false, project_manager: { configured: false, errors: [] } });
         // What a new run would load: isolated playbooks come from their fresh base branch, not the checkout.
         const resolved = await resolveForNewRun(dir, loaded);
         const described = describeEntries(resolved.map((item) => item.entry), view, playbookId) as Array<{ id: string; valid: boolean }>;
         const results = described.map((result) => {
           const item = resolved.find((candidate) => candidate.entry.id === result.id)!;
-          return { ...result, source: item.source, ...(item.ref ? { ref: item.ref } : {}), ...(item.note ? { note: item.note } : {}) };
+          return { ...result, source: item.source, ...(item.ref ? { ref: item.ref } : {}), ...(item.note ? { note: item.note } : {}), ...(item.entry.overrides ? { overrides: item.entry.overrides } : {}) };
         });
         const invalid = results.filter((result) => !result.valid).length;
         const head = loaded.entries.length === 0 ? "No playbook files found." : invalid === 0 ? `All ${results.length} playbook(s) are valid.` : `${invalid} of ${results.length} playbook(s) have errors.`;

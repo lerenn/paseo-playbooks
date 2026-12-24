@@ -33,9 +33,9 @@ import { PermissionRuleSchema, AgentSettingsSchema, ProviderFallbackSchema, Step
 import { BusError, checkTypes, FilterValueSchema } from "./bus";
 import { JOB_TYPES } from "./job-events";
 import { OVERSIGHT_TYPES } from "./oversight-events";
-import { gateReleaseMsOf, noteDeprecatedKey, quotaLimitsLayerOf, readProjectDefault, readProjectGlobal, readProjectProfiles, type QuotaLimitsLayer } from "./config";
+import { gateReleaseMsOf, noteDeprecatedKey, quotaLimitsLayerOf, readProjectDefault, readProjectGlobal, readProjectProfiles, readUserPlaybooksConfig, type QuotaLimitsLayer } from "./config";
 import { dayNumbers, parseClock, validTimezone, type ClosedHours } from "./closed-hours";
-import { bareId, DEFAULT_REPO, GLOBAL_REPO, qualified } from "../shared/repos";
+import { bareId, DEFAULT_REPO, GLOBAL_REPO, qualified, USER_REPO } from "../shared/repos";
 import { pluginDataDir } from "./data-dir";
 import { MAX_SUBAGENT_ARCHIVE_AFTER_MS } from "./project_manager-archive";
 import { branchNameProblem } from "./branch-name";
@@ -1703,12 +1703,42 @@ function globalPlaybooksDir(): string {
   return path.resolve(pluginDataDir(), "playbooks");
 }
 
-/** Whether the workspace has playbooks to show: its own, or (unless `includeGlobal` is false) the daemon's `@global` library. */
-export async function hasPlaybooks(workspaceDir: string, options: { includeGlobal?: boolean } = {}): Promise<boolean> {
+/** The Paseo project name used as its folder in the user playbooks directory: `projectDisplayName`, else the project root directory name. */
+export function projectFolderNameOf(workspace: { projectDisplayName?: string | null; projectRootPath?: string | null }): string | undefined {
+  const label = workspace.projectDisplayName?.trim();
+  if (label) return label;
+  const root = workspace.projectRootPath?.trim();
+  return root ? path.basename(root) : undefined;
+}
+
+/** A single folder name, never a path or a parent reference. */
+function isProjectFolderName(name: string): boolean {
+  return name !== "." && name !== ".." && !name.includes("/") && !name.includes("\\") && path.basename(name) === name;
+}
+
+/** The user playbooks folder of one project: its project name first, then its project id. Only the matching project's folder is read. */
+async function userProjectFolder(options: { projectId?: string; projectName?: string }): Promise<{ root: string; name: string } | null> {
+  if (!options.projectId && !options.projectName) return null;
+  const config = await readUserPlaybooksConfig();
+  if (!config.enabled) return null;
+  const seen = new Set<string>();
+  for (const name of [options.projectName, options.projectId]) {
+    if (typeof name !== "string" || name.trim() === "" || seen.has(name) || !isProjectFolderName(name)) continue;
+    seen.add(name);
+    const root = path.join(config.dir, name);
+    if ((await listFolder(root)) !== null) return { root, name };
+  }
+  return null;
+}
+
+/** Whether the workspace has playbooks to show: its own, the project's user playbooks, or (unless `includeGlobal` is false) the daemon's `@global` library. */
+export async function hasPlaybooks(workspaceDir: string, options: { includeGlobal?: boolean; projectId?: string; projectName?: string } = {}): Promise<boolean> {
   if (options.includeGlobal !== false) {
     const globalFiles = await listFolder(globalPlaybooksDir());
     if (globalFiles?.some((file) => /\.ya?ml$/.test(file))) return true;
   }
+  const userFolder = await userProjectFolder(options);
+  if (userFolder && (await listFolder(userFolder.root))?.some((file) => /\.ya?ml$/.test(file))) return true;
   for (const relDir of PLAYBOOKS_DIRS) {
     try {
       const names = await readdir(path.join(workspaceDir, relDir));
@@ -1870,6 +1900,8 @@ export interface LoadOptions {
   projectId?: string;
   /** Whether to load the `default` repository; overrides the project's setting (on unless the project turned it off, and on without a project). */
   defaultActive?: boolean;
+  /** The Paseo project name (its folder name in the user playbooks directory). `projectId` is accepted as the folder name when absent. */
+  projectName?: string;
 }
 
 /**
@@ -1888,7 +1920,7 @@ export function loadPlaybooks(workspaceDir: string, options: LoadOptions = {}): 
  * Whatever reads a definition to run it (a run start, validate_playbooks, a restart, an admission check) uses `loadPlaybooks`.
  */
 export function loadPlaybooksForDisplay(workspaceDir: string, options: LoadOptions = {}): Promise<LoadResult> {
-  return displayCached(displayKey("playbooks", workspaceDir, options.projectId, options.activeProfiles, options.includeGlobal, options.defaultActive), () => loadPlaybooks(workspaceDir, options));
+  return displayCached(displayKey("playbooks", workspaceDir, options.projectId, options.projectName, options.activeProfiles, options.includeGlobal, options.defaultActive), () => loadPlaybooks(workspaceDir, options));
 }
 
 async function loadPlaybooksIn(workspaceDir: string, options: LoadOptions): Promise<LoadResult> {
@@ -1931,6 +1963,24 @@ async function loadPlaybooksIn(workspaceDir: string, options: LoadOptions): Prom
     } catch (error) {
       info.errors.push(`could not load: ${error instanceof Error ? error.message : String(error)}`);
       diagnostics.push(`${profilesRel}/${name}: could not load: ${info.errors[0]}`);
+    }
+  }
+  // User playbooks: the project's folder under the user playbooks directory, outside Git. A local definition wins over
+  // the repository definition with the same id; profiles and the global library keep their qualified ids.
+  const userFolder = await userProjectFolder(options);
+  if (userFolder) {
+    const files = await listFolder(userFolder.root);
+    if (files?.some((file) => /\.ya?ml$/.test(file))) {
+      roots.push(userFolder.root);
+      for (const entry of await loadRepo(USER_REPO, userFolder.root, userFolder.root, files)) {
+        const replaced = entries.filter((candidate) => candidate.id === entry.id && candidate.repo !== GLOBAL_REPO);
+        for (const old of replaced) entries.splice(entries.indexOf(old), 1);
+        if (replaced.length > 0) {
+          entry.overrides = [...new Set(replaced.map((old) => old.repo))].join(", ");
+          diagnostics.push(`user playbook "${entry.id}" (${entry.file}) overrides ${replaced.map((old) => qualified(old)).join(", ")} (local override)`);
+        }
+        entries.push(entry);
+      }
     }
   }
   const globalActive = options.includeGlobal ?? (options.projectId ? await readProjectGlobal(options.projectId) : true);
@@ -1994,9 +2044,9 @@ interface Folder {
 
 type Loaded = { entry: PlaybookEntry };
 
-/** The id a repository's playbook goes by: bare in the default repository, `profile:id` in a profile. */
+/** The id a repository's playbook goes by: bare in the default and user repositories, `profile:id` in a profile. */
 export function qualifyId(repo: string, id: string): string {
-  return repo === DEFAULT_REPO ? id : `${repo}:${id}`;
+  return repo === DEFAULT_REPO || repo === USER_REPO ? id : `${repo}:${id}`;
 }
 
 async function loadPlaybook(folder: Folder, name: string, file: string, id: string, stack: string[]): Promise<Loaded> {

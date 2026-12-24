@@ -3,6 +3,9 @@ import type { PlaybookEntry } from "./types";
 /** The repository of the playbooks folders themselves: always active, never listed in the config. */
 export const DEFAULT_REPO = "default";
 
+/** The project's local playbooks from the user playbooks directory: outside Git, shared by every worktree. */
+export const USER_REPO = "user";
+
 /** A daemon library outside the project profile namespace. */
 export const GLOBAL_REPO = "@global";
 

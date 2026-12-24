@@ -63,7 +63,7 @@ import {
 import { summarizeRun } from "./shared/types";
 import { leanRun, stepDetail } from "./shared/lean";
 import { readEventCoreConfig, setProjectProfile } from "./server/config";
-import { hasPlaybooks, loadPlaybooksForDisplay, projectProfilesForDisplay } from "./server/loader";
+import { hasPlaybooks, loadPlaybooksForDisplay, projectFolderNameOf, projectProfilesForDisplay } from "./server/loader";
 import { invalidateDisplayCache } from "./server/display-cache";
 import { GATE_LABEL, Runtime, STEP_LABEL, UserError } from "./server/runtime";
 import { saveAttachment } from "./server/attachments";
@@ -149,7 +149,8 @@ function contribute(server: PluginServerContext, provider?: DiscoveryHost) {
     // The ProjectPlaybooksManager sits on its project's root, which has playbooks: it can manage runs it starts.
     if (request.labels[PROJECT_PLAYBOOKS_MANAGER_LABEL]) return { ...request, tools: [...request.tools, ...tools.common, ...tools.projectManagerStart, tools.projectManager] };
     const manages = runtime.runsOfManager(request.agentId).length > 0 || request.labels["playbooks/manager"] === "true";
-    const extra = manages || runtime.hasReservation(request.workspaceId) || (await hasPlaybooks(request.cwd)) ? tools.manager : request.workspaceId ? workspaceStart : [];
+    const project = request.workspaceId ? await runtime.projectContextOf(request.workspaceId).catch(() => null) : null;
+    const extra = manages || runtime.hasReservation(request.workspaceId) || (await hasPlaybooks(request.cwd, project ?? {})) ? tools.manager : request.workspaceId ? workspaceStart : [];
     return { ...request, tools: [...request.tools, ...tools.common, ...extra] };
   });
 
@@ -200,7 +201,8 @@ function contribute(server: PluginServerContext, provider?: DiscoveryHost) {
     // A project with no workspace is read from its root checkout (the Run Playbook form lists every project of the registry).
     const workspace = workspaceId ? await runtime.peekWorkspace(workspaceId) : project ? await runtime.projectCheckout(project) : null;
     if (!workspace) throw new UserError(workspaceId ? "workspace not found" : "project not found");
-    const loaded = await loadPlaybooksForDisplay(workspace.workspaceDirectory ?? workspace.projectRootPath, { projectId: workspace.projectId });
+    const projectName = projectFolderNameOf(workspace);
+    const loaded = await loadPlaybooksForDisplay(workspace.workspaceDirectory ?? workspace.projectRootPath, { projectId: workspace.projectId, ...(projectName ? { projectName } : {}) });
     // The profiles on offer come from the project's main checkout, the same for every workspace of the project.
     const offered = await projectProfilesForDisplay(workspace.projectRootPath, workspace.projectId);
     return { ...loaded, projectId: workspace.projectId, profiles: offered.profiles, diagnostics: [...offered.diagnostics, ...loaded.diagnostics.filter((note) => !offered.diagnostics.includes(note))] };
@@ -238,7 +240,8 @@ function contribute(server: PluginServerContext, provider?: DiscoveryHost) {
     for (const workspaceId of workspaceIds) {
       const workspace = await runtime.peekWorkspace(workspaceId).catch(() => null);
       const dir = workspace?.workspaceDirectory ?? workspace?.projectRootPath;
-      if (dir && (await hasPlaybooks(dir))) withPlaybooks.push(workspaceId);
+      const projectName = workspace ? projectFolderNameOf(workspace) : undefined;
+      if (dir && (await hasPlaybooks(dir, { ...(workspace ? { projectId: workspace.projectId } : {}), ...(projectName ? { projectName } : {}) }))) withPlaybooks.push(workspaceId);
     }
     return withPlaybooks;
   };

@@ -584,14 +584,14 @@ export type RunScripts = z.infer<typeof RunScriptsSchema>;
 
 /** Where an isolated run's playbook definition (and roles) came from: see ADR 2026-11-10-playbooks-from-fresh-main. */
 export const RunDefinitionSchema = z.object({
-  /** The project's origin, its shared checkout, or the daemon's global library. */
-  source: z.enum(["origin", "workspace", "global"]),
+  /** The project's origin, its shared checkout, the daemon's global library or the user playbooks directory. */
+  source: z.enum(["origin", "workspace", "global", "user"]),
   /** The ref and commit the definition was read at (origin only). */
   ref: z.string().nullable().default(null),
   sha: z.string().nullable().default(null),
   /** Why the workspace checkout was used instead (workspace only). */
   note: z.string().nullable().default(null),
-  /** Set when the workspace checkout was used although origin was the intended source: "definition read from the workspace checkout because origin/<branch> is invalid: <reason>". Null on origin and on runs from before. */
+  /** Set when the workspace checkout was used although origin was the intended source: "definition read from the workspace checkout because origin/<branch> is invalid: <reason>". Null on origin, on user definitions and on runs from before. */
   warning: z.string().nullable().default(null),
 });
 export type RunDefinition = z.infer<typeof RunDefinitionSchema>;
@@ -740,6 +740,8 @@ export const PlaybookEntrySchema = z.object({
   /** `hidden: true` in the YAML: listed in the panel's collapsed "Hidden playbooks" section (still startable, still usable as a sub-playbook). */
   hidden: z.boolean().default(false),
   errors: z.array(z.string()),
+  /** For a user playbook that replaces one from the repository: the repository it overrides (`default` or a profile id). */
+  overrides: z.string().optional(),
   playbook: PlaybookSchema.nullable(),
 });
 export type PlaybookEntry = z.infer<typeof PlaybookEntrySchema>;

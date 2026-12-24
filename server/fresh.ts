@@ -3,7 +3,7 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { GLOBAL_REPO, isGlobalPlaybook } from "../shared/repos";
+import { GLOBAL_REPO, isGlobalPlaybook, USER_REPO } from "../shared/repos";
 import type { Playbook, PlaybookEntry, RunDefinition } from "../shared/types";
 import { assertBranchName } from "./branch-name";
 import { checkoutSnapshot, defaultBranch, exportPaths, freshRefInfo, git, resolveCommit } from "./git";
@@ -22,6 +22,7 @@ export function isAdoptable(entry: PlaybookEntry | undefined): entry is Playbook
  */
 export async function chooseDefinition(input: {
   projectId: string;
+  projectName?: string;
   playbook: Playbook;
   worktreeDir: string;
   baseRef: string;
@@ -35,14 +36,18 @@ export async function chooseDefinition(input: {
   if (input.fetchError) return fallback(`could not fetch ${input.baseRef} (${input.fetchError}); using the workspace checkout's playbook`, `${input.baseRef} could not be fetched: ${shortReason(input.fetchError)}`);
   let entry: PlaybookEntry | undefined;
   try {
-    entry = (await loadPlaybooks(input.worktreeDir, { projectId: input.projectId })).entries.find((candidate) => candidate.id === input.playbook.id);
+    entry = (await loadPlaybooks(input.worktreeDir, { projectId: input.projectId, ...(input.projectName ? { projectName: input.projectName } : {}) })).entries.find((candidate) => candidate.id === input.playbook.id);
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     return fallback(`could not read the playbooks of ${input.baseRef} (${reason}); using the workspace checkout's playbook`, `the playbooks of ${input.baseRef} could not be read: ${shortReason(reason)}`);
   }
   if (!entry) return fallback(`${input.baseRef} has no playbook "${input.playbook.id}"; using the workspace checkout's`, `${input.baseRef} has no playbook "${input.playbook.id}"`);
-  if (!entry.playbook) return fallback(`playbook "${input.playbook.id}" is invalid on ${input.baseRef} (${entry.errors[0] ?? "unknown error"}); using the workspace checkout's`, `${input.baseRef} is invalid: ${shortReason(entry.errors[0] ?? "unknown error")}`);
+  if (!entry.playbook) {
+    if (entry.repo === USER_REPO) return fallback(`the user playbook "${input.playbook.id}" is invalid (${entry.errors[0] ?? "unknown error"}); using the workspace checkout's`, `the user playbook is invalid: ${shortReason(entry.errors[0] ?? "unknown error")}`);
+    return fallback(`playbook "${input.playbook.id}" is invalid on ${input.baseRef} (${entry.errors[0] ?? "unknown error"}); using the workspace checkout's`, `${input.baseRef} is invalid: ${shortReason(entry.errors[0] ?? "unknown error")}`);
+  }
   if (!isAdoptable(entry)) return fallback(`playbook "${input.playbook.id}" on ${input.baseRef} is no longer an isolated, non-singleton playbook; using the workspace checkout's`, `"${input.playbook.id}" on ${input.baseRef} is no longer an isolated, non-singleton playbook`);
+  if (entry.repo === USER_REPO) return { playbook: entry.playbook, definition: { source: "user", ref: null, sha: null, note: null, warning: null } };
   return { playbook: entry.playbook, definition: { source: "origin", ref: input.baseRef, sha: input.baseSha, note: null, warning: null } };
 }
 
@@ -77,8 +82,8 @@ export function definitionMismatch(pinned: Playbook, next: Playbook): string | n
 
 export interface ResolvedEntry {
   entry: PlaybookEntry;
-  /** What a new run would load: `origin` (fresh base, isolated playbooks) or the `workspace` checkout. */
-  source: "origin" | "workspace" | "global";
+  /** What a new run would load: `origin` (fresh base, isolated playbooks), the `workspace` checkout, the global library or a `user` definition. */
+  source: "origin" | "workspace" | "global" | "user";
   ref?: string;
   note?: string;
 }
@@ -108,8 +113,12 @@ export async function externalPlaybooks(workspace: string, checkout: PinnedCheck
   const [caller, pinned] = await Promise.all([loadPlaybooks(workspace, options), readAtRef(checkout.repo, checkout.sha, options)]);
   if ("error" in pinned) throw new Error(pinned.error);
   const entries = new Map<string, ResolvedEntry>();
-  for (const entry of caller.entries) entries.set(entry.id, { entry, source: isGlobalPlaybook(entry.id) ? "global" : "workspace" });
-  for (const entry of pinned.loaded.entries) entries.set(entry.id, { entry, source: "origin", ref: checkout.ref });
+  for (const entry of caller.entries) entries.set(entry.id, { entry, source: entry.repo === USER_REPO ? "user" : isGlobalPlaybook(entry.id) ? "global" : "workspace" });
+  for (const entry of pinned.loaded.entries) {
+    const user = entry.repo === USER_REPO;
+    if (entries.get(entry.id)?.entry.repo === USER_REPO && !user) continue;
+    entries.set(entry.id, { entry, source: user ? "user" : "origin", ...(user ? {} : { ref: checkout.ref }) });
+  }
   return [...entries.values()];
 }
 
@@ -143,13 +152,17 @@ async function loadAtRef(dir: string, base: string, activeProfiles: string[], de
 export async function resolveForNewRun(workspaceDir: string, workspace: LoadResult): Promise<ResolvedEntry[]> {
   const bases = new Map<string, string | null>();
   for (const entry of workspace.entries) {
-    if (entry.repo === GLOBAL_REPO || !isAdoptable(entry)) continue;
+    if (entry.repo === GLOBAL_REPO || entry.repo === USER_REPO || !isAdoptable(entry)) continue;
     bases.set(entry.id, entry.playbook.isolation.base ?? (await defaultBranch(workspaceDir)));
   }
   const activeProfiles = workspace.profiles.filter((profile) => profile.active).map((profile) => profile.id);
   const cache = new Map<string, Awaited<ReturnType<typeof loadAtRef>>>();
   const out: ResolvedEntry[] = [];
   for (const entry of workspace.entries) {
+    if (entry.repo === USER_REPO) {
+      out.push({ entry, source: "user" });
+      continue;
+    }
     const base = bases.get(entry.id);
     if (!base) {
       out.push({ entry, source: entry.repo === GLOBAL_REPO ? "global" : "workspace" });
@@ -163,6 +176,7 @@ export async function resolveForNewRun(workspaceDir: string, workspace: LoadResu
     }
     const copy = fresh.loaded.entries.find((candidate) => candidate.id === entry.id);
     if (!copy) out.push({ entry, source: "workspace", note: `${fresh.ref} has no playbook "${entry.id}"; a new run would use the workspace checkout's` });
+    else if (copy.repo === USER_REPO) out.push({ entry: copy, source: "user" });
     else if (!copy.playbook) out.push({ entry: copy, source: "origin", ref: fresh.ref, note: `invalid on ${fresh.ref}: a new run would fall back to the workspace checkout's copy (which is valid)` });
     else if (!isAdoptable(copy)) out.push({ entry, source: "workspace", note: `on ${fresh.ref} it is no longer an isolated, non-singleton playbook; a new run would use the workspace checkout's` });
     else out.push({ entry: copy, source: "origin", ref: fresh.ref });

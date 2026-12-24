@@ -2,6 +2,7 @@ import { mkdir, rename, writeFile } from "node:fs/promises";
 import { readFile, stat } from "./fsio";
 import { invalidateDisplayCache } from "./display-cache";
 import path from "node:path";
+import { homedir } from "node:os";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { pluginDataDir } from "./data-dir";
 import { DEFAULT_REPO, GLOBAL_REPO } from "../shared/repos";
@@ -11,6 +12,31 @@ import { dayNumbers, parseClock, validTimezone, type ClosedHours } from "./close
 /** `<plugin data dir>/config.yaml` (data-dir.ts): the user's settings (profile activation is per project). */
 export function userConfigFile(): string {
   return path.join(pluginDataDir(), "config.yaml");
+}
+
+/** Default directory of the user playbook library: `$PASEO_HOME/plugins/playbooks`, else `~/.paseo/plugins/playbooks`. */
+export function defaultUserPlaybooksDir(): string {
+  return path.join(process.env.PASEO_HOME || path.join(homedir(), ".paseo"), "plugins", "playbooks");
+}
+
+export interface UserPlaybooksConfig {
+  /** Read the user playbooks directory when it exists (default true). */
+  enabled: boolean;
+  /** Absolute path, or a `~` path. */
+  dir: string;
+}
+
+function expandHome(value: string): string {
+  if (value === "~") return homedir();
+  if (value.startsWith("~/") || value.startsWith("~\\")) return path.join(homedir(), value.slice(2));
+  return path.resolve(value);
+}
+
+/** `user_playbooks: { enabled, dir }` of the user config; malformed values fall back to the defaults. */
+export async function readUserPlaybooksConfig(file: string = userConfigFile()): Promise<UserPlaybooksConfig> {
+  const block = asRecord((await readConfig(file)).user_playbooks);
+  const dir = typeof block.dir === "string" && block.dir.trim() ? expandHome(block.dir.trim()) : defaultUserPlaybooksDir();
+  return { enabled: typeof block.enabled === "boolean" ? block.enabled : true, dir };
 }
 
 /** The parsed user config by file, with the stat it was read at: one stat tells whether it is still current (the plugin's own writes replace the file, so its inode changes). */
