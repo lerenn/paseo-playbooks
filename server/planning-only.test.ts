@@ -87,15 +87,15 @@ after:
     playbook: { name: retro }
 `;
 
-async function fixture(nested = true) {
+async function fixture(nested = true, observed = false) {
   const dir = await mkdtemp(path.join(tmpdir(), "planning-"));
   dirs.push(dir);
   const root = path.join(dir, ".paseo/playbooks");
   await mkdir(path.join(root, "scripts"), { recursive: true });
-  for (const script of ["adopt-check.sh", "gh-selftest.sh", "dedupe-run.sh"]) {
+  for (const script of ["pr-observations.py", "adopt-check.sh", "gh-selftest.sh", "dedupe-run.sh"]) {
     await writeFile(path.join(root, "scripts", script), "#!/bin/sh\ntouch forbidden\nexit 1\n", { mode: 0o755 });
   }
-  for (const role of ["worker", "advisor", "investigator"]) {
+  for (const role of ["github_observer", "worker", "advisor", "investigator"]) {
     const folder = path.join(root, "roles", role);
     await mkdir(folder, { recursive: true });
     await writeFile(path.join(folder, "role.yaml"), `title: ${role}\nreadonly: ${role !== "worker"}\nagent: { provider: claude, model: test }\n`);
@@ -103,7 +103,51 @@ async function fixture(nested = true) {
   }
   await writeFile(path.join(root, "watch.yaml"), "steps:\n  - id: fix\n    role: { name: worker }\n");
   await writeFile(path.join(root, "retro.yaml"), "steps:\n  - id: report\n    role: { name: advisor }\n");
-  await writeFile(path.join(root, "pr.yaml"), "outcomes: [ready, stopped]\n" + pr);
+  if (observed) await writeFile(path.join(root, "github_observation.yaml"), `
+inputs: { urls: { required: true } }
+outputs:
+  facts: { value: "{{ steps.read.outputs.facts }}" }
+  receipt: { value: "{{ steps.verify.outputs.receipt }}" }
+steps:
+  - id: inventory
+    script: { run: pr-observations.py }
+    inputs: { mode: inventory, purpose: adoption, consumer: adopt_check, minutes: "10", urls: ~ }
+    outputs: { scope: {}, deadline: {} }
+  - id: read
+    needs: [inventory]
+    role: { name: github_observer }
+    inputs:
+      purpose: adoption
+      scope: "{{ steps.inventory.outputs.scope }}"
+      deadline: "{{ steps.inventory.outputs.deadline }}"
+    outputs: { facts: {}, observed_at: {} }
+  - id: verify
+    needs: [read]
+    script: { run: pr-observations.py }
+    inputs:
+      mode: verify
+      purpose: adoption
+      consumer: adopt_check
+      scope: "{{ steps.inventory.outputs.scope }}"
+      deadline: "{{ steps.inventory.outputs.deadline }}"
+      facts: "{{ steps.read.outputs.facts }}"
+      observed: "{{ steps.read.outputs.observed_at }}"
+    outputs: { receipt: {} }
+`);
+  const graph = observed ? pr.replace("  - id: adopt_check\n    needs: [investigate]", `  - id: adopt_check_facts
+    needs: [investigate]
+    playbook: { name: github_observation }
+    inputs: { urls: "{{ steps.investigate.outputs.existing_pr_urls }}" }
+  - id: adopt_check
+    needs: [investigate, adopt_check_facts]
+    inputs:
+      plan: "{{ steps.investigate.outputs.plan }}"
+      existing_pr_urls: "{{ steps.investigate.outputs.existing_pr_urls }}"
+      existing_pr_heads: "{{ steps.investigate.outputs.existing_pr_heads }}"
+      facts_purpose: adoption
+      facts: "{{ steps.adopt_check_facts.outputs.facts }}"
+      facts_receipt: "{{ steps.adopt_check_facts.outputs.receipt }}"`) : pr;
+  await writeFile(path.join(root, "pr.yaml"), "outcomes: [ready, stopped]\n" + graph);
   await writeFile(path.join(root, "outer.yaml"), wrapper);
   const entry = (await loadPlaybooks(dir)).entries.find(e => e.id === (nested ? "outer" : "pr"))!;
   expect(entry.errors).toEqual([]);
@@ -149,6 +193,65 @@ function held(run: Run) {
 }
 
 describe("planning only", () => {
+  it.each([true, false])("keeps the adoption observer pending in planning mode (nested %s)", async nested => {
+    const run = await fixture(nested, true);
+    const prefix = nested ? "pr." : "";
+    restrict(run);
+    finish(run, prefix + "investigate", "fix_needed", plan);
+    expect(engine.readySteps(run)).toEqual([prefix + "plan_review"]);
+    finish(run, prefix + "plan_review", "approved");
+    held(run);
+    for (const id of ["adopt_check_facts.inventory", "adopt_check_facts.read", "adopt_check_facts.verify", "adopt_check", "implement"]) {
+      expect(run.steps[prefix + id]?.attempts).toEqual([]);
+      expect(() => start(run, prefix + id)).toThrow(/Planning only/);
+    }
+  });
+
+  it("still requires observation before adoption in an unrestricted run", async () => {
+    const run = await fixture(false, true);
+    finish(run, "investigate", "fix_needed", plan);
+    expect(engine.readyScripts(run)).toEqual(["adopt_check_facts.inventory"]);
+    expect(run.steps.adopt_check!.status).toBe("pending");
+    expect(run.steps.implement!.status).toBe("pending");
+  });
+
+  it.each([true, false])("rejects missing or redirected adoption inputs before activation (nested %s)", async nested => {
+    const run = await fixture(nested, true);
+    const prefix = nested ? "pr." : "";
+    for (const local of ["adopt_check_facts.inventory", "adopt_check_facts.read", "adopt_check_facts.verify", "adopt_check"]) {
+      const id = prefix + local;
+      for (const key of Object.keys(engine.stepDef(run, id).inputs)) {
+        for (const replacement of [null, key === "facts" ? "[]" : "none"]) {
+          const bad = structuredClone(run);
+          const inputs = engine.stepDef(bad, id).inputs;
+          if (replacement === null) delete inputs[key];
+          else inputs[key]!.source = replacement;
+          const before = structuredClone(bad);
+          expect(() => restrict(bad), id + "." + key).toThrow(/unsupported pinned planning graph/);
+          expect(bad).toEqual(before);
+        }
+      }
+    }
+  });
+
+  it("holds existing PRs before observation and rejects malformed observer paths", async () => {
+    const run = await fixture(false, true);
+    for (const mutate of [
+      (r: Run) => { engine.stepDef(r, "adopt_check").needs[1] = "adopt_check_facts.read"; },
+      (r: Run) => { engine.stepDef(r, "adopt_check_facts.verify").needs = ["investigate"]; },
+      (r: Run) => { r.playbook.roles.github_observer!.readonly = false; },
+      (r: Run) => { engine.stepDef(r, "adopt_check").inputs.facts_receipt!.source = "none"; },
+    ]) {
+      const bad = structuredClone(run);
+      mutate(bad);
+      expect(() => restrict(bad)).toThrow(/unsupported pinned planning graph/);
+      expect(bad.planningOnly).toBeFalsy();
+    }
+    restrict(run);
+    finish(run, "investigate", "existing_pr", { ...plan, existing_pr_urls: "sample", existing_pr_heads: "sample" });
+    held(run);
+  });
+
   it.each(["approved", "rejected"])("stops a plan after %s without running adoption or delivery", async outcome => {
     const run = await fixture();
     restrict(run);

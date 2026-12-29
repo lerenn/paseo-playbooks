@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { isDeferred } from "../shared/gates";
-import { isAgentlessAttempt, isManagerless, isPipeline, isTerminal, PlanningOnlySchema, PlaybookSchema, RunDefinitionSchema, scriptAttemptId, type Gate, type PlanningOnly, type Run } from "../shared/types";
+import { isAgentlessAttempt, isManagerless, isPipeline, isTerminal, PlanningOnlySchema, PlaybookSchema, RunDefinitionSchema, scriptAttemptId, type Gate, type PlanningOnly, type Run, type Step } from "../shared/types";
 import { note } from "./event-core";
 
 const ENABLED = "planning_only_enabled";
@@ -20,6 +20,42 @@ function binding(run: Run): string {
 
 function receipt(p: PlanningOnly): string {
   return `Enabled for ${p.runId} by ${p.actor} at ${p.sha} (${p.binding}). Only ${p.investigation} and ${p.review}. Reason: ${p.reason}`;
+}
+
+// Planning never executes the adoption path. Recognize only the direct
+// dependency or its pinned read-only observation block, all still pending.
+function adoptionPath(run: Run, investigation: string, check: Step): boolean {
+  const block = check.id + "_facts";
+  const chain = run.playbook.steps.filter(s => s.id.startsWith(block + "."));
+  if (check.needs[0] !== investigation) return false;
+  if (!chain.length && !run.playbook.blocks[block]) return check.needs.length === 1;
+  if (run.playbook.blocks[block]?.playbook !== "github_observation" || chain.length !== 3 ||
+      chain.some(s => s.afterTask || s.when?.length || s.needs.length !== 1)) return false;
+  const [inventory, read, verify] = chain;
+  // Check the whole input chain before pinning it. A correct receipt
+  // reference alone cannot prove which facts went into verification.
+  const output = (id: string, key: string) => "{{ steps." + id + ".outputs." + key + " }}";
+  const wired = (step: Step, expected: Record<string, string>) =>
+    Object.keys(step.inputs).length === Object.keys(expected).length &&
+    Object.entries(expected).every(([key, source]) => step.inputs[key]?.source === source);
+  const observation = (step: Step, mode: string, parent: string) =>
+    step.id === block + "." + mode && step.kind === "script" && step.script?.endsWith("/pr-observations.py") &&
+    step.needs[0] === parent;
+  const urls = output(investigation, "existing_pr_urls");
+  const scope = output(inventory.id, "scope");
+  const deadline = output(inventory.id, "deadline");
+  const facts = output(read.id, "facts");
+  return !!(observation(inventory, "inventory", investigation) &&
+    wired(inventory, { mode: "inventory", purpose: "adoption", consumer: "adopt_check", minutes: "10", urls }) &&
+    read.id === block + ".read" && read.kind === "agent" && read.role === "github_observer" &&
+    run.playbook.roles[read.role]?.readonly && read.needs[0] === inventory.id &&
+    wired(read, { purpose: "adoption", scope, deadline }) &&
+    observation(verify, "verify", read.id) &&
+    wired(verify, { mode: "verify", purpose: "adoption", consumer: "adopt_check",
+      scope, deadline, facts, observed: output(read.id, "observed_at") }) &&
+    check.needs.length === 2 && check.needs[1] === verify.id &&
+    wired(check, { facts_purpose: "adoption", facts, facts_receipt: output(verify.id, "receipt"),
+      plan: output(investigation, "plan"), existing_pr_urls: urls, existing_pr_heads: output(investigation, "existing_pr_heads") }));
 }
 
 /** Recognize a single complete PR planning path, including an expanded nested block.
@@ -47,7 +83,7 @@ function scope(run: Run) {
   requireProof(inv.kind === "agent" && inv.role === "investigator" && roles[inv.role]?.readonly && !inv.when?.length &&
     inv.outcomes.includes("fix_needed") && inv.outcomes.includes("existing_pr") &&
     check?.kind === "script" && !check.afterTask && check.script?.split("/").at(-1) === "adopt-check.sh" &&
-    check.needs.length === 1 && check.needs[0] === inv.id &&
+    adoptionPath(run, inv.id, check) &&
     review?.kind === "agent" && !review.afterTask && review.role === "advisor" && roles[review.role]?.readonly &&
     review.needs.length === 1 && review.needs[0] === check.id && review.when?.length === 1 &&
     when?.source.replace(/\s/g, "") === "{{steps." + check.id + ".outputs.adopted}}" &&
