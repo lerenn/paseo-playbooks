@@ -952,6 +952,14 @@ export class Runtime {
     }
   }
 
+  /**
+   * The plugin's own long-lived client. A hook or RPC `context.paseo` closes when its handler returns, so
+   * it cannot serve the timers, the caches and the runs that outlive it. Call before the first `attach`.
+   */
+  useDaemonApi(paseo: PaseoApi): void {
+    this.paseo = paseo;
+  }
+
   /** Every hook, tool and RPC context hands us the daemon API; the first one triggers reconcile. */
   attach(paseo: PaseoApi): Promise<void> {
     this.paseo ??= paseo;

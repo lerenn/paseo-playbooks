@@ -103,6 +103,9 @@ function contribute(server: PluginServerContext, provider?: DiscoveryHost) {
   });
   const discovery = provider && new StepDiscovery(store, provider);
   const runtime = new Runtime(store, {}, discovery);
+  // Absent from the SDK types this is built against (and from older daemons, where the first context's client is kept as before).
+  const daemonApi = (server as PluginServerContext & { paseo?: PaseoApi }).paseo;
+  if (daemonApi) runtime.useDaemonApi(daemonApi);
 
   /** Every entry point waits for the store, hands the runtime the daemon API and waits (briefly) for the runs to be picked up again, never for the sweeps or the session reload. */
   const enter = async (paseo: PaseoApi) => {
