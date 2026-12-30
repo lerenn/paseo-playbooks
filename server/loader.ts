@@ -1,3 +1,4 @@
+import { readResource } from "./role-resources";
 import { constants } from "node:fs";
 import { StartAfterSchema } from "../shared/start-conditions";
 import { startConditionRefs } from "./start-checks";
@@ -402,6 +403,7 @@ const STEP_DESCRIPTION_MAX = 2000;
 
 const RawStepSchema = z.object({
     permissions: z.never({ error: "permissions only applies to a playbook or defaults" }).optional(),
+    commands: z.never({ error: "commands belongs in defaults/main.yaml or role.yaml" }).optional(),
     skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     id: z.string(),
     /** Full name (details panel, graph); on a playbook step, the block's frame. Default: the id, capitalised. */
@@ -930,6 +932,7 @@ const RawGroupSchema = z
   .strict();
 
 const RawPlaybookSchema = z.object({
+    commands: z.never({ error: "commands belongs in defaults/main.yaml or role.yaml" }).optional(),
     skills: z.never({ error: "skills belongs in defaults/main.yaml or role.yaml" }).optional(),
     title: z.string().optional(),
     description: z.string().optional(),
@@ -1010,7 +1013,12 @@ const RawPlaybookSchema = z.object({
     after: z.array(RawAfterSchema).optional(),
   });
 
-const RawSkillsSchema = z.object({
+const RawIncludesSchema = z.object({
+  /** Resource names in this repository or profile. */
+  include: z.array(z.string().regex(ID)).optional(),
+}).strict();
+
+const RawSkillsSchema = RawIncludesSchema.extend({
   /** Inherit ambient provider skills. False restricts the role to listed names. */
   inherit: z.boolean().optional(),
   /** Additional skill names usable by this role. */
@@ -1020,6 +1028,8 @@ const RawSkillsSchema = z.object({
 const RawRoleSchema = z.object({
     /** Role-specific skill policy. */
     skills: RawSkillsSchema.optional(),
+    /** Markdown command guides bundled with this role or profile. */
+    commands: RawIncludesSchema.optional(),
     title: z.string().optional(),
     readonly: z.boolean().default(false),
     agent: RawAgentSchema.optional(),
@@ -1028,6 +1038,8 @@ const RawRoleSchema = z.object({
 const RawDefaultsSchema = z.object({
     /** Default skill policy for step and gate roles. */
     skills: RawSkillsSchema.optional(),
+    /** Markdown command guides bundled with this role or profile. */
+    commands: RawIncludesSchema.optional(),
     /** Named agent settings roles, steps and playbooks reference with `agent: { tier: <name> }`. */
     tiers: z.record(z.string(), RawTierSchema).optional(),
     agent: RawAgentSchema.optional(),
@@ -1199,7 +1211,7 @@ interface RoleLoad {
   errors: string[];
 }
 
-async function loadRole(root: string, relDir: string, id: string, tiers: Tiers, policy?: RawDefaults["skills"]): Promise<RoleLoad> {
+async function loadRole(root: string, relDir: string, id: string, defaults: RawDefaults): Promise<RoleLoad> {
   const rel = `${relDir}/roles/${id}`;
   if (!ID.test(id)) return { role: null, errors: [`role "${id}": invalid name (lowercase letters, digits, - and _)`] };
   const raw = await readYaml(path.join(root, "roles", id, "role.yaml"), `${rel}/role.yaml`);
@@ -1211,12 +1223,24 @@ async function loadRole(root: string, relDir: string, id: string, tiers: Tiers, 
   if ("error" in raw || instructions === null) return { role: null, errors };
   const parsed = RawRoleSchema.safeParse(raw.value);
   if (!parsed.success) return { role: null, errors: [...errors, ...formatZodError(`${rel}/role.yaml`, parsed.error)] };
-  const agent = resolveAgent(parsed.data.agent, tiers, "agent", (message) => errors.push(`${rel}/role.yaml: ${message}`));
+  const agent = resolveAgent(parsed.data.agent, defaults.tiers ?? {}, "agent", (message) => errors.push(`${rel}/role.yaml: ${message}`));
+  const policy = defaults.skills;
+  const resources: NonNullable<Role["resources"]> = [];
+  for (const kind of ["skill", "command"] as const) {
+    const key = kind === "skill" ? "skills" : "commands";
+    const names = new Set([...(defaults[key]?.include ?? []), ...(parsed.data[key]?.include ?? [])]);
+    try {
+      resources.push(...await mapLimit([...names], name => readResource(root, relDir, kind, name)));
+    } catch (error) {
+      errors.push(`${rel}/role.yaml: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   if (errors.length > 0) return { role: null, errors };
   return {
     role: {
       id,
       title: parsed.data.title ?? id,
+      ...(resources.length ? { resources } : {}),
       ...((parsed.data.skills?.inherit ?? policy?.inherit ?? true) ? {} : {
         allowedSkills: [...new Set([...(policy?.allow ?? []), ...(parsed.data.skills?.allow ?? [])])],
       }),
@@ -1769,7 +1793,7 @@ async function loadRepo(repo: string, root: string, relDir: string, names: strin
   const defaultsErrors = [...mainErrors, ...managerErrors];
   const roleCache = new Map<string, Promise<RoleLoad>>();
   const role = (id: string) => {
-    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults.tiers ?? {}, defaults.skills));
+    if (!roleCache.has(id)) roleCache.set(id, loadRole(root, relDir, id, defaults));
     return roleCache.get(id)!;
   };
   const loads = new Map<string, Promise<Loaded>>();

@@ -516,6 +516,10 @@ Reply to the human in French. Keep gate summaries under three lines.
 manager:
   prompt: Before you accept the implement step, check that its PR exists.</code></pre>
 <h3 id="agent-rules">Agent rules</h3>
+<h3>Bundled role resources</h3>
+<p>In role.yaml or defaults/main.yaml use <code>include</code> to index local guides for step and gate agents. Each profile supplies its own <code>skills/qa/SKILL.md</code> (name and description in front matter) and <code>commands/check.md</code> (first line describes the command). Defaults and role lists combine. Dispatch verifies the pinned files, including skill helpers. Agents receive paths and descriptions for on-demand use. No global command registration or automatic execution.</p>
+<pre><code>skills: { inherit: false, include: [qa] }
+commands: { include: [check] }</code></pre>
 <p><code>agent_rules</code> is a list of short house rules (at most 20, each at most 500 characters) in <code>defaults/main.yaml</code>. The plugin puts them in a "Rules" section of the prompt of every agent of the folder's playbooks: the Playbook Manager (after its instructions), step role agents, after-task agents, role deciders and fan-out child managers. The section is the plugin's own: a playbook's prompts and instructions cannot override it. A playbook may add rules with its own <code>agent_rules:</code>. Order: the repository's, the playbook's, then its sub-playbooks'; a rule written twice appears once. There is no way to drop a repository rule in one playbook. A malformed value (not a list, an empty or non-string entry, too long, too many) makes the playbook invalid. An agent keeps the prompt it started with: a changed list applies to agents started or restarted afterwards.</p>
 <p class="file">Example: defaults/main.yaml and a playbook</p>
 <pre><code># defaults/main.yaml

@@ -1,3 +1,4 @@
+import { resourcePath } from "./role-resources";
 import type { Gate, GateChoice, Playbook, Role, Run, Step, VarValue } from "../shared/types";
 import { jobsText } from "./engine";
 import { replaceRefs } from "../shared/vars";
@@ -241,9 +242,15 @@ function describeOutputs(step: Step): string {
 
 /** System prompt for a step agent: role instructions plus the step protocol. */
 function roleInstructions(role: Role, run?: Pick<Run, "worktree" | "workspaceDir">): string {
-  const text = run ? withWorktree(role.instructions, run) : role.instructions;
+  let text = run ? withWorktree(role.instructions, run) : role.instructions;
+  if (role.resources?.length) {
+    const directory = run?.worktree?.path ?? run?.workspaceDir ?? ".";
+    const index = role.resources.map(r => `- ${r.kind} ${r.name}: ${r.description} (${resourcePath(r, directory)})`);
+    text = `Bundled role resources. Read the indicated file when relevant, using its adjacent helpers. Prefer these paths over provider copies. Commands are guides, never run automatically.\n${index.join("\n")}\n\n${text}`;
+  }
   if (!role.allowedSkills) return text;
-  const scope = role.allowedSkills.length ? "Use only these skills: " + role.allowedSkills.join(", ") + "." : "Do not use any skills.";
+  const names = [...new Set([...role.allowedSkills, ...(role.resources ?? []).filter(r => r.kind === "skill").map(r => r.name)])];
+  const scope = names.length ? "Use only these skills: " + names.join(", ") + "." : "Do not use any skills.";
   return `Playbook skill policy: ${scope} Ignore automatic skill triggers and do not open or follow other skill instructions, even if referenced below. This does not restrict tools or workflow dispatch.\n\n${text}`;
 }
 

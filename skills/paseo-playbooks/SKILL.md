@@ -1592,3 +1592,31 @@ reconciliation. Restarting a child requires its original live pool and a slot.
 ## Role skills
 
 Set `skills: { inherit: false, allow: [] }` in defaults/main.yaml to tell step and gate agents to ignore ambient skills. Add `skills: { allow: [qa] }` in role.yaml to extend the default list. A role can override inherit. Omission preserves provider behavior. This is system prompt guidance. The provider may still list skills and files remain accessible.
+
+### Bundled role resources
+
+Declare resources in `roles/<id>/role.yaml` or `defaults/main.yaml`.
+
+```yaml
+skills: { inherit: false, include: [qa] }
+commands: { include: [check] }
+```
+
+Put a skill in `skills/qa/SKILL.md` with YAML front matter containing
+`name: qa` and a short `description`, followed by instructions. Keep its
+helpers beside it. Put a command guide in `commands/check.md` with a
+descriptive first heading. Use lowercase identifiers as for roles.
+
+Each repository, including each `profiles/<id>/`, resolves its own files.
+Defaults and role includes combine without duplicates. There is no fallback
+to other profiles or provider skills. Use `allow` for ambient skills only.
+Step agents and gate deciders get descriptions and absolute paths in their
+system prompt. They read the files on demand. No workspace slash commands
+are registered and no commands run automatically. This is guidance, not an
+access restriction.
+
+Use `validate_playbooks` with `view: "full"` to inspect `roleResources`.
+Validation rejects missing resources and symlinks. Dispatch checks file
+contents and executable bits against the loaded definition. Keep generated
+output outside the bundle. Restore any changed files or start a new run
+with the updated definition. An active script refresh does not repin resources.

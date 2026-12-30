@@ -1,0 +1,1 @@
+steps: [{ id: read, role: { name: reader } }]

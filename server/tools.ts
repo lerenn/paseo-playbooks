@@ -374,6 +374,8 @@ function describeEntry(entry: PlaybookEntry) {
     repo: entry.repo,
     file: pb.file,
     valid: true,
+    roleResources: Object.fromEntries(Object.values(pb.roles).filter(role => role.resources?.length)
+      .map(role => [role.id, role.resources!.map(({ kind, name }) => ({ kind, name }))])),
     title: pb.title,
     description: pb.description,
     hidden: entry.hidden,

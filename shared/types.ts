@@ -296,6 +296,14 @@ export const InputWiringSchema = z.object({
 export type InputWiring = z.infer<typeof InputWiringSchema>;
 
 export const RoleSchema = z.object({
+  /** Profile-local files pinned with the definition. Older runs have no resources. */
+  resources: z.array(z.object({
+    kind: z.enum(["skill", "command"]),
+    name: z.string().regex(/^[a-z][a-z0-9_-]*$/),
+    folder: z.string(),
+    description: z.string(),
+    digest: z.string(),
+  })).optional(),
   /** Effective skill names. Undefined leaves provider behavior unchanged. */
   allowedSkills: z.array(z.string()).optional(),
   id: z.string(),

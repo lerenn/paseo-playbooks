@@ -1,0 +1,3 @@
+readonly: true
+skills: { inherit: false, include: [links] }
+commands: { include: [review] }

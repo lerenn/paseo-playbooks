@@ -1,3 +1,5 @@
+import { verifyResources } from "./role-resources";
+import { stepSystemPrompt, gateDeciderSystemPrompt } from "./prompts";
 import { chmod, cp, mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -28,6 +30,60 @@ afterEach(async () => {
 });
 
 describe("loadPlaybooks", () => {
+  it("pins helpers and injects only the owning profile's index into steps and gates", async () => {
+    const dir = await workspace({});
+    for (const profile of ["east", "west", "missing"]) {
+      await workspace({
+        "defaults/main.yaml": "skills: { inherit: false, include: [qa] }",
+        "roles/implementer/role.yaml": "skills: { include: [qa] }\ncommands: { include: [check] }",
+        "commands/check.md": "# Check " + profile + "\nCommand body",
+        ...(profile === "missing" ? {} : {
+          "skills/qa/SKILL.md": `---\nname: qa\ndescription: Check ${profile}\n---\nSkill body`,
+          "skills/qa/bin/run.sh": "echo original",
+        }),
+        "go.yaml": "steps: [{ id: draft, role: { name: implementer } }]",
+      }, true, ".paseo/plugins/playbooks/profiles/" + profile, dir);
+    }
+    const { entries } = await loadPlaybooks(dir, { activeProfiles: ["east", "west", "missing"] });
+    expect(entries.find(e => e.id === "missing:go")?.errors.join()).toContain('skill "qa"');
+    for (const profile of ["east", "west"]) {
+      const pb = entries.find(e => e.id === profile + ":go")!.playbook!;
+      const role = pb.roles.implementer!;
+      expect(role.resources).toHaveLength(2);
+      const run = { workspaceDir: dir, worktree: null };
+      for (const prompt of [
+        stepSystemPrompt(pb, pb.steps[0]!, role, run),
+        gateDeciderSystemPrompt(pb, { id: "g", stepId: "draft" } as never, role, [], run),
+      ]) {
+        expect(prompt).toContain("Use only these skills: qa.");
+        expect(prompt).toContain("Check " + profile);
+        expect(prompt).toContain(dir + "/.paseo/plugins/playbooks/profiles/" + profile + "/commands/check.md");
+        expect(prompt).not.toMatch(/Skill body|Command body/);
+        expect(prompt).not.toContain(profile === "east" ? "Check west" : "Check east");
+      }
+      await verifyResources(role, dir);
+      await writeFile(path.join(dir, role.resources![0]!.folder, "skills/qa/bin/run.sh"), "echo changed");
+      await expect(verifyResources(role, dir)).rejects.toThrow("changed");
+    }
+  });
+
+  it("rejects escaping paths, absent commands, malformed skills and misplaced declarations", async () => {
+    const dir = await workspace({
+      "roles/implementer/role.yaml": "skills: { include: [qa] }",
+      "skills/qa/SKILL.md": "no front matter",
+      "roles/run/role.yaml": "commands: { include: [missing] }",
+      "roles/run/instructions.md": "Run",
+      "roles/out/role.yaml": "skills: { include: [../escape] }",
+      "roles/out/instructions.md": "Run",
+      "bad.yaml": "steps: [{ id: a, role: { name: implementer } }]",
+      "missing.yaml": "steps: [{ id: a, role: { name: run } }]",
+      "escape.yaml": "steps: [{ id: a, role: { name: out } }]",
+      "wrong.yaml": "commands: { include: [a] }\nsteps: [{ id: a, role: { name: reviewer } }]",
+    });
+    const { entries } = await loadPlaybooks(dir);
+    for (const [id, message] of Object.entries({bad: "front matter", missing: "missing", escape: "include", wrong: "commands"}))
+      expect(entries.find(e => e.id === id)?.errors.join()).toContain(message);
+  });
   it("resolves role skill names and rejects typos and misplaced policies", async () => {
     const dir = await workspace({
       "defaults/main.yaml": "skills: { inherit: false, allow: [common] }",
