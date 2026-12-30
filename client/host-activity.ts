@@ -1,4 +1,5 @@
 import type { getPaseoClient, PluginHostSummary } from "@getpaseo/plugin/client";
+import { type Attempt, isAgentlessAttempt } from "../shared/types";
 import { PROJECT_PLAYBOOKS_MANAGER_LABEL } from "../shared/project_manager";
 
 export function selectedOnline(hosts: readonly PluginHostSummary[], selected: readonly string[]) {
@@ -7,6 +8,19 @@ export function selectedOnline(hosts: readonly PluginHostSummary[], selected: re
 
 export function agentTarget(hosts: readonly PluginHostSummary[], serverId: string, agentId: string) {
   return selectedOnline(hosts, [serverId]).length ? { serverId, agentId } : null;
+}
+
+/** What `navigation.openAgent` opens; without a `serverId`, an agent of the current host. */
+export type AgentLink = { agentId: string; serverId?: string };
+
+/** The agent a press on an attempt opens, on the host it runs on; null when there is none, or when the app is not connected to that host. */
+export function attemptTarget(hosts: readonly PluginHostSummary[], attempt: Pick<Attempt, "agentId" | "host">): AgentLink | null {
+  if (isAgentlessAttempt(attempt.agentId)) return null;
+  return attempt.host ? agentTarget(hosts, attempt.host.serverId, attempt.agentId) : { agentId: attempt.agentId };
+}
+
+export function hostName(hosts: readonly PluginHostSummary[], serverId: string): string {
+  return hosts.find((host) => host.serverId === serverId)?.label || serverId;
 }
 
 type Agents = ReturnType<typeof getPaseoClient>["agents"];

@@ -1,6 +1,7 @@
 import { z } from "zod";
-import type { PermissionPolicy, PermissionRule } from "../shared/types";
+import { DEFAULT_PERMISSION_POLICY, type PermissionPolicy, type PermissionRule, type PlaybookPermissions } from "../shared/types";
 import { GATE_SUMMARY_MAX } from "../shared/gates";
+import { hostJson, isPlainText } from "./host-text";
 
 /** The part of an agent's permission request the plugin reads. */
 export interface PermissionRequestLike {
@@ -37,12 +38,101 @@ export function describePermission(request: PermissionRequestLike, who: string):
   };
 }
 
+/** Names under which a request may give its directory, in the order they are looked for. */
+const DIRECTORY_FIELDS = ["cwd", "workdir", "working_directory", "workingDirectory"];
+
+/**
+ * `describePermission` for an agent that works for a step on another host. A human allows what may run on another machine, so it also says
+ * where, and every parameter the usual text leaves out: each as JSON on one line, so none is changed or can look like another line.
+ * `where.directory`: the one it runs in when the request gives none, with `where.note` saying whose it is. `unreadable`: something could not be written out.
+ */
+export function describeHostedPermission(request: PermissionRequestLike, who: string, where: { host: string; directory: string | null; note: string }): ReturnType<typeof describePermission> & { unreadable: boolean } {
+  const text = describePermission(request, who);
+  const what = target(request);
+  let unreadable = false;
+  const json = (value: unknown) => {
+    try {
+      return hostJson(value) ?? "(cannot be shown)";
+    } catch {
+      unreadable = true;
+      return "(cannot be shown)";
+    }
+  };
+  const fields = (["detail", "input"] as const).flatMap((part) => {
+    const value = request[part];
+    if (value === undefined || value === null) return [];
+    if (typeof value !== "object" || Array.isArray(value)) return [{ path: part as string, name: "", value: value as unknown }];
+    return Object.entries(value).filter(([, entry]) => entry !== undefined && entry !== null).map(([name, entry]) => ({ path: `${part}.${/^[\w-]{1,60}$/.test(name) ? name : json(name)}`, name, value: entry as unknown }));
+  });
+  const directory = DIRECTORY_FIELDS.flatMap((name) => fields.filter((field) => field.name === name && typeof field.value === "string" && field.value.trim() !== ""))[0]?.value;
+  const others = fields.filter(({ name, value }) => !(typeof value === "string" && value.trim() === what && isPlainText(value)) && !(DIRECTORY_FIELDS.includes(name) && value === directory))
+    .map(({ path, value }) => `- ${path}: ${json(value)}`);
+  const place = directory !== undefined ? `${json(directory)} (given by the request)` : where.directory === null ? where.note : `${json(where.directory)} (${where.note})`;
+  const [agent, tool, ...rest] = text.details.split("\n\n");
+  return { ...text, unreadable, details: [agent!, tool!, `Host: ${where.host}.`, `Directory: ${place}.`, ...rest, others.length > 0 ? `Other parameters:\n${others.join("\n")}` : ""].filter(Boolean).join("\n\n") };
+}
+
 /** What a denied agent reads. */
 export const DENY_MESSAGE =
   "The plugin refused this request (permissions.on_request: deny). Do not retry it as it is: pick another way, with simple separate commands (no `cd && sed -i && rm -rf` chains, no `rm -rf` globs) and the file tools for edits.";
 
 export function policyText(policy: PermissionPolicy): string {
   return `permissions.on_request: ${policy}`;
+}
+
+/** The policy a request of an agent on another host falls under, with the names the history and the agent read it by. */
+export interface AppliedPolicy {
+  policy: PermissionPolicy;
+  allow: PermissionRule[] | undefined;
+  /** The setting and its value: `permissions.remote.on_request: deny`. */
+  text: string;
+  /** Who answered, as the history says it. */
+  by: string;
+  /** The setting that holds `allow`. */
+  allowText: string;
+  /** Exceptions that must allow the request too: those of another policy that also asks a human. */
+  also?: PermissionRule[];
+}
+
+/**
+ * The policy for a request of an agent on another host (ADR 2026-12-28-remote-permission-policy): only `permissions.remote`, never the
+ * local exceptions, and never `authorize` unless `remote` says so. The default is worked out here, so a run saved before `remote`
+ * existed gets it.
+ */
+export function appliedRemotePolicy(permissions: PlaybookPermissions | undefined): AppliedPolicy {
+  const written = permissions?.remote?.onRequest;
+  const policy = written ?? ((permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY) === "deny" ? "deny" : "escalate");
+  const text = `permissions.remote.on_request: ${policy}${written ? "" : ", the default"}`;
+  return { policy, allow: permissions?.remote?.allow, text, by: `plugin policy (${text})`, allowText: "permissions.remote.allow" };
+}
+
+const STRICTNESS: Record<PermissionPolicy, number> = { authorize: 0, escalate: 1, deny: 2 };
+
+/**
+ * The policy for an agent of the plugin's own daemon that names an agent on another host as its parent: the stricter of the local and the
+ * remote one. Its parent is only a label it carries, so that label must not get it more than an agent here has.
+ */
+export function strictestPolicy(permissions: PlaybookPermissions | undefined): AppliedPolicy {
+  const remote = appliedRemotePolicy(permissions);
+  const policy = permissions?.onRequest ?? DEFAULT_PERMISSION_POLICY;
+  if (STRICTNESS[policy] < STRICTNESS[remote.policy]) return remote;
+  if (policy === remote.policy) return policy === "escalate" ? { ...remote, also: permissions?.allow ?? [] } : remote;
+  return { policy, allow: permissions?.allow, text: policyText(policy), by: `plugin policy (${policyText(policy)})`, allowText: "permissions.allow" };
+}
+
+/** The exception (its place in `allow`, from 1) that lets a request through without a human. */
+export function appliedRule(request: PermissionRequestLike, applied: AppliedPolicy): number | undefined {
+  if (applied.policy !== "escalate" || (applied.also && oneTimeRule(request, applied.also) === undefined)) return undefined;
+  return oneTimeRule(request, applied.allow);
+}
+
+/** What an agent on another host reads when the policy denied its request. */
+export const remoteDenyMessage = (setting: string) => DENY_MESSAGE.replace("permissions.on_request: deny", setting);
+
+/** The answer a decided permission gate gives its agent. */
+export function permissionResponse(gate: { status: string; comment: string | null }): { behavior: "allow" } | { behavior: "deny"; message: string } {
+  if (gate.status === "allow") return { behavior: "allow" };
+  return { behavior: "deny", message: gate.comment?.trim() ? `The human denied this request: ${gate.comment.trim()}. Pick another way.` : "The human denied this request. Pick another way, with simple separate commands and the file tools for edits." };
 }
 
 /** What the plugin reads of an AskUserQuestion-style request: its questions, each with its options. */

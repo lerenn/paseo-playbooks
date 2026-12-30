@@ -48,6 +48,8 @@ export const AgentUsageSchema = z.object({
   kind: z.string(),
   role: z.string().nullable(),
   model: z.string().nullable(),
+  /** The host it ran on, when it is not the plugin's own daemon. */
+  host: z.string().optional(),
   /** The run it served, if it served one. */
   runId: z.string().nullable(),
   /** Last turn end (ISO). */
@@ -435,7 +437,8 @@ export function analyze(runs: Run[], options: AnalyticsOptions = {}): Analytics 
         if (isAgentlessAttempt(attempt.agentId) || !attempt.usage) return;
         any = true;
         const pass = passes[index]!;
-        const model = attempt.target || [step.agent.provider, step.agent.model].filter(Boolean).join("/") || "default";
+        const target = attempt.target || [step.agent.provider, step.agent.model].filter(Boolean).join("/") || "default";
+        const model = attempt.host ? `${target} on ${attempt.host.serverId}` : target;
         const day = dayKey(attempt.endedAt ?? attempt.startedAt, tz);
         const tokens = tokensOf(attempt.usage);
         daily.byPlaybook.add(playbook, day, tokens);
@@ -453,7 +456,7 @@ export function analyze(runs: Run[], options: AnalyticsOptions = {}): Analytics 
     if (run.status === "completed") {
       const done = finished.get(playbook) ?? { runs: 0, attempts: 0 };
       done.runs += 1;
-      for (const step of run.playbook.steps) done.attempts += (run.steps[step.id]?.attempts ?? []).filter((attempt) => !isAgentlessAttempt(attempt.agentId)).length;
+      for (const step of run.playbook.steps) done.attempts += (run.steps[step.id]?.attempts ?? []).filter((attempt) => !attempt.host && !isAgentlessAttempt(attempt.agentId)).length;
       finished.set(playbook, done);
     }
     if (!any) withoutUsage += 1;

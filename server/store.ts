@@ -7,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { pluginDataDir } from "./data-dir";
 import { upcastRunNames } from "../shared/legacy-names";
-import { RunSchema, type Run } from "../shared/types";
+import { HOSTED_RUN_VERSION, RunSchema, isHostedRun, type Run } from "../shared/types";
 import { accrueWaits } from "../shared/wait";
 import { DEFAULT_EVENT_CORE, type EventCoreConfig } from "./config";
 import { areaOfEvent, checkParity, genesisType, takeEvents, verifyLog, type Area, type DomainEvent } from "./event-core";
@@ -41,6 +41,8 @@ export function defaultRunsDir(): string {
 export class RunStore {
   private readonly snapshots = new RunSnapshots();
   private readonly runs = new Map<string, Run>();
+  /** Ids of the runs with an agent on another host. */
+  private readonly hosted = new Set<string>();
   private readonly repaired = new Set<string>();
   private readonly queues = new Map<string, Promise<unknown>>();
   /** Writes in flight, awaited by close. */
@@ -93,6 +95,8 @@ export class RunStore {
         recheckReviews(run, new Date().toISOString());
         if (added.length) this.repaired.add(run.id);
         if (added.length > 0) console.warn(`[playbooks] ${run.id}: added the missing state of ${added.length} step(s): ${added.slice(0, 5).join(", ")}${added.length > 5 ? ", ..." : ""}`);
+        this.markHosted(run);
+        if (run.version === HOSTED_RUN_VERSION) this.hosted.add(run.id);
         this.runs.set(run.id, run);
       } catch (error) {
         console.error(`[playbooks] skipping unreadable run file ${name}:`, (error as Error).message);
@@ -122,6 +126,16 @@ export class RunStore {
     return [...this.runs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  /** The runs with an agent on another host; most stores have none. */
+  hostedRuns(): Run[] {
+    return [...this.hosted].flatMap((id) => this.runs.get(id) ?? []);
+  }
+
+  /** Gives a run that names another host its version, which keeps an older plugin off its file. Reads the whole definition: only when a run is created, loaded or gets another one. Never taken back: an old attempt still names its host. */
+  private markHosted(run: Run): void {
+    if (isHostedRun(run)) run.version = HOSTED_RUN_VERSION;
+  }
+
   get(id: string): Run | undefined {
     return this.runs.get(id);
   }
@@ -137,7 +151,10 @@ export class RunStore {
       const working = structuredClone(run);
       repairRun(working);
       bindReviewAuthority(working, this.reviewAuthority);
+      const { playbook } = working;
       const result = await fn(working);
+      // Another definition may bring a host. Whoever saves an attempt or a decider on one marks the run itself, so nothing is searched here.
+      if (working.playbook !== playbook) this.markHosted(working);
       if (working.id !== id) throw new Error("Cannot change run identity");
       RunSchema.shape.cancellationCleanup.parse(working.cancellationCleanup);
       if (run.cancellationCleanup && !isDeepStrictEqual(run.cancellationCleanup, working.cancellationCleanup)
@@ -177,6 +194,7 @@ export class RunStore {
   async create(run: Run): Promise<void> {
     if (this.runs.has(run.id)) throw new Error(`run "${run.id}" already exists`);
     validatePlanningOnly(run);
+    this.markHosted(run);
     RunSchema.shape.cancellationCleanup.parse(run.cancellationCleanup);
     bindReviewAuthority(run, this.reviewAuthority);
     recheckReviews(run, new Date().toISOString());
@@ -240,6 +258,7 @@ export class RunStore {
     if (!this.runs.has(id)) throw new Error("Unknown or quarantined run");
     await this.snapshots.remove(path.join(this.dir, id + ".json"));
     this.runs.delete(id);
+    this.hosted.delete(id);
     this.queues.delete(id);
     await this.log.remove(id);
   }
@@ -253,6 +272,7 @@ export class RunStore {
   private async write(run: Run, create = false): Promise<void> {
     if (this.closed && (hasReviewGuard(run) || run.cancellationCleanup)) throw new Error("Cannot persist guards on a closed store");
     if (this.closed && run.planningOnly) throw new Error("Cannot persist planning only on a closed store");
+    if (run.version === HOSTED_RUN_VERSION) this.hosted.add(run.id);
     if (this.closed) return;
     const file = path.join(this.dir, `${run.id}.json`);
     const done = this.snapshots.write(file, run, create);

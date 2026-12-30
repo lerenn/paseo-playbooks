@@ -1,4 +1,4 @@
-import { openExternalUrl, useAgent, useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { openExternalUrl, useAgent, useHosts, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -18,6 +18,7 @@ import { formatSlowDuration, type SlowInfo } from "../shared/slow";
 import { messages } from "./i18n";
 import type { Tr } from "./tr";
 import { useNow } from "./now";
+import { type AgentLink, attemptTarget } from "./host-activity";
 import { agentBackground, gateBackground, stepTitle, nodeColor, nodeIcon, runStatusColor, STEP_KINDS, type NodeState, type Theme } from "./theme";
 import { semanticColor } from "./semantic-colors";
 import { ScriptProgressBar } from "./script-progress";
@@ -82,7 +83,7 @@ export interface GraphProps {
   run: Run | null;
   theme: Theme;
   highlighted: string | null;
-  onOpenAgent(agentId: string): void;
+  onOpenAgent(agent: AgentLink): void;
   onOpenSheet(stepId: string): void;
   onHighlight(stepId: string | null): void;
   /** Host label recorded with gate decisions made in a node. */
@@ -891,11 +892,12 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
   const latest = attempts.at(-1);
   const isScript = step.kind === "script";
   const isHandoff = step.kind === "handoff";
-  // Script and hand-off steps have no agent: their attempts open the details sheet instead of a conversation.
   const isFanout = step.kind === "fanout";
-  const agentless = isScript || isHandoff || isFanout;
-  const latestAgent = latest && !agentless ? latest.agentId : null;
-  const live = useAgent(latestAgent ?? "", (agent) => ({ status: agent.status, attention: agent.attentionReason }));
+  const hosts = useHosts();
+  // Null for a step with no agent (a script, a hand-off), and when its host is not connected: a press then opens the details sheet, which
+  // says so. That id is never tried on this host.
+  const latestAgent = latest ? attemptTarget(hosts, latest) : null;
+  const live = useAgent(latestAgent && !latestAgent.serverId ? latestAgent.agentId : "", (agent) => ({ status: agent.status, attention: agent.attentionReason }));
   const reduceMotion = useReduceMotion();
   let nodeState: NodeState = run ? state?.status ?? "pending" : "definition";
   if (nodeState === "running" && live?.attention === "permission") nodeState = "needs_permission";
@@ -1091,7 +1093,11 @@ function Node(props: GraphProps & { step: Step; longNeeds: string[]; nodeWidth: 
                 key={attempt.n}
                 accessibilityRole="button"
                 accessibilityLabel={t("graph.node.openAttempt", { n: attempt.n, id: step.id })}
-                onPress={() => (agentless ? props.onOpenSheet(step.id) : props.onOpenAgent(attempt.agentId))}
+                onPress={() => {
+                  const agent = attemptTarget(hosts, attempt);
+                  if (agent) props.onOpenAgent(agent);
+                  else props.onOpenSheet(step.id);
+                }}
                 style={{ borderRadius: 6, paddingHorizontal: 5, paddingVertical: 1, backgroundColor: theme.colors.surface2 }}
               >
                 <Text style={{ color: theme.colors.foreground, fontSize: 10 }}>#{attempt.n}</Text>

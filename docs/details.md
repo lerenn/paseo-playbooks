@@ -289,7 +289,8 @@ ends a separate row `{ v, type: "attempt_end", ts, agentId, runId, step, attempt
 a reopened attempt can end twice, the last row wins): join it with the turn rows on `runId`, `step`, `attempt`. `tier` is the
 tier an agent step or manager was resolved from (`agent: { tier }`, the defaults' `agent` and `manager`), also kept in the run
 (`attempt.tier`, `managerTier`); after a move to a fallback target or the manager's model it stays the origin's, the actual
-model is `provider/model`. Gate deciders have no tier. `readUsageLog(dir, { from, to })` in `server/usage-log.ts` streams the rows.
+model is `provider/model`. Gate deciders have no tier. An agent on another host also has `host`, the host's id: its tokens are in the analytics,
+under a model row of their own, and stay out of quota pacing (`docs/adrs/2026-12-29-remote-usage.md`). `readUsageLog(dir, { from, to })` in `server/usage-log.ts` streams the rows.
 Decision: `docs/adrs/2026-11-24-usage-log.md`.
 
 ## Panel languages
@@ -547,7 +548,8 @@ with that tag.
   the run from the panel and start again.
 - After a daemon restart, recovery starts at the plugin's first event (the app connecting, an
   agent opening a session), not when the daemon starts. A step's timeout keeps counting while
-  the daemon is down.
+  the daemon is down. A step on another host sends no event here, so it stays `running` after it
+  finished until something else wakes the plugin; opening the panel does.
 - Live step timer: a running step shows `running for 45s` (`<1s`, `45s`, `12m`, `1h05m`) in its graph card and in its
   details sheet, for the current attempt, ticking every second from one shared clock (`client/now.tsx`). A step
   waiting on a pending gate shows none, and it disappears once the step is over.
@@ -627,6 +629,8 @@ with that tag.
   (`weekly_model_<x>`) is ignored for a target whose model does not contain `<x>`. If usage cannot be read, the target is
   used, and the failure-based fail-over above stays the safety net. The run log gets `provider_usage_skip`.
   With `on_exhausted: wait` the wake-up is the provider's reset time. See `docs/adrs/2026-11-13-usage-aware-fallback.md`.
+- A tier with a `host` may list several targets when all name the same host and `cwd`. The step then falls back on that host only, by the usage
+  that host reports; `providers.fallback` does not apply to it. See `docs/adrs/2026-12-29-same-host-fallback.md`.
 - `providers: { fallback: [codex/gpt-5.5, claude/claude-opus-5-5] }` in `defaults/main.yaml` adds
   `provider/model` fallbacks to every step agent, after its tier's own entries, so a role with one model
   moves on too. Out of tokens is also detected when a turn ends normally on the provider's notice
@@ -698,6 +702,21 @@ Only `copilot` / `execute` is supported. Use letters and digits (ASCII), undersc
 The original full command must match exactly, including case, and agree with the shell detail. A missing or ambiguous
 one-time action, changed payload, other provider or different command opens a gate. History records the matching rule number.
 This covers requests reaching Playbooks. It cannot restrict provider bypass modes, working directories or script contents.
+
+For steps that run on another host (a tier or `role.route` with a `host`), a `remote` block holds the same two fields:
+
+```yaml
+permissions:
+  on_request: authorize          # agents on this daemon
+  remote:                        # agents of a step with a `host`
+    on_request: escalate
+    allow:
+      - { provider: copilot, tool: execute, command: git status }
+```
+
+Unset, `remote.on_request` is `escalate`, or `deny` when the local policy is `deny`; the local `allow` list never applies to a
+remote agent. See `docs/adrs/2026-12-28-remote-permission-policy.md`. A request too long for its gate shows its start and end and can only be
+denied there; it can be allowed in the agent's conversation on its host.
 
 A question the Playbook Manager asks the human in its own conversation (AskUserQuestion) is no run gate, so it would be
 invisible in the panel. The plugin mirrors it as a `manager_question` gate: it is listed under "Needs you" with the run, the

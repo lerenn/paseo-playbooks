@@ -1,4 +1,4 @@
-import { useRpc, useTranslation } from "@getpaseo/plugin/client";
+import { useHosts, useRpc, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Markdown, Modal, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
@@ -10,8 +10,9 @@ import { runningFor } from "../shared/elapsed";
 import { attemptWaitedMs } from "../shared/wait";
 import { formatSlowDuration } from "../shared/slow";
 import { useNow } from "./now";
+import { type AgentLink, attemptTarget, hostName } from "./host-activity";
 import { conditionText } from "../shared/labels";
-import { attemptTimeoutMs, isPaused, isStepLive, restartBlocker, type Gate, type GateChoice, type Playbook, type Run, type RunSummary } from "../shared/types";
+import { attemptTimeoutMs, isPaused, isStepLive, isUnstartedAttempt, restartBlocker, stepHost, type Gate, type GateChoice, type Playbook, type Run, type RunSummary } from "../shared/types";
 import { SCRIPT_OUTPUT_POLL_MS, checkHeading, formatSeconds, lastLines, scriptActivity } from "./script-output";
 import { ScriptProgressBar } from "./script-progress";
 import { STEP_KINDS, stepTitle, stepTitleOf, type Theme } from "./theme";
@@ -351,7 +352,7 @@ export function StepSheet(props: {
   stepId: string;
   hostLabel: string;
   onClose(): void;
-  onOpenAgent(agentId: string): void;
+  onOpenAgent(agent: AgentLink): void;
 }) {
   const { theme, playbook, run, stepId } = props;
   const { t, locale } = useTranslation(messages);
@@ -379,6 +380,8 @@ export function StepSheet(props: {
     retryEvent?.type === "step_start_deferred" && (!latest || retryEvent.at > latest.startedAt);
   const pendingGate = run?.gates.find((gate) => gate.stepId === stepId && gate.status === "pending");
   const decidedGates = run?.gates.filter((gate) => gate.stepId === stepId && gate.status !== "pending") ?? [];
+  const hosts = useHosts();
+  const host = latest?.host ?? stepHost(step);
   const nudge = useRpc(nudgeStepRpc);
   const retry = useRpc(retryStepRpc);
   const addItem = useRpc(addFanoutItemRpc);
@@ -418,6 +421,7 @@ export function StepSheet(props: {
               {timeoutText}
               {retriesText}
             </Line>
+            {host ? <Line theme={theme} muted>{t("detail.sheet.onHost", { host: hostName(hosts, host.serverId), cwd: host.cwd })}</Line> : null}
           </Section>
         ) : null}
         {step.kind === "script" ? (
@@ -632,18 +636,29 @@ export function StepSheet(props: {
                     {step.kind === "script" ? ` · ${t("detail.sheet.checks", { count: attempt.checks })}` : attempt.job ? ` · ${t("detail.sheet.jobId", { job: attempt.job.jobId })}` : ""}
                   </Line>
                 ))
-              : attempts.map((attempt) => (
-                  <Pressable
-                    key={attempt.n}
-                    accessibilityRole="button"
-                    accessibilityLabel={t("detail.sheet.openConversationLabel", { n: attempt.n })}
-                    onPress={() => props.onOpenAgent(attempt.agentId)}
-                  >
-                    <Text style={{ color: theme.colors.accent, fontSize: 13 }}>
-                      {t("detail.sheet.attemptOutcome", { n: attempt.n, outcome: attempt.outcome ?? attempt.report?.outcome ?? attempt.turnEnd ?? t("graph.state.running") })} · {t("detail.sheet.openConversation")}
-                    </Text>
-                  </Pressable>
-                ))}
+              : attempts.map((attempt) => {
+                  const agent = attemptTarget(hosts, attempt);
+                  const outcome = t("detail.sheet.attemptOutcome", { n: attempt.n, outcome: attempt.outcome ?? attempt.report?.outcome ?? attempt.turnEnd ?? t("graph.state.running") });
+                  if (!agent && (attempt.host || isUnstartedAttempt(attempt.agentId))) {
+                    return (
+                      <Line key={attempt.n} theme={theme} muted>
+                        {outcome} · {isUnstartedAttempt(attempt.agentId) ? t("detail.sheet.notStarted") : t("detail.sheet.hostNotConnected", { host: hostName(hosts, attempt.host!.serverId) })}
+                      </Line>
+                    );
+                  }
+                  return (
+                    <Pressable
+                      key={attempt.n}
+                      accessibilityRole="button"
+                      accessibilityLabel={t("detail.sheet.openConversationLabel", { n: attempt.n })}
+                      onPress={() => props.onOpenAgent(agent ?? { agentId: attempt.agentId })}
+                    >
+                      <Text style={{ color: theme.colors.accent, fontSize: 13 }}>
+                        {outcome} · {t("detail.sheet.openConversation")}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
           </Section>
         ) : null}
         {canNudge ? (

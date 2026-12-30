@@ -16,6 +16,8 @@ export interface UsageRow {
   v: 1;
   ts: string;
   agentId: string;
+  /** The host the agent ran on, when it is not the plugin's own daemon. */
+  host?: string;
   /** The agent's turns counted by the ledger, this one included (1 for its first). */
   turnSeq: number;
   runId: string | null;

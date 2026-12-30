@@ -33,6 +33,14 @@ export const PERMISSION_CHOICES: GateChoice[] = [
   { id: "deny", label: "Deny", comment: "optional", color: "danger" },
 ];
 
+/** What a gate shows at most of a request of an agent on another host. */
+export const REMOTE_REQUEST_MAX = 20_000;
+
+/** Whether a permission gate shows only part of its request, so that nobody can allow it from there. Gates opened before `partial` existed were cut at the limit. */
+export function isPartialRequest(gate: Pick<Gate, "permission" | "details">): boolean {
+  return gate.permission?.partial === true || (gate.permission?.fingerprint !== undefined && gate.details.length === REMOTE_REQUEST_MAX);
+}
+
 /**
  * The choices of a `manager_question` gate (the manager's open question): one button per option, plus "Something else" (a typed answer);
  * a question without options takes a typed answer; a request the panel cannot answer (several questions, multi-select) has none.
@@ -77,7 +85,7 @@ export function askTransitionOf(gate: Gate, step: Pick<Step, "on"> | undefined):
 export function choicesOfGate(gate: Gate, step: Pick<Step, "on" | "choices"> | undefined): GateChoice[] {
   if (gate.kind === "loop_limit") return LOOP_LIMIT_CHOICES;
   if (gate.kind === "admission") return ADMISSION_CHOICES;
-  if (gate.kind === "permission") return PERMISSION_CHOICES;
+  if (gate.kind === "permission") return isPartialRequest(gate) ? PERMISSION_CHOICES.filter((choice) => choice.id === "deny") : PERMISSION_CHOICES;
   if (gate.kind === "manager_question") return managerQuestionChoices(gate.question);
   if (gate.kind === "ask") {
     const transition = askTransitionOf(gate, step);

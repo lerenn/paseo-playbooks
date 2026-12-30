@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { type AgentUsage, AgentUsageSchema } from "../shared/analytics";
+import { agentKey } from "./agent-key";
 import { addUsage, type Usage, type UsageReading, usageDelta, UsageSchema } from "../shared/types";
 
 const SAVE_DEBOUNCE_MS = 500;
@@ -27,7 +28,7 @@ export class UsageLedger {
         try {
           for (const raw of Object.values(JSON.parse(text) as Record<string, unknown>)) {
             const parsed = AgentUsageSchema.safeParse(raw);
-            if (parsed.success) this.agents.set(parsed.data.agentId, parsed.data);
+            if (parsed.success) this.agents.set(agentKey(parsed.data.agentId, parsed.data.host), parsed.data);
           }
         } catch {
           /* unreadable: start empty */
@@ -50,7 +51,8 @@ export class UsageLedger {
     at = new Date().toISOString(),
   ): Promise<UsageReading & { costUsd: number | null }> {
     await this.load();
-    const before = this.agents.get(agentId);
+    const key = agentKey(agentId, info.host);
+    const before = this.agents.get(key);
     const delta = usageDelta(before?.last, reading);
     const usage: Usage = addUsage(before?.usage ?? UsageSchema.parse({}), delta);
     const cost = typeof reading.totalCostUsd === "number" ? reading.totalCostUsd : undefined;
@@ -59,15 +61,15 @@ export class UsageLedger {
     const { totalCostUsd: _cost, ...tokens } = reading;
     // Keep the last known cost when a turn reports none, so a later reading still has its baseline.
     const kept = cost ?? previous;
-    this.agents.set(agentId, { ...info, agentId, at, last: kept === undefined ? tokens : { ...tokens, totalCostUsd: kept }, usage });
+    this.agents.set(key, { ...info, agentId, at, last: kept === undefined ? tokens : { ...tokens, totalCostUsd: kept }, usage });
     this.save();
     return { ...delta, costUsd };
   }
 
   /** The agent's turns counted so far (0 for an unknown agent). */
-  async turnsOf(agentId: string): Promise<number> {
+  async turnsOf(agentId: string, host?: string): Promise<number> {
     await this.load();
-    return this.agents.get(agentId)?.usage.turns ?? 0;
+    return this.agents.get(agentKey(agentId, host))?.usage.turns ?? 0;
   }
 
   async list(): Promise<AgentUsage[]> {

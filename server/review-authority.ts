@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
+import { attemptAgent } from "./agent-key";
 import { RejectionSchema, ReviewReceiptSchema } from "../shared/types";
 import type { Attempt, Run, Step, VarValue } from "../shared/types";
 
@@ -199,7 +200,7 @@ function check(run: Run, review: Step, step: Step, inputs: Inputs, now: string, 
   if (!review.role || !run.playbook.roles[review.role]?.readonly
     || !independentReviewers.includes(attempt.agentId) || attempt.agentId === run.managerAgentId
     || attempt.guardUnarmed || Object.entries(run.steps).some(([key, state]) =>
-      key !== review.id && state.attempts.some(a => a.agentId === attempt.agentId))) {
+      key !== review.id && state.attempts.some(a => attemptAgent(a) === attemptAgent(attempt)))) {
     return { reason: "Require a fresh independent reviewer of the authorized revision." };
   }
   if (unverified.length !== current.criteria.length * current.excluded.length

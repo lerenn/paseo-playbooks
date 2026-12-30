@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { agentTarget, playbookAgents, selectedOnline } from "./host-activity";
+import { leanRun } from "../shared/lean";
+import { agentTarget, attemptTarget, hostName, playbookAgents, selectedOnline } from "./host-activity";
 
 const hosts = [
   { serverId: "a", status: "online", label: "home" },
@@ -13,6 +14,30 @@ it("queries only explicit online selections and never substitutes another host",
   expect(selectedOnline(hosts, ["a", "c", "b"])).toEqual(hosts.slice(0, 2));
   expect(agentTarget(hosts, "c", "same")).toBeNull();
   expect(agentTarget(hosts, "removed", "same")).toBeNull();
+});
+
+it("opens a step's agent on its own host, and nothing when that host is not connected", () => {
+  const cwd = "/repo";
+  expect(attemptTarget(hosts, { agentId: "x" })).toEqual({ agentId: "x" });
+  expect(attemptTarget(hosts, { agentId: "x", host: { serverId: "b", cwd } })).toEqual({ serverId: "b", agentId: "x" });
+  expect(attemptTarget(hosts, { agentId: "x", host: { serverId: "c", cwd } })).toBeNull();
+  expect(attemptTarget(hosts, { agentId: "x", host: { serverId: "unknown", cwd } })).toBeNull();
+  expect(attemptTarget([], { agentId: "x" })).toEqual({ agentId: "x" });
+  // Attempts with no agent behind them have nothing to open.
+  expect(attemptTarget(hosts, { agentId: "unstarted:run_x:work:1", host: { serverId: "b", cwd } })).toBeNull();
+  expect(attemptTarget(hosts, { agentId: "script:run_x:work:1" })).toBeNull();
+});
+
+it("names a host by its label, or its id when the app does not know it", () => {
+  expect(hostName(hosts, "c")).toBe("remote");
+  expect(hostName(hosts, "unknown")).toBe("unknown");
+});
+
+it("reads the host from the listed run", () => {
+  const host = { serverId: "b", cwd: "/repo" };
+  const attempt = { n: 1, agentId: "x", host, inputs: {}, report: null, prompt: "long", lastMessage: null };
+  const run = { history: [], playbook: { roles: {}, steps: [] }, steps: { work: { attempts: [attempt, { ...attempt, n: 2 }] } } };
+  expect(leanRun(run as never).steps.work!.attempts.map((a) => attemptTarget(hosts, a))).toEqual([{ serverId: "b", agentId: "x" }, { serverId: "b", agentId: "x" }]);
 });
 
 it("keeps identical run and agent IDs separate and routes to the source host", async () => {

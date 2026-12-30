@@ -38,17 +38,38 @@ export const PermissionPolicySchema = z.enum(["authorize", "escalate", "deny"]);
 export type PermissionPolicy = z.infer<typeof PermissionPolicySchema>;
 export const DEFAULT_PERMISSION_POLICY: PermissionPolicy = "authorize";
 
+/** `permissions` as loaded. `remote` is for the agents of a step with a `host`, and holds only what is written: `appliedPolicy` works out the rest. */
+export const PlaybookPermissionsSchema = z.object({
+  onRequest: PermissionPolicySchema,
+  allow: z.array(PermissionRuleSchema).optional(),
+  remote: z.object({ onRequest: PermissionPolicySchema.optional(), allow: z.array(PermissionRuleSchema).optional() }).optional(),
+});
+export type PlaybookPermissions = z.infer<typeof PlaybookPermissionsSchema>;
+
+const NO_TEMPLATE = "must be a literal value: a template is not accepted here";
+
+/** Another connected Paseo host an agent runs on (ADR 2026-12-28-step-host). */
+export const StepHostSchema = z.object({
+  /** The host's id, as `list_hosts` gives it. */
+  serverId: z.string().regex(/^\S+$/, "must be a host id from list_hosts, without spaces").refine((value) => !value.includes("{{"), NO_TEMPLATE),
+  /** The checkout the agent works in: an absolute path on that host (POSIX or Windows). */
+  cwd: z.string().regex(/^(\/|[A-Za-z]:[\\/]|\\\\)/, "must be an absolute path on that host").refine((value) => !value.includes("{{"), NO_TEMPLATE),
+}).strict();
+export type StepHost = z.infer<typeof StepHostSchema>;
+
 /** One provider/model an agent may run on. */
 export const AgentTargetSchema = z.object({
   provider: z.string().optional(),
   model: z.string().optional(),
   mode: z.string().optional(),
   thinking: z.string().optional(),
+  /** Where the agent runs; unset = the plugin's own daemon. */
+  host: StepHostSchema.optional(),
 });
 export type AgentTarget = z.infer<typeof AgentTargetSchema>;
 
 /** Project fallback shorthand or an explicit provider target with its own settings. */
-export const ProviderFallbackSchema = z.union([z.string(), AgentTargetSchema.extend({
+export const ProviderFallbackSchema = z.union([z.string(), AgentTargetSchema.omit({ host: true }).extend({
   provider: z.string().regex(/^[^/\s]+$/),
   model: z.string().regex(/^\S+$/),
   mode: z.string().trim().min(1).optional(),
@@ -370,6 +391,8 @@ export const StepRouteSchema = z.object({
   mode: z.string().min(1).optional(),
   /** Refuse to start when the selected target has no explicit mode. */
   require_mode: z.boolean().optional(),
+  /** The host the agent runs on, over the one of the step's tier. */
+  host: StepHostSchema.optional(),
 }).strict();
 
 export const StepSchema = z.object({
@@ -667,7 +690,7 @@ export const PlaybookSchema = z.object({
   /** The percentage of a usage window at which a target is skipped (`providers.usage.threshold`). */
   usageThreshold: z.number().default(100),
   /** What the plugin does with a tool permission request of an agent of the run (`permissions.on_request`). */
-  permissions: z.object({ onRequest: PermissionPolicySchema, allow: z.array(PermissionRuleSchema).optional() }).default({ onRequest: "authorize" }),
+  permissions: PlaybookPermissionsSchema.default({ onRequest: "authorize" }),
   /** Whether the plugin archives the workspace it created for a run once the run ends; `title` is the template of its title (`workspace.title`), null for the default. */
   workspace: z
     .object({ archive: z.enum(["never", "on_end"]), keepFailed: z.boolean(), archiveWithRun: z.boolean().default(false), archiveAfterMs: z.number().nullable().default(null), title: z.string().nullable().default(null), base: z.string().optional(), metadata: z.record(z.string(), z.json()).default({}) })
@@ -867,6 +890,19 @@ export const RejectionSchema = z.strictObject({
   reason: z.string(),
 });
 
+/** Whether the branch a remote step says it pushed is on the `origin` of the run's checkout; `unverified`: it could not be checked, for the reason in `detail`. */
+export const BranchCheckSchema = z.object({
+  result: z.enum(["found", "missing", "unverified"]),
+  detail: z.string().optional(),
+  /** `found`: the commit the branch was at. */
+  commit: z.string().optional(),
+  at: z.string(),
+});
+export type BranchCheck = z.infer<typeof BranchCheckSchema>;
+
+/** A prompt for an agent on another host that this host may not have yet, with the mark that ends it. */
+const OwedPromptSchema = z.object({ mark: z.string(), text: z.string() });
+
 export const AttemptSchema = z.object({
   /** Bound at review start, consumed at implementation start. Neither is authority on its own. */
   reviewReceipt: ReviewReceiptSchema.optional(),
@@ -887,6 +923,14 @@ export const AttemptSchema = z.object({
   reportToken: z.string().optional(),
   /** Workspace and launch configuration of the session eligible for re-entry. */
   reentryContext: z.string().optional(),
+  /** The connected host the attempt's agents run on; unset on the plugin's own daemon. */
+  host: StepHostSchema.optional(),
+  /** On another host: the branch the agent says it pushed, null when it changed nothing. Its own word: see `branchCheck`. */
+  branch: z.string().nullable().optional(),
+  branchCheck: BranchCheckSchema.optional(),
+  /** On another host: how many prompts the plugin saved for this attempt, and the last one until that host has it (ADR 2026-12-29-owed-prompts). */
+  prompts: z.number().int().optional(),
+  owed: OwedPromptSchema.optional(),
   /** Last assistant text when the agent ended without reporting. */
   lastMessage: z.string().nullable(),
   outcome: z.string().nullable(),
@@ -1134,6 +1178,8 @@ export const GateSchema = z.object({
   decider: GateDeciderSchema.default({ by: "human" }),
   /** With a role decider: the agent deciding it, once started. */
   deciderAgentId: z.string().nullable().default(null),
+  /** That agent runs on another host, since then. Absent on the plugin's own daemon. */
+  remoteDecider: z.object({ host: StepHostSchema, since: z.string(), owed: OwedPromptSchema.optional() }).optional(),
   /** What the role decider's agent spent. */
   usage: UsageSchema.nullable().optional(),
   /** Set when the manager or role decider left the gate to a human: its reason. */
@@ -1141,7 +1187,9 @@ export const GateSchema = z.object({
   /** When it was escalated. */
   escalatedAt: z.string().nullable().default(null),
   /** A `permission` gate: the agent whose tool permission request it holds, and that request. Null on the other kinds. */
-  permission: z.object({ agentId: z.string(), requestId: z.string(), tool: z.string() }).nullable().optional(),
+  permission: z.object({ agentId: z.string(), requestId: z.string(), tool: z.string(), /** On another host: what the request asks for, since its host may use an id again. */ fingerprint: z.string().optional(), /** On another host: that host, which chose the ids. */ serverId: z.string().optional(), /** On another host: the step agent, which `agentId` is or works for. */ root: z.string().optional(),
+    /** The gate shows only the start and the end of the request: it can be refused, not allowed. */ partial: z.boolean().optional(),
+    /** The agent runs here, although the step agent it works for runs on another host. */ here: z.boolean().optional() }).nullable().optional(),
   /**
    * A `manager_question` gate (the Playbook Manager's open AskUserQuestion-style request; `permission` holds its agent and request):
    * the question, its options, and whether the panel can answer it (one single-choice question; several questions or a multi-select are answered in the manager's conversation).
@@ -1366,7 +1414,8 @@ export type PlanningOnly = z.infer<typeof PlanningOnlySchema>;
 
 export const RunSchema = z.object({
   planningOnly: PlanningOnlySchema.optional(),
-  version: z.literal(1),
+  /** `HOSTED_RUN_VERSION` as soon as the run has an agent on another host (ADR 2026-12-29-hosted-run-version). */
+  version: z.union([z.literal(1), z.literal(2)]),
   id: z.string(),
   playbook: PlaybookSchema,
   workspaceId: z.string(),
@@ -1397,6 +1446,8 @@ export const RunSchema = z.object({
   workspaceArchive: z.enum(["done", "skipped"]).nullable().default(null),
   /** `provider/model` targets that ran out of tokens in this run: later agents skip them for the next target of their chain. */
   exhausted: z.array(ExhaustedEntrySchema).default([]),
+  /** The same for the agents of other hosts, whose accounts are not this daemon's. Absent when there is none. */
+  hostExhausted: z.array(z.object({ serverId: z.string(), target: z.string(), at: z.string() })).optional(),
   /** The run's private git worktree (`isolation: worktree`); null when it works in the workspace checkout. */
   worktree: RunWorktreeSchema.nullable().default(null),
   /** A copy of the run's `<relDir>/scripts/` tree from origin/<branch>, taken by `refresh_scripts`; script steps run it before the worktree's. Null until refreshed. */
@@ -1459,6 +1510,10 @@ export const RunSchema = z.object({
     /** History positions at cancellation. A later restart supersedes that child's stop. */
     childSeq: z.record(z.string(), z.number().int()),
   }).optional(),
+  /** Agents on other hosts that must stop working and have not confirmed it yet: asked again when the plugin starts. Absent when there is none. */
+  remoteStops: z.array(z.object({ agentId: z.string(), host: StepHostSchema, archive: z.boolean(),
+    /** When the stop was first asked for. */ since: z.string().optional(),
+    /** The history says that the agent may still be running. */ left: z.boolean().optional() })).optional(),
   /** State of each after-task, by id. Runs created before after-tasks have none. */
   after: z.record(z.string(), RunAfterTaskSchema).default({}),
   inbox: z.array(z.string()),
@@ -1739,9 +1794,40 @@ export function isFanoutAttempt(agentId: string): boolean {
   return agentId.startsWith("fanout:");
 }
 
-/** An attempt run by the plugin itself (a script check, a hand-off or a fan-out), with no agent behind it. */
+/** An agent step whose agent could not be created on its host: the failed attempt carries this id. */
+export function unstartedAttemptId(runId: string, stepId: string, attempt: number): string {
+  return `unstarted:${runId}:${stepId}:${attempt}`;
+}
+
+export function isUnstartedAttempt(agentId: string): boolean {
+  return agentId.startsWith("unstarted:");
+}
+
+/** An attempt with no agent behind it: run by the plugin itself (a script check, a hand-off or a fan-out), or never started on its host. */
 export function isAgentlessAttempt(agentId: string): boolean {
-  return isScriptAttempt(agentId) || isHandoffAttempt(agentId) || isFanoutAttempt(agentId);
+  return isScriptAttempt(agentId) || isHandoffAttempt(agentId) || isFanoutAttempt(agentId) || isUnstartedAttempt(agentId);
+}
+
+/** The connected host a step's agent runs on: its route's, else its tier's; null = the plugin's own daemon. */
+export function stepHost(step: { agent?: AgentSettings; route?: { host?: StepHost | undefined } | undefined }): StepHost | null {
+  return step.route?.host ?? step.agent?.host ?? null;
+}
+
+/** The version of a run with an agent on another host. An older plugin, which would run that agent on its own daemon, accepts version 1 only and leaves the file alone. */
+export const HOSTED_RUN_VERSION = 2;
+
+/**
+ * Whether the run has, had or can get an agent on another host. Reads what is there: the store writes what it is given, whole or not.
+ * A host that only a role names does not count: such a run may have a worktree, which a plugin that skips the run would remove.
+ */
+export function isHostedRun(run: Pick<Run, "playbook" | "gates" | "steps">): boolean {
+  return Object.values(run.steps ?? {}).some((state) => state.attempts?.some((attempt) => attempt.host)) || namesHost([run.playbook?.steps, run.gates]);
+}
+
+function namesHost(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  if (Array.isArray(value)) return value.some(namesHost);
+  return Object.entries(value).some(([key, entry]) => (key === "host" ? StepHostSchema.safeParse(entry).success : namesHost(entry)));
 }
 
 /** A singleton's pipeline run: it keeps the waiting lists and jobs; its batches are other runs. */

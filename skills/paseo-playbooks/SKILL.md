@@ -123,7 +123,7 @@ manager_recovery: { retry: true }  # a quota-blocked manager is recovered by its
 slow_warning: { runs: 10, factor: 2 }  # warn when a step takes more than factor x the mean of its last `runs` completed runs (defaults shown; also allowed in a playbook)
 agent_rules: ["Prefer simple, separate shell commands."]  # house rules added to the prompt of every agent of the folder (a playbook can add its own `agent_rules:`; at most 20 rules of 500 characters; see "Agent rules")
 gates: { on_behalf: allow }  # allow (default) | deny: whether an agent outside the runs may answer a human gate with resume_gate, with the human's own answer
-permissions: { on_request: authorize }  # authorize (default) | escalate | deny: what the plugin does when an agent of a run raises a tool permission request (see "Permission requests"; also allowed in a playbook)
+permissions: { on_request: authorize }  # authorize (default) | escalate | deny: what the plugin does when an agent of a run raises a tool permission request (see "Permission requests"; also allowed in a playbook). `remote: { on_request }` is for steps on another host
 role:                  # defaults for agent steps, in the shape of a step's `role:` block
   silence: 30m         # remind a step agent after this long without activity (default 30m; off to disable)
   archive_agents: true # archive step agents once the run no longer needs them (default true)
@@ -163,6 +163,56 @@ Any `agent` block (in `defaults/main.yaml`, its `manager`, a playbook, a role's 
 fields come first, the block's own fields override them, and the layers then merge as above (a field a
 layer leaves unset still comes from a lower layer). An unknown tier is an error. Switching provider is
 one edit of the tiers.
+
+A tier can also say where its agents run: `host: { serverId, cwd }` names another connected Paseo host (`serverId` from
+`list_hosts`) and the absolute path of a checkout there. A step's `role.route` takes the same block, which wins over the tier's:
+
+```yaml
+# defaults/main.yaml
+tiers:
+  gpu: { provider: claude, model: claude-opus-5-5, mode: bypassPermissions, host: { serverId: srv_gpu, cwd: /home/me/repo } }
+```
+
+`role: { name: implementer, agent: { tier: gpu } }` then runs on that host. What changes for such a step:
+
+- Its agent has none of the plugin's tools. It ends its last message with a fenced `json` block (`outcome`, `summary`, `branch`, `outputs`), which
+  the plugin records as its report. If the block is missing or refused, the plugin asks once more, then wakes the manager: read the
+  conversation with `read_agent_conversation` and call `complete_step`.
+- Its changes come back through git only: it is told to commit, push a branch and name it (`branch`, or `null` when nothing changed).
+  The plugin looks for that branch on the `origin` of the run's own checkout. Missing: it asks once more, then wakes the manager. Not
+  checkable (no `origin`, no access, another repository): the step goes on. `get_run` gives `branch` and
+  `branchCheck: { result: found | missing | unverified, detail?, commit? }`; `unverified` means nobody saw the branch, so check it before
+  relying on it. The plugin does not fetch it. Declare an output for the branch when a later step needs it.
+- A host that is not connected, or stops answering for 5 minutes, fails the attempt with a message naming it (the step's `retries` apply). The step
+  never runs on the local daemon instead. "cannot be reached" is about the connection; "could not start an agent" is the host refusing.
+- After a restart of the plugin's daemon the plugin does nothing until its first local event: an agent turn on that daemon, a playbook
+  tool call, or the panel being opened. Until then a remote step that has finished still shows `running`. Open the panel to wake it,
+  above all for a run with no manager.
+- Its tool permission requests, and those of its own subagents there, follow `permissions.remote`, not the local policy, and are answered on its host. Unless you write
+  `permissions: { remote: { on_request: authorize } }`, a human decides each one in a gate (or it is denied, when the local policy is
+  `deny`), so an unattended run needs that setting or a `mode` that does not ask. A gate whose host cannot be reached stays open. One whose request is too long to be shown whole can only be denied; it is allowed on its host, in the agent's conversation. An agent of this daemon that an agent there started gets the stricter of the local policy and `permissions.remote`. An attempt that raises more than 50 requests for a human fails. Questions and plans are answered by a human in the agent's conversation on its host.
+- An agent left there by a stop of the plugin, which no attempt knows, is archived when the step starts again or the run is recovered
+  (`remote_agent_orphan` in the history).
+- The panel opens its conversation on its host, when the app is connected to that host.
+- It may run at the same time as an editing step on another host, or as a local one. If its `serverId` is the plugin's own daemon, the
+  two do not run together: the second waits, and the plugin starts it by itself once the first has ended.
+- A model override (`start_step`, `nudge_step`, `restart_run`) keeps the host. Another tier brings its own host, or none.
+- Its tier may list several targets when all of them name the same `host` (`serverId` and `cwd`). Out of tokens, or over the usage
+  threshold as that host reports it, the attempt goes on with the next one **on that host**, never elsewhere. `on_exhausted: wait` works, a minute at least.
+  Marks are kept per host in `run.hostExhausted`. `providers.fallback` does not apply: it lists what the plugin's own daemon has.
+- Each attempt gets a new agent, unless the step says `reentry: { reuse_agent: true }`. The previous attempt's conversation then goes on
+  when its host still shows that agent as this step's, idle and with the same settings; else a fresh agent starts and the history says why.
+- Its tokens are counted, marked with its host. The local quota neither holds the step nor counts what it spends; the limits of
+  running steps and playbooks (`rate_limits`) still count it.
+
+Refused when the playbook loads: a `host` in an inline `agent` block or in `providers.fallback`; a tier whose targets do not all name the same host; and a
+step with a `host` in a playbook with `isolation: { mode: worktree }` or a singleton, with a `readonly` role, after a plan review, or with
+`pacing: { on_hold: fallback }`. A manager and a Project Playbooks Manager cannot use such a tier.
+
+A gate's role decider can (not with worktree isolation or in a singleton). It decides with one fenced `json` block (`decision`, `comment`) at the
+end of its message. Anything unclear is asked once more, then goes to a human, as does a gate whose host is lost, whose decider
+asks for a permission (give its tier a `mode` that does not ask), or that got no decision within an hour. It judges the checkout on its host, not the
+run's. As for a local decider, `readonly` is an instruction in its prompt: the plugin does not check that it edits nothing.
 
 A tier may also be a list of targets (`provider`, `model`, `mode`, `thinking` each): the first is the
 primary, the rest are fallbacks. When a step agent's turn fails because its provider is out of tokens
@@ -390,6 +440,7 @@ several lines:
 | `role.completion.auto` | List of the step's outcomes the plugin applies itself when the agent reports them (`completion: { auto: [success, merged] }`), as `complete_step` would, then starts the agent and script steps that become ready. The manager is not woken (its inbox gets a line) and must not call `complete_step` for them. Any other outcome, every failure and every `ask` outcome (refused in the list) stays reported and wakes the manager. So does an outcome whose application would end the run, open a gate (a gate step, a loop limit) or make a gate, hand-off or fan-out step ready, and any step of a batch. |
 | `manage.auto_start` | On an agent step (or `manage:` in `defaults/main.yaml`): `false` keeps the step `ready` when it becomes ready, so the Playbook Manager starts it with `start_step` and a brief (and is woken to do so). Default `true`: the plugin starts every ready agent step by itself, with the rendered prompt and inputs and an empty brief. Use `false` for a step that needs the manager's judgment or a brief (for example one that depends on a human's answer in chat). Refused on a script, gate, hand-off or fan-out step. |
 | `manage.notify` | On any step except a gate (or in `defaults`): `true` wakes the manager when the step completes normally, with the outcome and what is ready next. Default `false`: a step that completes normally and whose next step starts by itself does not wake the manager (the run log and the panel show it). Failures, gates, reports needing a decision, stalls, a step waiting for a brief and the end of the run always wake it. |
+| `role.route.host` | `{ serverId, cwd }`: run the step's agent on another connected Paseo host (see the tier's `host` above). |
 | `role.agent` | Step-level agent settings, or `{ tier: <name> }` (a tier of `defaults/main.yaml`) with fields that override it. |
 | `gate.question` | Required: the message shown on the gate. |
 | `gate.decider` | Who decides the gate besides a human in the panel: `{ by: human \| manager \| role, role: <id> }` (default `{ by: human }`). See "Who decides a gate". |
@@ -1281,7 +1332,7 @@ error.
 ### Rules the validator enforces
 
 - no cycles in `needs`; no unknown steps, roles, inputs or outputs
-- two steps that can run at the same time (neither needs the other) must not both be able
+- two steps that can run at the same time on the same host (neither needs the other) must not both be able
   to edit files: make one role `readonly: true` or order them with `needs`
 - prompts use only `inputs`, `run.id`, `run.jobs`, `worktree`, `attempt` and `loop` (after-tasks also `run.status` and
   `run.failure`); inputs only reference ancestors (after-tasks also main steps and `run.*`)
@@ -1386,6 +1437,22 @@ Only `copilot` / `execute` is supported. Use letters and digits (ASCII), undersc
 The original full command must match exactly, including case, and agree with the shell detail. A missing or ambiguous
 one-time action, changed payload, other provider or different command opens a gate. History records the matching rule number.
 This covers requests reaching Playbooks. It cannot restrict provider bypass modes, working directories or script contents.
+
+For steps that run on another host (a tier or `role.route` with a `host`), a `remote` block holds the same two fields:
+
+```yaml
+permissions:
+  on_request: authorize          # agents on this daemon
+  remote:                        # agents of a step with a `host`
+    on_request: escalate
+    allow:
+      - { provider: copilot, tool: execute, command: git status }
+```
+
+`remote.on_request` unset is `escalate`, or `deny` when the local policy is `deny`: a request on another machine is never allowed
+without a human unless `remote` says so. The local `allow` list does not apply there; `remote.allow` requires `on_request: escalate` in
+the same `remote` block. A playbook's `remote.on_request` goes over the defaults', and its own `remote` block replaces the inherited
+`remote.allow`. A playbook that only sets `on_request: deny` keeps a `remote.on_request: authorize` of the defaults: set `remote` too.
 
 Only tool requests are handled by the policy: a plan or a mode change stays with the human. The Playbook Manager's own
 question (AskUserQuestion) is mirrored as a `manager_question` gate (below). Every outcome is

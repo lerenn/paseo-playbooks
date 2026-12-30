@@ -7,21 +7,26 @@ import { bindReview, isPlanReview, rememberRejection, reviewAccess, reviewTrial 
 import { guardDecider, guardPlanning, holdPlan, mayPlan, reviewable } from "./planning-only";
 import { record } from "./event-core";
 import { blockEntrySteps, blockStepIds, holdsBlock, innermostBlock } from "../shared/slots";
-import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
+import { ADMISSION_CHOICES, PERMISSION_CHOICES, askChoices, askReportSummary, askHumanText, askTransitionOf, choicesOfGate, GATE_SUMMARY_MAX, isPartialRequest, outcomeTransition, isDeferred, waitsForHuman } from "../shared/gates";
 import { parse as parseYaml, stringify as toYaml } from "yaml";
-import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, Transition, VarValue, When } from "../shared/types";
-import { isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
+import type { DismissedFinding, GateWaitCondition, PoolPass, AfterTask, AskChoice, Attempt, AttemptAgent, FanoutChild, FanoutState, Gate, GateDecider, Job, Playbook, RateHold, Run, RunDefinition, RunStep, RunWorktree, Step, StepHost, Transition, VarValue, When } from "../shared/types";
+import { HOSTED_RUN_VERSION, isActive, isUnavailableHold, isAgentlessAttempt, isFanoutAttempt, isManagerless, MAX_FANOUT_PAST, MAX_POOL_PASSES, isPaused, isPipeline, isStepDone, isStepLive, isTerminal, restartBlocker, runningAfterTasks } from "../shared/types";
 import { coerceValue, formatValue, type ListItem, lookup, parseDuration, parseList, renderTemplate, replaceRefs, resolveValue, singleRef, templateRefs } from "../shared/vars";
+import { type AgentKey, attemptAgent, deciderAgent } from "./agent-key";
+import { hostText } from "./host-text";
 import { canSkipAutomaticRetro } from "../shared/cancellation";
 import { stepPromptBindings, type StepPromptMaterial } from "./step-prompt-delta";
+
+/** What is shown of one value that a step on another host may have given. */
+const HOST_VALUE_MAX = 4_000;
 
 export class EngineError extends Error {}
 
 export interface Effects {
   /** Step agents whose running turn must be interrupted. */
-  cancelAgents: string[];
+  cancelAgents: AgentKey[];
   /** Agents of completed steps, no longer needed: archived to free their sessions. */
-  archiveAgents: string[];
+  archiveAgents: AgentKey[];
   /** Human-readable lines for the manager. */
   notes: string[];
 }
@@ -679,7 +684,7 @@ export interface StartedStep {
 export function startAttempt(
   run: Run,
   stepId: string,
-  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean; reportToken?: string },
+  input: { agentId: string; brief: string; now: string; readonlySnapshot: string | null; guardUnarmed?: boolean; reportToken?: string; host?: StepHost },
 ): StartedStep {
   assertLive(run, stepId);
   const step = stepDef(run, stepId);
@@ -712,6 +717,7 @@ export function startAttempt(
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, { value: formatValue(entry.value), source: entry.source }])),
     report: null,
     ...(input.reportToken ? { reportToken: input.reportToken } : {}),
+    ...(input.host ? { host: input.host } : {}),
     lastMessage: null,
     outcome: null,
     turnEnd: null,
@@ -739,7 +745,7 @@ export function startAttempt(
   const context = {
     inputs: Object.fromEntries(Object.entries(values).map(([name, entry]) => [name, entry.value])),
     run: { id: run.id, status: run.status, failure: run.failure, jobs: jobsText(run) },
-    worktree: workDir(run),
+    worktree: input.host?.cwd ?? workDir(run),
     attempt: n,
     loop: state.loop,
   };
@@ -775,6 +781,7 @@ export function startAttempt(
   if (receipt) attempt.reviewReceipt = receipt;
   bindReview(run, step, attempt, stepInputs);
   state.attempts.push(attempt);
+  if (input.host) run.version = HOSTED_RUN_VERSION;
   state.status = "running";
   state.feedback = null;
   log(run, input.now, "step_started", stepId, `attempt ${n}, agent ${input.agentId}`);
@@ -845,6 +852,34 @@ export function markTarget(run: Run, target: string, now: string): void {
   run.exhausted = [...run.exhausted.filter((entry) => entry.target !== target), { target, at: now }];
 }
 
+/** `markTarget` for a target used on another host. */
+export function markHostTarget(run: Run, serverId: string, target: string, now: string): void {
+  run.hostExhausted = [...(run.hostExhausted ?? []).filter((entry) => entry.serverId !== serverId || entry.target !== target), { serverId, target, at: now }];
+}
+
+/** The marks of one host, in the shape `activeExhausted` and `exhaustedUntil` read. */
+export function hostMarks(run: Run, serverId: string): Pick<Run, "exhausted" | "playbook"> {
+  return { playbook: run.playbook, exhausted: (run.hostExhausted ?? []).filter((entry) => entry.serverId === serverId) };
+}
+
+/** `failOverAttempt` for an attempt on another host, where the new agent runs too. */
+export function failOverHostedAttempt(run: Run, stepId: string, input: { serverId: string; target: string; agentId: string; newTarget: string; now: string; reason: string; resumed: boolean }): void {
+  guardPlanning(run, stepId);
+  requireReview(run, stepId, input.now, true);
+  const attempt = currentAttempt(run, stepId)!;
+  if (input.resumed) {
+    log(run, input.now, "provider_resumed", stepId, `attempt ${attempt.n} restarts on ${input.newTarget} on host "${input.serverId}" after waiting for tokens`);
+  } else {
+    markHostTarget(run, input.serverId, input.target, input.now);
+    log(run, input.now, "provider_exhausted", stepId, `${input.target} is out of tokens on host "${input.serverId}" (${input.reason}); attempt ${attempt.n} moves to ${input.newTarget} there`);
+  }
+  attempt.waiting = null;
+  setAttemptAgent(attempt, { agentId: input.agentId, target: input.newTarget, at: input.now, why: input.resumed ? "resumed" : "failover" });
+  attempt.reminded = false;
+  attempt.silenceReminded = false;
+  attempt.reopenedAt = input.now;
+}
+
 /** The targets still skipped at `nowMs`: marked less than the playbook's `exhaustedForMs` ago. */
 export function activeExhausted(run: Pick<Run, "exhausted"> & { playbook: Pick<Run["playbook"], "exhaustedForMs"> }, nowMs: number = Date.now()): string[] {
   return run.exhausted.filter((entry) => nowMs - Date.parse(entry.at) < run.playbook.exhaustedForMs).map((entry) => entry.target);
@@ -883,10 +918,10 @@ export function currentAttempt(run: Run, stepId: string): Attempt | null {
 }
 
 /** Finds the run step whose latest attempt belongs to this agent. */
-export function findAttemptByAgent(run: Run, agentId: string): { stepId: string; attempt: Attempt } | null {
+export function findAttemptByAgent(run: Run, agent: AgentKey): { stepId: string; attempt: Attempt } | null {
   for (const [stepId, state] of Object.entries(run.steps)) {
     const attempt = state.attempts.at(-1);
-    if (attempt?.agentId === agentId) return { stepId, attempt };
+    if (attempt && attemptAgent(attempt) === agent) return { stepId, attempt };
   }
   return null;
 }
@@ -939,12 +974,12 @@ function partialOutputs(step: Step, outputs: Record<string, unknown>): Record<st
 /** Stores a step agent's report on its running attempt. */
 export function recordReport(
   run: Run,
-  agentId: string,
+  agent: AgentKey,
   report: { outcome: string; summary: string; outputs: Record<string, unknown> },
   now: string,
   attemptToken?: string,
 ): { stepId: string } {
-  const found = findAttemptByAgent(run, agentId);
+  const found = findAttemptByAgent(run, agent);
   if (!found) throw new EngineError("this agent is not the current attempt of any step");
   const { stepId, attempt } = found;
   if (run.planningOnly && (attempt.report || run.steps[stepId]?.status !== "running")) {
@@ -1009,10 +1044,10 @@ export function recordAutomaticReport(
 /** The step agent's turn ended. Moves a running step to reported. */
 export function endTurn(
   run: Run,
-  agentId: string,
+  agent: AgentKey,
   input: { turnEnd: NonNullable<Attempt["turnEnd"]>; lastMessage: string | null; now: string },
 ): { stepId: string; attempt: Attempt } | null {
-  const found = findAttemptByAgent(run, agentId);
+  const found = findAttemptByAgent(run, agent);
   if (!found) return null;
   const state = run.steps[found.stepId]!;
   if (state.status !== "running") return null;
@@ -1049,6 +1084,16 @@ export function reopenAttempt(run: Run, stepId: string, now: string): Attempt {
   return attempt;
 }
 
+/** Undoes `reopenAttempt` when the message that was to start the new turn never left: the attempt is again as `before`. */
+export function closeAttemptAgain(run: Run, stepId: string, before: Attempt, why: string, now: string): void {
+  const state = runStep(run, stepId);
+  const attempt = state.attempts.at(-1);
+  if (state.status !== "running" || attempt?.n !== before.n || attempt.agentId !== before.agentId) return;
+  state.attempts[state.attempts.length - 1] = structuredClone(before);
+  state.status = "reported";
+  log(run, now, "step_reopen_undone", stepId, `attempt ${before.n}: ${why}`);
+}
+
 export function defaultTransition(step: Step, outcome: string) {
   if (step.on[outcome]) return step.on[outcome]!;
   if (step.kind === "gate") return outcomeTransition(step, outcome);
@@ -1062,7 +1107,7 @@ function finish(run: Run, status: "completed" | "failed" | "canceled", detail: s
     if (state.status !== "running") continue;
     const attempt = state.attempts.at(-1);
     if (attempt) {
-      fx.cancelAgents.push(attempt.agentId);
+      fx.cancelAgents.push(attemptAgent(attempt));
       attempt.turnEnd = "canceled";
       attempt.endedAt = now;
     }
@@ -1099,7 +1144,9 @@ function completeRun(run: Run, now: string, fx: Effects): void {
   if (run.planningOnly) return holdPlan(run, run.planningOnly.review, "end of planning", now, fx.notes);
   run.outputs = outputsFrom(run, baseContext(run));
   finish(run, "completed", "", now, fx);
-  const shown = Object.entries(run.outputs).map(([name, value]) => `${name}=${value}`).join(", ");
+  // A step on another host may have given them: on one line there, for the manager's message.
+  const text = run.version === HOSTED_RUN_VERSION ? (value: VarValue) => hostText(String(value), HOST_VALUE_MAX) : String;
+  const shown = Object.entries(run.outputs).map(([name, value]) => `${name}=${text(value)}`).join(", ");
   if (shown) fx.notes.push(`Outputs: ${shown}.`);
   startAutoTasks(run, now, fx);
 }
@@ -1177,7 +1224,7 @@ function finishTask(run: Run, taskId: string, status: "completed" | "failed" | "
     if (state.status !== "running") continue;
     const attempt = state.attempts.at(-1);
     if (attempt) {
-      fx.cancelAgents.push(attempt.agentId);
+      fx.cancelAgents.push(attemptAgent(attempt));
       attempt.turnEnd = "canceled";
       attempt.endedAt = now;
     }
@@ -1232,7 +1279,7 @@ function setCompleted(run: Run, stepId: string, now: string, fx: Effects): void 
 /** A completed step's agents are no longer needed. */
 function archiveDone(run: Run, stepId: string, fx: Effects): void {
   if (stepDef(run, stepId).archiveAgents === false) return;
-  fx.archiveAgents.push(...new Set(run.steps[stepId]!.attempts.map((attempt) => attempt.agentId).filter((agentId) => !isAgentlessAttempt(agentId))));
+  fx.archiveAgents.push(...new Set(run.steps[stepId]!.attempts.filter(({ agentId }) => !isAgentlessAttempt(agentId)).map(attemptAgent)));
 }
 
 /**
@@ -1310,7 +1357,7 @@ function endBlock(run: Run, step: Step, prefix: string, outcome: string | undefi
     if (state.status === "running") {
       const attempt = state.attempts.at(-1);
       if (attempt) {
-        fx.cancelAgents.push(attempt.agentId);
+        fx.cancelAgents.push(attemptAgent(attempt));
         attempt.turnEnd = "canceled";
         attempt.endedAt = now;
       }
@@ -1394,7 +1441,7 @@ function performGoto(run: Run, source: string, target: string, feedback: string,
     if (state.status === "running") {
       const attempt = state.attempts.at(-1);
       if (attempt) {
-        fx.cancelAgents.push(attempt.agentId);
+        fx.cancelAgents.push(attemptAgent(attempt));
         attempt.turnEnd = "canceled";
         attempt.endedAt = now;
       }
@@ -1532,7 +1579,7 @@ export function completeStep(
     attempt.savedOutputs = state.outputs;
   }
   if (state.status === "running") {
-    fx.cancelAgents.push(attempt.agentId);
+    fx.cancelAgents.push(attemptAgent(attempt));
     attempt.turnEnd = attempt.turnEnd ?? "canceled";
     attempt.endedAt = attempt.endedAt ?? input.now;
   }
@@ -1643,7 +1690,7 @@ function askChoiceOutputs(run: Run, step: Step, choice: AskChoice, comment: stri
  * The labels of a gate step's choices that contain a template, rendered like the gate text. A label whose
  * references are unset or empty, or that renders to nothing, keeps its declared text (the buttons never go blank).
  */
-function renderChoiceLabels(step: Step, context: Record<string, unknown>): Record<string, string> | undefined {
+function renderChoiceLabels(step: Step, context: Record<string, unknown>, hosted: boolean): Record<string, string> | undefined {
   const labels: Array<[string, string]> = [];
   for (const choice of step.choices) {
     const refs = templateRefs(choice.label);
@@ -1652,7 +1699,8 @@ function renderChoiceLabels(step: Step, context: Record<string, unknown>): Recor
       const value = lookup(context, ref);
       return value === undefined || value === null || value === "";
     })) continue;
-    const rendered = renderTemplate(choice.label, context).trim();
+    const label = renderTemplate(choice.label, context);
+    const rendered = hosted ? hostText(label, HOST_VALUE_MAX) : label.trim();
     if (rendered) labels.push([choice.id, rendered]);
   }
   return labels.length > 0 ? Object.fromEntries(labels) : undefined;
@@ -1668,7 +1716,7 @@ export function requestGate(run: Run, stepId: string, summary: string, now: stri
   // The question may read the run's inputs and the outputs of earlier steps ({{ steps.<id>.outputs.<name> }}).
   const context = templateContext(run);
   const question = step.gate ? renderTemplate(step.gate, context) : step.gate;
-  const choiceLabels = renderChoiceLabels(step, context);
+  const choiceLabels = renderChoiceLabels(step, context, run.version === HOSTED_RUN_VERSION);
   const gate: Gate = {
     id: `${stepId}-${state.attempts.length + run.gates.filter((g) => g.stepId === stepId).length + 1}`,
     kind: "gate",
@@ -1831,7 +1879,7 @@ export function decideGate(run: Run, ref: string, decision: GateDecision): { gat
     if (!decision.comment?.trim()) throw new EngineError(`deciding gate "${gate.id}" without a human needs a comment with the reason`);
   }
   // A role agent still deciding stops once someone else decides.
-  if (gate.deciderAgentId && decision.via !== "role") fx.archiveAgents.push(gate.deciderAgentId);
+  if (gate.deciderAgentId && decision.via !== "role") fx.archiveAgents.push(deciderAgent(gate)!);
   const step = stepDef(run, gate.stepId);
   const ask = gate.kind === "ask" ? askTransitionOf(gate, step) : null;
   const picked = ask ? askChoices(ask).find((candidate) => candidate.id === choice.id) : undefined;
@@ -2680,7 +2728,7 @@ export const PERMISSION_POLICY_BY = "plugin policy (permissions.on_request)";
  * the others, on the step the agent belongs to ("manager" for the manager). One gate per request: returns null when it is open already.
  */
 export function openPermissionGate(run: Run, input: { stepId: string; agentId: string; requestId: string; tool: string; summary: string; details: string }, now: string): Gate | null {
-  if (run.gates.some((gate) => gate.kind === "permission" && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId)) return null;
+  if (run.gates.some((gate) => gate.kind === "permission" && gate.permission?.fingerprint === undefined && gate.permission?.agentId === input.agentId && gate.permission.requestId === input.requestId)) return null;
   const count = run.gates.filter((gate) => gate.kind === "permission").length;
   const gate: Gate = {
     id: `permission-${input.stepId}-${count + 1}`,
@@ -2773,7 +2821,7 @@ function decideManagerQuestion(run: Run, gate: Gate, decision: GateDecision, fx:
 export function dismissPermissionGates(run: Run, agentId: string, requestId: string | null, why: string, now: string): Gate[] {
   const closed: Gate[] = [];
   for (const gate of run.gates) {
-    if ((gate.kind !== "permission" && gate.kind !== "manager_question") || gate.status !== "pending" || gate.permission?.agentId !== agentId || (requestId !== null && gate.permission.requestId !== requestId)) continue;
+    if ((gate.kind !== "permission" && gate.kind !== "manager_question") || gate.status !== "pending" || gate.permission?.fingerprint !== undefined || gate.permission?.agentId !== agentId || (requestId !== null && gate.permission.requestId !== requestId)) continue;
     gate.status = "dismissed";
     gate.comment = why;
     gate.decidedBy = PERMISSION_POLICY_BY;
@@ -2789,6 +2837,7 @@ export function dismissPermissionGates(run: Run, agentId: string, requestId: str
 /** A human allows or denies a permission request; the runtime then answers the agent. */
 function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effects): Effects {
   if (decision.via === "manager" || decision.via === "role") throw new EngineError(`gate "${gate.id}" is an agent's tool permission request: a human decides it in the Playbooks panel`);
+  if (decision.decision === "allow" && isPartialRequest(gate)) throw new EngineError(`gate "${gate.id}" shows only part of the request, so it cannot be allowed here: deny it, or answer it in the agent's conversation on its host`);
   const choice = PERMISSION_CHOICES.find((candidate) => candidate.id === decision.decision);
   if (!choice) throw new EngineError(`"${decision.decision}" is not a choice of gate "${gate.id}" (${PERMISSION_CHOICES.map((c) => c.id).join(", ")})`);
   gate.status = choice.id;
@@ -2800,6 +2849,49 @@ function decidePermission(run: Run, gate: Gate, decision: GateDecision, fx: Effe
   updateStatus(run);
   fx.notes.push(`Gate ${gate.id}: ${choice.id}.`);
   return fx;
+}
+
+type HostedRequest = { stepId: string; serverId: string; agentId: string; requestId: string; fingerprint: string };
+
+/** The open gate of a request on another host. `fingerprint` says what it asks for: its host may use an id again. */
+export function openGateOf(run: Run, request: HostedRequest): Gate | undefined {
+  return run.gates.find((gate) => gate.kind === "permission" && gate.status === "pending" && gate.stepId === request.stepId
+    // A gate saved before `serverId` was: its step tells which host it is of.
+    && (gate.permission?.serverId ?? request.serverId) === request.serverId
+    && gate.permission?.agentId === request.agentId && gate.permission.requestId === request.requestId && gate.permission.fingerprint === request.fingerprint);
+}
+
+/** `openPermissionGate` for an agent on another host: only an open gate for the same thing keeps another from opening. */
+export function openRemotePermissionGate(run: Run, input: Parameters<typeof openPermissionGate>[1] & HostedRequest & { root: string; partial?: boolean }, now: string): Gate | null {
+  if (openGateOf(run, input)) return null;
+  // `openPermissionGate` opens one gate per id, for good: the fingerprint and the count make this one new.
+  const gate = openPermissionGate(run, { ...input, requestId: `${input.requestId}/${input.fingerprint}/${run.gates.length}` }, now);
+  if (gate) gate.permission = { agentId: input.agentId, requestId: input.requestId, tool: input.tool, serverId: input.serverId, root: input.root, fingerprint: input.fingerprint, ...(input.partial ? { partial: true } : {}) };
+  return gate;
+}
+
+/** Closes open gates of agents on another host, decided by nobody. */
+export function dismissRemotePermissionGates(run: Run, ids: ReadonlySet<string>, why: string, now: string): void {
+  for (const gate of run.gates) {
+    if (!ids.has(gate.id) || gate.kind !== "permission" || gate.status !== "pending") continue;
+    gate.status = "dismissed";
+    gate.comment = why;
+    gate.decidedBy = "plugin policy (permissions.remote.on_request)";
+    gate.decidedVia = null;
+    gate.decidedAt = now;
+    log(run, now, "gate_decided", gate.stepId, `${gate.id}: dismissed (${why})`);
+  }
+  updateStatus(run);
+}
+
+/**
+ * Records a permission decision its agent already received on another host. The gate may have been closed since (the agent went on
+ * and ended its turn, the run was canceled): the decision still is what happened, so it replaces that closing.
+ */
+export function recordDeliveredPermission(run: Run, gateId: string, decision: GateDecision): { gate: Gate; alreadyDecided: boolean } {
+  const gate = findGate(run, gateId);
+  if (gate?.kind === "permission" && gate.status === "dismissed") gate.status = "pending";
+  return decideGate(run, gateId, decision);
 }
 
 /** A human answers an admission gate: retry (the runtime checks again at once), withdraw the job, or admit it anyway. */

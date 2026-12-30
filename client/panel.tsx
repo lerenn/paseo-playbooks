@@ -12,6 +12,7 @@ import { slowView } from "../shared/slow";
 import { useSlowSteps } from "./slow";
 import { NowProvider } from "./now";
 import { useAgentEvents } from "./events";
+import type { AgentLink } from "./host-activity";
 import { Graph, useReduceMotion } from "./graph";
 import { PreReleaseFlag } from "./pre-release";
 import { ProfilePicker, useSetProjectProfile } from "./profiles";
@@ -84,7 +85,7 @@ export function PlaybooksPanel(props: PluginWorkspacePanelProps) {
       theme={theme}
       workspaceId={workspaceId}
       hostLabel={props.host.label}
-      onOpenAgent={(agentId) => navigation?.openAgent({ agentId })}
+      onOpenAgent={(agent) => navigation?.openAgent(agent)}
       readRuns={readRuns}
       onRead={markRead}
     />
@@ -238,7 +239,7 @@ function PlaybookCard(props: {
   theme: Theme;
   workspaceId: string;
   hostLabel: string;
-  onOpenAgent(agentId: string): void;
+  onOpenAgent(agent: AgentLink): void;
   readRuns: string[];
   onRead(runId: string): void;
 }) {
@@ -368,7 +369,7 @@ function PlaybookCard(props: {
                 if (isTerminal(candidate.status)) props.onRead(candidate.id);
               }}
               onCanceled={() => void queryClient.invalidateQueries({ queryKey: ["playbooks"] })}
-              onOpenManager={() => candidate.managerAgentId && props.onOpenAgent(candidate.managerAgentId)}
+              onOpenManager={() => candidate.managerAgentId && props.onOpenAgent({ agentId: candidate.managerAgentId })}
             />
           ))}
           {more.length > 0 ? (
@@ -406,9 +407,9 @@ function PlaybookCard(props: {
           stepId={sheet}
           hostLabel={props.hostLabel}
           onClose={() => setSheet(null)}
-          onOpenAgent={(agentId) => {
+          onOpenAgent={(agent) => {
             setSheet(null);
-            props.onOpenAgent(agentId);
+            props.onOpenAgent(agent);
           }}
         />
       ) : null}

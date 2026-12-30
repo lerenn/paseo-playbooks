@@ -169,6 +169,11 @@ function attemptModels(attempts: Run["steps"][string]["attempts"]) {
 
 type StepAttempt = Run["steps"][string]["attempts"][number];
 
+/** The branch a step on another host says it pushed, always with what the plugin found of it. */
+function branchView(attempt: StepAttempt | undefined) {
+  return attempt?.branch === undefined ? {} : { branch: attempt.branch, ...(attempt.branchCheck ? { branchCheck: attempt.branchCheck } : {}) };
+}
+
 /** One attempt's start, end and duration (ISO and ms); `live` while it still runs (the duration is then the time so far). Reuses shared/slow's elapsedMs. */
 function attemptTimes(attempt: StepAttempt, now: number): { startedAt?: string; endedAt?: string; live?: true; durationMs?: number; waitedMs?: number } {
   const startedAt = attempt.startedAt || null;
@@ -261,6 +266,7 @@ export function runCompact(run: Run, only?: string[], slow: Record<string, SlowI
             attempts: state.attempts.length,
             ...stepTimes(state, false, now),
             ...(attempt?.target ? { model: attempt.target } : {}),
+            ...branchView(attempt),
             turnEnd: attempt?.turnEnd ?? null,
             ...(slow[id] ? { slow: slowEntry(run, id, slow[id]!) } : {}),
             summary: clip(state.summary ?? attempt?.report?.summary ?? null),
@@ -320,6 +326,8 @@ export function runFull(run: Run, only?: string[], slow: Record<string, SlowInfo
             attempts: state.attempts.length,
             ...stepTimes(state, true, now),
             agentId: attempt && !isAgentlessAttempt(attempt.agentId) ? attempt.agentId : null,
+            ...(attempt?.host ? { host: attempt.host } : {}),
+            ...branchView(attempt),
             ...(step.kind === "agent" ? { models: attemptModels(state.attempts), ...(state.nextModel ? { nextModel: state.nextModel } : {}) } : {}),
             ...(step.autoComplete?.length ? { autoComplete: step.autoComplete } : {}),
       ...(step.kind === "handoff" ? { handoff: step.handoff, job: attempt?.job ?? null } : {}),
@@ -1140,9 +1148,9 @@ export function runTools(runtime: Runtime): AgentToolDefinition[] {
         includeToolDetail: z.boolean().default(false).describe("Also show each tool call's input and output (clipped)"),
         maxChars: z.number().int().min(100).max(20000).default(2000).describe("Characters kept per message or detail (default 2000)"),
       }),
-      execute: ({ agentId, limit, before, includeReasoning, includeToolDetail, maxChars }) =>
+      execute: ({ agentId, limit, before, includeReasoning, includeToolDetail, maxChars }, { agent }) =>
         guard(async () => {
-          const page = await runtime.readTimeline(agentId, { limit, before });
+          const page = await runtime.readTimeline(agentId, { limit, before }, agent.id);
           const text = conversationText(page.entries as never, { includeReasoning, includeToolDetail, maxChars });
           const result = { agentId, hasOlder: page.hasOlder, before: page.hasOlder ? page.startCursor : null, entries: page.entries.length };
           return ok(`${text || "(nothing to show in these entries)"}\n\n${JSON.stringify(result)}`, result);
@@ -1596,7 +1604,7 @@ export function stepTool(runtime: Runtime): AgentToolDefinition {
     }),
     execute: (input, { agent }) =>
       guard(async () => {
-        const repaired = repairReport(input, runtime.outcomesOf(agent.id));
+        const repaired = repairReport(input, await runtime.outcomesOf(agent.id));
         if (!repaired.report) throw new UserError(repaired.error!);
         const stepId = await runtime.report(agent.id, repaired.report, repaired.note, input.attemptToken);
         return ok(`Report for "${stepId}" recorded${repaired.note ? ` (${repaired.note})` : ""}. Stop here: end your turn.`);

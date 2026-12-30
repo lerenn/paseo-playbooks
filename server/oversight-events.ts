@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Gate, Run } from "../shared/types";
 import { isActive, WARDEN_RUN_CHECKS } from "../shared/types";
+import { deciderAgent } from "./agent-key";
 import { type BusEvent, type EventBus, type EventTypeDef } from "./bus";
 import { formatSlowDuration } from "../shared/slow";
 import { slowEntry, SlowIndex } from "./slow";
@@ -268,7 +269,7 @@ export function registerOversightTypes(bus: EventBus): void {
 /** Agents whose own call decided the gate: the run's manager (manager or chat) and a role decider agent. */
 function actorsOf(run: Run, gate: Gate): string[] {
   const actors: string[] = [];
-  if (gate.decidedVia === "role" && gate.deciderAgentId) actors.push(gate.deciderAgentId);
+  if (gate.decidedVia === "role" && gate.deciderAgentId) actors.push(deciderAgent(gate)!);
   if (run.managerAgentId && (gate.decidedVia === "manager" || gate.decidedVia === "chat")) actors.push(run.managerAgentId);
   return actors;
 }
@@ -405,7 +406,7 @@ export class OversightProducer {
     // Gates escalated before this version recorded when: not announced now.
     if (gate.escalatedAt === null) return;
     const by = gate.decider.by === "role" ? "role" : "manager";
-    const actors = by === "role" ? (gate.deciderAgentId ? [gate.deciderAgentId] : []) : [run.managerAgentId].filter(Boolean);
+    const actors = by === "role" ? (gate.deciderAgentId ? [deciderAgent(gate)!] : []) : [run.managerAgentId].filter(Boolean);
     await this.bus.emit(
       "gate.escalated",
       { ...gatePayload(listing), heldBefore: by, heldBeforeRole: by === "role" ? gate.decider.role ?? null : null, reason: gate.escalated, escalatedAt: gate.escalatedAt ?? null, waitingForHuman: true },
